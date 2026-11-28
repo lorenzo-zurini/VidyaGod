@@ -577,7 +577,7 @@ VG_COMMANDS
           AsPath(Pos("record", "the record to write")), Opt("spacing", "shipped bytes between checkpoints", Type::Int),
           Flag("in-memory", "decode into an ordinary buffer"), Flag("plain", "every decision in the record (no family)"), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "coding mint ~/x/BSA105.json 'Skyrim - Interface.bsa' Interface.content Interface.vgcr" },
-        { "coding::MintInto", "coding::Mint", "coding::UsesPrediction", "coding::Lz4hcParser::parse", "coding::ZlibParser::ValidKnob",
+        { "coding::MintInto", "coding::Mint", "coding::UsesPrediction", "coding::SwapPairs", "coding::Lz4hcParser::parse", "coding::ZlibParser::ValidKnob",
           "coding::ZlibParser::ensure", "coding::ZlibParser::at", "coding::ZlibParser::reached", "coding::ZlibParser::lo", "coding::ZlibParser::kept",
           "coding::ZlibParser::tokens" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
