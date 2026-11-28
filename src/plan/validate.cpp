@@ -1154,7 +1154,11 @@ ComputeCaseRenames(const NodeIndex &Idx, std::vector<std::string> &Log, const st
     std::set<std::string> Named;
     for (const auto &[Id, N] : Idx.Nodes)
         for (const auto &L : N.LoweredLayers())
+        {
             for (const std::string &C : ManifestModel::LayerBaseSources(L)) Named.insert(C);
+            if (L.contains("SIDES") && L["SIDES"].is_array())   // a side input is read by its bytes too: never renamed under it
+                for (const auto &C : L["SIDES"]) if (C.is_string()) Named.insert(C.get<std::string>());
+        }
     TreeNames Tn;
     const Fold::Library Lib = LibraryOf(Idx);
     for (const auto &[LId, LN] : Idx.Nodes)

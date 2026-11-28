@@ -23,7 +23,9 @@ namespace CodedCache
 //Description: the description's text (its layer's DESCRIPTION; DescriptionCid: the CID of its canonical text).
 bool PlainTwin(const std::filesystem::path &Dir, const std::string &Description, const std::filesystem::path &Record,
                const std::string &RecordCid, const std::string &ContentCid, const std::string &DescriptionCid,
-               const std::shared_ptr<ByteSource> &Content, std::filesystem::path &Out, std::string &Err);
+               const std::shared_ptr<ByteSource> &Content, std::filesystem::path &Out, std::string &Err,
+               const std::vector<std::shared_ptr<ByteSource>> &Sides = {}, const std::vector<std::string> &SideCids = {});
+//(Sides: a description's side inputs 1.., in order, each with its CID in SideCids: the twin is kept by them too)
 //Every coded layer of a mount spec whose record is predicted: its source becomes the twin (made first where missing).
 //A layer whose twin cannot be made keeps its predicted record (it serves the same bytes, slower) and the reason is logged.
 //Returns how many layers now read a twin.

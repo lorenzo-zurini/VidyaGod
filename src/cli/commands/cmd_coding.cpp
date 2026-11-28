@@ -54,6 +54,19 @@ std::shared_ptr<ByteSource> Map(const std::string &P)
     if (!M->Map(P)) throw Command::BadArgs("cannot read " + P + " (missing or empty)");
     return M;
 }
+// ISA 10: --side files (repeatable): a description's side inputs 1.., in order (side 0 is the stream, or a view's content)
+std::vector<std::shared_ptr<ByteSource>> SideFiles(const json &A)
+{
+    std::vector<std::shared_ptr<ByteSource>> O;
+    for (const auto &P : PathList(A, "side")) O.push_back(Map(P));
+    return O;
+}
+std::vector<coding::Side> SideSpans(const std::vector<std::shared_ptr<ByteSource>> &F)
+{
+    std::vector<coding::Side> O;
+    for (const auto &S : F) { const auto M = std::static_pointer_cast<MmapByteSource>(S); O.push_back({ M->p, M->n }); }
+    return O;
+}
 coding::Description Described(const std::string &P)
 {
     const auto B = Slurp(P);
@@ -124,7 +137,29 @@ TreeBaseFiles LoadTreeBase(const json &B)
         }
         return Out;
     }
-    throw Command::BadArgs("a base's kind is file, zip or view (got '" + Kind + "')");
+    if (Kind == "tree")
+    {   //a tree's files, each read through the tree's own bases (a later build's tree over its predecessor's: a chain)
+        std::vector<TreeBaseFiles> Under;
+        for (const auto &U : B.value("bases", json::array())) Under.push_back(LoadTreeBase(U));
+        vgtree::Opened Tr; std::string Err;
+        if (!vgtree::OpenTree(Map(Path), Tr, Err)) throw std::runtime_error("the base tree " + Path + ": " + Err);
+        if (Tr.table.bases.size() != Under.size()) throw Command::BadArgs("the base tree " + Path + " reads " + std::to_string(Tr.table.bases.size()) + " base(s); its \"bases\" give " + std::to_string(Under.size()));
+        std::vector<std::map<std::string, std::shared_ptr<ByteSource>>> By(Under.size());
+        for (size_t i = 0; i < Under.size(); ++i) for (auto &F : Under[i].files) By[i].emplace(F.first, F.second);
+        const auto BaseFile = [&](uint32_t i, const std::string &P) -> std::shared_ptr<ByteSource> {
+            if (i >= By.size()) return nullptr;
+            const auto It = By[i].find(P);
+            return It == By[i].end() ? nullptr : It->second; };
+        for (const auto &E : Tr.table.entries)
+        {
+            if (E.kind != vgtree::Entry::File) continue;
+            auto Src = vgtree::EntryBytes(E, BaseFile, Tr, Err);
+            if (!Src) throw std::runtime_error("the base tree " + Path + "'s " + E.path + ": " + Err);
+            Out.files.push_back({ E.path, std::move(Src) });
+        }
+        return Out;
+    }
+    throw Command::BadArgs("a base's kind is file, zip, view or tree (got '" + Kind + "')");
 }
 // A file read when asked, its descriptor open only for that read: an install of a hundred thousand files holds none.
 struct LazyFile : ByteSource
@@ -228,7 +263,7 @@ VG_COMMANDS
         "A VIEW (MetaPackageFormat 22.17) is data: run over a content (a disc image, an archive), it lists the folders and "
         "files in it, each file's bytes as ranges of the content. The run is bounded (entries, names, fuel) and refused for "
         "anything a view may not list. --out: the listing to write (its CID is the VIEW layer's identity).",
-        { AsPath(Pos("description", "a VIEW description JSON")), AsPath(Pos("content", "the content it reads")), AsPath(Opt("out", "the .vgview listing to write")) },
+        { AsPath(Pos("description", "a VIEW description JSON")), AsPath(Pos("content", "the content it reads")), AsPath(Opt("out", "the .vgview listing to write")), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "view ls 'ISO9660 view v1.json' disc.iso --out disc.vgview" },
         { "coding::RunView", "coding::ViewListing", "coding::DecodeViewName", "coding::GoodViewPath", "coding::PrintablePath",
           "coding::ValidUtf8Text", "coding::ViewEntry::size" }, Needs::Config, false,
@@ -239,7 +274,7 @@ VG_COMMANDS
             const auto C = Map(Command::Str(A, "content"));
             std::vector<coding::ViewEntry> V;
             const double T0 = Now();
-            if (!coding::RunView(D, *C, V, Err)) throw std::runtime_error("the view: " + Err);
+            if (!coding::RunView(D, *C, V, Err, 1ull << 32, SideFiles(A))) throw std::runtime_error("the view: " + Err);
             const std::string L = coding::ViewListing(V);
             if (const std::string O = Command::Str(A, "out", ""); !O.empty()) Spit(O, reinterpret_cast<const uint8_t *>(L.data()), L.size());
             uint64_t Files = 0, Bytes = 0;
@@ -251,7 +286,7 @@ VG_COMMANDS
         "view verify", "check a stored .vgview listing: well formed, and what its description lists over its content",
         "Reads the listing as a mount would (refusing anything a listing may not hold), then runs the description over the "
         "content and compares byte for byte.",
-        { AsPath(Pos("description", "the VIEW description JSON")), AsPath(Pos("content", "the content it reads")), AsPath(Pos("listing", "the .vgview listing")) },
+        { AsPath(Pos("description", "the VIEW description JSON")), AsPath(Pos("content", "the content it reads")), AsPath(Pos("listing", "the .vgview listing")), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "view verify 'ISO9660 view v1.json' disc.iso disc.vgview" },
         { "coding::ReadViewListing" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
@@ -261,7 +296,7 @@ VG_COMMANDS
             const auto C = Map(Command::Str(A, "content"));
             std::vector<coding::ViewEntry> Stored, V;
             if (!coding::ReadViewListing(std::string(Ls.begin(), Ls.end()), Stored, Err, C->size())) throw std::runtime_error("the listing: " + Err);
-            if (!coding::RunView(D, *C, V, Err)) throw std::runtime_error("the view: " + Err);
+            if (!coding::RunView(D, *C, V, Err, 1ull << 32, SideFiles(A))) throw std::runtime_error("the view: " + Err);
             const bool Same = coding::ViewListing(V) == std::string(Ls.begin(), Ls.end());
             if (!Same) throw std::runtime_error("the listing is NOT what the description lists over this content");
             return json{{"entries", Stored.size()}, {"identical", true}};
@@ -270,7 +305,7 @@ VG_COMMANDS
     Command::RegisterGroup("tree", "TREE (.vgtz): an install as files over the bytes of its bases (views, archives, files), readable: a zip of TREE.txt, patches and adds");
     Command::Register({
         "tree make", "make a .vgtz: the target install's files read from its bases where they are found, the rest added",
-        "--bases: a JSON list, in BASE_SOURCES order: {\"cid\", \"kind\": \"view\"|\"zip\"|\"file\", \"path\", \"content\" (a view's)}; a zip's or file's "
+        "--bases: a JSON list, in BASE_SOURCES order: {\"cid\", \"kind\": \"view\"|\"zip\"|\"file\"|\"tree\", \"path\", \"content\" (a view's), \"bases\" (a tree's own, as these)}; a zip's or file's "
         "\"bytes\", and a view's \"content\", may be {\"kind\": \"delta\", \"path\": a .vgdelta, \"bases\": [bytes…]}: read through the delta, never rebuilt. "
         "Each target file is matched whole against every base file (BASE); else against the base file of its own path or name "
         "(DELTA: the copy runs the delta matcher finds, the rest added); else ADD. --target: the install, a folder or a STORE zip; or --target-bytes: a JSON file of its bytes (a delta chain, as above). "
@@ -540,7 +575,7 @@ VG_COMMANDS
         "(small inputs; the default reserves a lazy 4 GiB map, paid for only as the decode fills it).",
         { AsPath(Pos("description", "a description JSON, or a node whose CODED layers carry one")), AsPath(Pos("shipped", "the shipped file")), AsPath(Pos("content", "the content to write")),
           AsPath(Pos("record", "the record to write")), Opt("spacing", "shipped bytes between checkpoints", Type::Int),
-          Flag("in-memory", "decode into an ordinary buffer"), Flag("plain", "every decision in the record (no family)") },
+          Flag("in-memory", "decode into an ordinary buffer"), Flag("plain", "every decision in the record (no family)"), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "coding mint ~/x/BSA105.json 'Skyrim - Interface.bsa' Interface.content Interface.vgcr" },
         { "coding::MintInto", "coding::Mint", "coding::UsesPrediction", "coding::Lz4hcParser::parse", "coding::ZlibParser::ValidKnob",
           "coding::ZlibParser::ensure", "coding::ZlibParser::at", "coding::ZlibParser::reached", "coding::ZlibParser::lo", "coding::ZlibParser::kept",
@@ -550,6 +585,8 @@ VG_COMMANDS
             MmapByteSource S;
             if (!S.Map(Command::Str(A, "shipped"))) throw Command::BadArgs("cannot read " + Command::Str(A, "shipped"));
             const bool Plain = Command::Bool(A, "plain", false);
+            const auto SideF = SideFiles(A);
+            const auto Sides = SideSpans(SideF);
             const uint64_t Spacing = A.contains("spacing") ? static_cast<uint64_t>(Command::Int(A, "spacing")) : coding::SuggestedSpacing(D, S.n, Plain);
             std::vector<uint8_t> Rec;
             std::string Err;
@@ -559,7 +596,7 @@ VG_COMMANDS
             {
                 std::vector<uint8_t> Content;
                 const size_t Cap = static_cast<size_t>(std::min<uint64_t>(S.n * 64 + (1u << 20), 0xFFFFFFFFu));
-                if (!coding::Mint(D, S.p, static_cast<size_t>(S.n), 0, Cap, Spacing, Content, Rec, Err, !Plain))
+                if (!coding::Mint(D, S.p, static_cast<size_t>(S.n), 0, Cap, Spacing, Content, Rec, Err, !Plain, Sides))
                     throw std::runtime_error("refused: " + Err);
                 Len = Content.size();
                 Spit(Command::Str(A, "content"), Content.data(), Content.size());
@@ -570,7 +607,7 @@ VG_COMMANDS
                 void *Buf = ::mmap(nullptr, Cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
                 if (Buf == MAP_FAILED) throw std::runtime_error("cannot reserve the content buffer");
                 struct Unmap { void *P; size_t N; ~Unmap() { ::munmap(P, N); } } U{ Buf, Cap };
-                if (!coding::MintInto(D, S.p, static_cast<size_t>(S.n), 0, static_cast<uint8_t *>(Buf), Cap, Spacing, Len, Rec, Err, !Plain))
+                if (!coding::MintInto(D, S.p, static_cast<size_t>(S.n), 0, static_cast<uint8_t *>(Buf), Cap, Spacing, Len, Rec, Err, !Plain, Sides))
                     throw std::runtime_error("refused: " + Err);
                 Spit(Command::Str(A, "content"), static_cast<const uint8_t *>(Buf), Len);
             }
@@ -610,14 +647,16 @@ VG_COMMANDS
         "shipped bytes are generated through the predicted record, then minted plain, refused unless they code back "
         "bit-exact from the very same content. Takes about a mint's time. --spacing: as `coding mint`'s, for the plain record.",
         { AsPath(Pos("description", "a description JSON, or a node whose CODED layers carry one")), AsPath(Pos("record", "the predicted record")), AsPath(Pos("content", "the content")),
-          AsPath(Pos("out", "the plain record to write")), Opt("spacing", "shipped bytes between checkpoints", Type::Int) },
+          AsPath(Pos("out", "the plain record to write")), Opt("spacing", "shipped bytes between checkpoints", Type::Int),
+          AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "coding expand ~/x/BSA105.json Textures1.vgcq Textures1.content Textures1.vgcr" },
         { "coding::ExpandInto", "coding::CodedByteSource::predicted" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const coding::Description D = Described(Command::Str(A, "description"));
             auto Desc = Map(Command::Str(A, "description")), Rec = Map(Command::Str(A, "record")), Con = Map(Command::Str(A, "content"));
             std::string Err;
-            auto Probe = coding::CodedByteSource::Create(Desc, Rec, Con, 0, Err);
+            const auto SideF = SideFiles(A);
+            auto Probe = coding::CodedByteSource::Create(Desc, Rec, Con, 0, Err, SideF);
             if (!Probe) throw std::runtime_error("refused: " + Err);
             const uint64_t Sn = Probe->size(), Cn = Con->size();
             Probe.reset();
@@ -628,7 +667,7 @@ VG_COMMANDS
             struct Unmap { void *P; size_t N; ~Unmap() { if (P != MAP_FAILED) ::munmap(P, N); } } U1{ Sb, Sn + 1 }, U2{ Cb, Cn + 1 };
             std::vector<uint8_t> Plain;
             const double T0 = Now();
-            if (!coding::ExpandInto(Desc, Rec, Con, static_cast<uint8_t *>(Sb), Sn, static_cast<uint8_t *>(Cb), Cn, Spacing, Plain, Err))
+            if (!coding::ExpandInto(Desc, Rec, Con, static_cast<uint8_t *>(Sb), Sn, static_cast<uint8_t *>(Cb), Cn, Spacing, Plain, Err, SideF))
                 throw std::runtime_error("refused: " + Err);
             Spit(Command::Str(A, "out"), Plain.data(), Plain.size());
             return json{{"shipped", Sn}, {"predicted_record", Rec->size()}, {"plain_record", Plain.size()}, {"spacing", Spacing}, {"seconds", Now() - T0}};
@@ -637,7 +676,7 @@ VG_COMMANDS
     const auto Coded = [](const json &A, uint64_t Expect) {
         std::string Err;
         auto S = coding::CodedByteSource::Create(Map(Command::Str(A, "description")), Map(Command::Str(A, "record")),
-                                                 Map(Command::Str(A, "content")), Expect, Err);
+                                                 Map(Command::Str(A, "content")), Expect, Err, SideFiles(A));
         if (!S) throw std::runtime_error("refused: " + Err);
         return S;
     };
@@ -645,7 +684,7 @@ VG_COMMANDS
         "coding verify", "rebuild the shipped bytes through the read path (checkpoints, copy runs, the pool) and compare",
         "Every byte, front to back, as a game reading the mounted file would get it. Exit status says identical or not.",
         { AsPath(Pos("description", "a description JSON, or a node whose CODED layers carry one")), AsPath(Pos("record", "the record")), AsPath(Pos("content", "the content")),
-          AsPath(Pos("shipped", "the shipped file to compare with")) },
+          AsPath(Pos("shipped", "the shipped file to compare with")), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "coding verify ~/x/BSA105.json Interface.vgcr Interface.content 'Skyrim - Interface.bsa'" },
         { "coding::CodedByteSource::Create", "coding::CodedByteSource::pread", "coding::CodedByteSource::prefetch",
           "coding::CodedByteSource::size", "coding::CodedByteSource::checkpoints", "coding::CodedByteSource::segmentsDecoded",
@@ -662,7 +701,7 @@ VG_COMMANDS
     Command::Register({
         "coding cat", "rebuild the shipped bytes into a file",
         "", { AsPath(Pos("description", "a description JSON, or a node whose CODED layers carry one")), AsPath(Pos("record", "the record")), AsPath(Pos("content", "the content")),
-              AsPath(Pos("out", "the file to write")) },
+              AsPath(Pos("out", "the file to write")), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "coding cat ~/x/BSA105.json Interface.vgcr Interface.content rebuilt.bsa" },
         { "coding::CodedByteSource::Create" }, Needs::Config, false,
         [Coded](Command::Context &, const json &A) {

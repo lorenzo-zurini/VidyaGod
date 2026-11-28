@@ -299,6 +299,7 @@ public:
         //while its content moved on) — at its placed target, through its view.
         if (IsContent(S.Kind) && L.contains("SOURCE") && L["SOURCE"].is_string() && !Str(L["SOURCE"]).empty())
             return "C\x1f" + S.Kind + '\x1f' + Str(L["SOURCE"]) + '\x1f' + (L.contains("BASE_SOURCES") ? L["BASE_SOURCES"].dump() : std::string())
+                 + (L.contains("SIDES") ? "\x1fS" + L["SIDES"].dump() : std::string())
                  + '\x1f' + (L.contains("TARGET") ? Str(L["TARGET"]) : std::string("FILES")) + '\x1f' + S.Prefix + '\x1f' + ViewKey(S.Through);
         return "W\x1f" + S.Owner + '\x1f' + std::to_string(S.At);
     }
@@ -909,6 +910,7 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
             It.Own = NsPath(L.contains("TARGET") ? Str(L["TARGET"]) : std::string("FILES")).second;
             It.Target = Place(It.Own, S.Prefix);
             if ((S.Kind == "DELTA" || S.Kind == "CODED" || S.Kind == "VIEW" || S.Kind == "TREE") && L.contains("BASE_SOURCES")) It.BaseSources = L["BASE_SOURCES"];
+            if ((S.Kind == "CODED" || S.Kind == "VIEW") && L.contains("SIDES")) It.Sides = L["SIDES"];
             if (S.Kind == "CODED")
             {   //a coded stream: its format's description (the layer's own) and the name it appears by
                 It.Description = L.contains("DESCRIPTION") ? L["DESCRIPTION"] : json();
@@ -1175,6 +1177,7 @@ json PlanToJson(const Plan &P)
             E["payload"] = I.Payload; E["dir"] = I.Dir; E["source"] = I.Source; E["size"] = I.Size;
             E["view"] = I.View;
             if (!I.BaseSources.is_null()) E["base_sources"] = I.BaseSources;
+            if (!I.Sides.is_null()) E["sides"] = I.Sides;
             if (I.Kind == "CODED") { E["description"] = I.Description; E["name"] = I.Name; }
             if (!I.Except.empty()) E["except"] = I.Except;
         }

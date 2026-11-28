@@ -461,7 +461,8 @@ class Resolver:
         and facts by their writer (the occurrence and layer)."""
         L = s["layer"]
         if s["kind"] in CONTENT and L.get("SOURCE"):
-            return ("C", s["kind"], L["SOURCE"], json.dumps(L.get("BASE_SOURCES"), separators=(",", ":"), ensure_ascii=False) if "BASE_SOURCES" in L else "",
+            return ("C", s["kind"], L["SOURCE"], (json.dumps(L.get("BASE_SOURCES"), separators=(",", ":"), ensure_ascii=False) if "BASE_SOURCES" in L else "")
+                    + ("\x1fS" + json.dumps(L["SIDES"], separators=(",", ":"), ensure_ascii=False) if "SIDES" in L else ""),
                     L.get("TARGET", "FILES"), s["prefix"],
                     json.dumps(list(view_key_steps(s["view"])), sort_keys=True) if view_takes(s["view"]) else "")
         return ("W", s["owner"], s["at"])
@@ -695,6 +696,8 @@ class Resolver:
                         "from": s["from"], "at": s["at"]}
                 if k in ("DELTA", "CODED", "VIEW", "TREE") and "BASE_SOURCES" in L:   # its bases (a view: its content), by SOURCE CID, in order
                     item["base_sources"] = L["BASE_SOURCES"]
+                if k in ("CODED", "VIEW") and "SIDES" in L:   # ISA 10: its side inputs, by SOURCE CID, in order
+                    item["sides"] = L["SIDES"]
                 if k == "CODED":                                              # its description (inline) and its name
                     item["description"] = L.get("DESCRIPTION")
                     item["name"] = L.get("NAME", "")
@@ -910,6 +913,8 @@ def plan_json(plan):
             e.update(payload=it["payload"], dir=it["dir"], source=it["source"], size=it.get("size"), view=it["view"])
             if "base_sources" in it:
                 e["base_sources"] = it["base_sources"]
+            if "sides" in it:
+                e["sides"] = it["sides"]
             if it.get("except"):
                 e["except"] = it["except"]
             if it["kind"] == "CODED":

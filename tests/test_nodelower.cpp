@@ -537,6 +537,44 @@ TEST(a_view_lowers_over_its_content)
     CHECK(!Refused(Disc["LAYERS"][1]));
 }
 
+// SIDE INPUTS (ISA 10): a coded stream names the files its description reads beside its stream; they lower with it and
+// are mounted for their bytes; their count is the description's.
+TEST(a_coded_layer_lowers_with_its_side_inputs)
+{
+    const ordered_json Desc = { {"NAME", "is6"}, {"ISA", 10}, {"CODER", "BITS"}, {"SIDES", 2}, {"ENTRY", "@s"}, {"CODE", ordered_json::array({"@s", "byterun (su32 1 0)", "end"})} };
+    const ordered_json N = { {"CID", "n"}, {"LABEL", "n"}, {"LAYERS", ordered_json::array({
+        {{"FILE", "data1.cab.content"}, {"SOURCE", "QmCon"}, {"TARGET", "FILES/C:/g"}},
+        {{"FILE", "data1.hdr"}, {"SOURCE", "QmHdr"}, {"TARGET", "FILES/media"}},
+        {{"CODED", "data1.cab.vgcr"}, {"SOURCE", "QmRec"}, {"NAME", "data1.cab"}, {"BASE_SOURCES", ordered_json::array({"QmCon"})},
+         {"SIDES", ordered_json::array({"QmHdr"})}, {"DESCRIPTION", Desc}, {"TARGET", "FILES/C:/g"}} })} };
+    const ordered_json Take = { {"CID", "t"}, {"LABEL", "t"}, {"LAYERS", ordered_json::array({ {{"NODE", "n"}, {"TAKE", ordered_json::array({"FILES/C:/g/"})}} })} };
+    Fold::Library Lib;
+    Lib.Nodes["n"] = { &N, "/b" };
+    Lib.Nodes["t"] = { &Take, "/b" };
+    const auto Ops = NodeLower::ContentOps(Fold::Resolve(Lib, "t"));
+    const ordered_json *Coded = nullptr, *Hdr = nullptr;
+    for (const auto &[J, Op] : Ops) {
+        if (Op.value("TYPE", std::string()) == "VFSCodedLayer") Coded = &Op;
+        if (Op.contains("SOURCE") && Op["SOURCE"].value("CID", std::string()) == "QmHdr") Hdr = &Op;
+    }
+    CHECK(Coded && (*Coded)["SIDES"] == ordered_json::array({"QmHdr"}));
+    CHECK(Hdr && Hdr->value("BYTES_ONLY", false));                        // the TAKE leaves it out; the stream reads it
+    if (Coded) { const ordered_json Spec = ManifestModel::MakeVfsSpecLayer(*Coded, "/x/data1.cab.vgcr", ""); CHECK(Spec["sides"] == ordered_json::array({"QmHdr"})); }
+    ordered_json Bad = N["LAYERS"][2];
+    CHECK(!Refused(Bad));
+    Bad.erase("SIDES"); CHECK(Refused(Bad));                                                     // its description reads one
+    Bad = N["LAYERS"][2]; Bad["SIDES"] = ordered_json::array({"QmHdr", "QmX"}); CHECK(Refused(Bad));
+    Bad = N["LAYERS"][2]; Bad["SIDES"] = ordered_json::array({""}); CHECK(Refused(Bad));
+    Bad = N["LAYERS"][0]; Bad["SIDES"] = ordered_json::array({"QmHdr"}); CHECK(Refused(Bad));    // a FILE has none
+    // a side input that is also a file of the game stays shown (only the content is never a file)
+    const ordered_json All = { {"CID", "a"}, {"LABEL", "a"}, {"LAYERS", ordered_json::array({ {{"NODE", "n"}} })} };
+    Lib.Nodes["a"] = { &All, "/b" };
+    bool Shown = false;
+    for (const auto &[J, Op] : NodeLower::ContentOps(Fold::Resolve(Lib, "a")))
+        if (Op.contains("SOURCE") && Op["SOURCE"].value("CID", std::string()) == "QmHdr") Shown = !Op.value("BYTES_ONLY", false);
+    CHECK(Shown);
+}
+
 // A TREE over a VIEW of a disc (22.18): the tree mounts; the view is its file source only and the disc its view's bytes
 // only — neither shows. Teeth: leave the view showing beside the install; leave the disc unmounted.
 TEST(a_tree_lowers_over_its_view_and_disc)

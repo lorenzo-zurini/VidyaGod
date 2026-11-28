@@ -55,6 +55,7 @@ struct Item
     std::string Target;          // the placed target (FILES namespace stripped; guest coordinates)
     std::string Own;             // content: the layer's own target in its node (unplaced) — what TAKE addresses
     json        BaseSources;     // DELTA / CODED: BASE_SOURCES as written, the SOURCE CIDs of its bases in order
+    json        Sides;           // CODED / VIEW (ISA 10): SIDES as written, the SOURCE CIDs of its side inputs in order
     json        Description;     // CODED: its format's coding description (the layer's DESCRIPTION, inline)
     std::string Name;            // CODED: the file name the shipped stream appears by, in Target
     std::vector<std::string> Except;   // content: a re-provided copy — the paths (guest coordinates) it leaves to below
