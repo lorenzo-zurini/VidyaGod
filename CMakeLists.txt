@@ -727,6 +727,9 @@ add_gui_test(test_manifestmodel)
 # reasoned exclusion) that is not already listed as debt fails the build's tests; paid debt must leave the baseline.
 add_test(NAME cli_coverage COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/cli_coverage/cli_coverage.py
          --binary $<TARGET_FILE:VidyaGod> --build ${CMAKE_BINARY_DIR})
+# tree make, end to end: every base kind, every op, its refusals, the same bytes on a second run (tools/tree_make_check)
+add_test(NAME tree_make_e2e COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tree_make_check/tree_make_check.py
+         --binary $<TARGET_FILE:VidyaGod>)
 add_gui_test(test_vfsmount)
 add_gui_test(test_peers)
 add_gui_test(test_screensaver)

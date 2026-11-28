@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""tree make, end to end (the .vgtz mutation run, 2026-11-28: no test ran it past its arguments).
+
+    tree_make_check.py --binary <VidyaGod> [--keep DIR]
+
+Builds targets and bases of every kind (folders with links, modes and nesting; STORE zips made on Unix and not, with
+links, folders, deflated and out-of-order members; views over a toy content, a multi-extent file among them; deltas over
+one base and over two), runs `tree make`, and checks each tree's table line by line, its refusals, and that a second
+run writes the same bytes. Exit 1 on any mismatch."""
+import argparse, hashlib, json, os, shutil, stat, struct, subprocess, sys, tempfile, zipfile
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--binary", required=True)
+ap.add_argument("--keep")
+a = ap.parse_args()
+W = a.keep or tempfile.mkdtemp(prefix="tree_make_check_")
+os.makedirs(W, exist_ok=True)
+FAIL = []
+
+
+def run(*args, ok=True):
+    r = subprocess.run([a.binary, *args], capture_output=True, text=True, cwd=W)
+    if ok and r.returncode != 0:
+        FAIL.append(f"{' '.join(args[:3])}: exit {r.returncode}: {(r.stderr or r.stdout).strip()[-300:]}")
+    if not ok and r.returncode == 0:
+        FAIL.append(f"{' '.join(args[:3])}: expected a refusal, it succeeded")
+    return r
+
+
+def P(*n): return os.path.join(W, *n)
+
+
+def write(path, data, mode=None):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "wb") as f: f.write(data if isinstance(data, bytes) else data.encode())
+    if mode is not None: os.chmod(path, mode)
+
+
+def jsonfile(name, obj):
+    write(P(name), json.dumps(obj)); return P(name)
+
+
+def table(tree):
+    r = run("tree", "ls", tree)
+    return [l for l in r.stdout.splitlines() if l and not l.startswith(("VGTZ", "base\t", "entries", "bases"))]
+
+
+def ops(tree): return {l.split("\t")[1]: l.split("\t")[0] for l in table(tree)}
+
+
+def zip_store(path, members, unix=True):
+    """members: (name, data | None for a folder | ('link', target) | ('deflate', data))"""
+    with zipfile.ZipFile(path, "w") as z:
+        for name, d in members:
+            zi = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            zi.create_system = 3 if unix else 0
+            if d is None: zi.external_attr = (0o40755 << 16) if unix else 0x10; z.writestr(zi, b""); continue
+            if isinstance(d, tuple) and d[0] == "link":
+                zi.external_attr = 0o120777 << 16; z.writestr(zi, d[1]); continue
+            if isinstance(d, tuple) and d[0] == "deflate":
+                zi.compress_type = zipfile.ZIP_DEFLATED; zi.external_attr = (0o100644 << 16) if unix else 0; z.writestr(zi, d[1]); continue
+            zi.compress_type = zipfile.ZIP_STORED
+            zi.external_attr = (0o100644 << 16) if unix else 0
+            z.writestr(zi, d)
+
+
+def expect(what, got, want):
+    if got != want: FAIL.append(f"{what}: got {got!r}, want {want!r}")
+
+
+big = bytes((i * 7 + i // 251) & 0xFF for i in range(300000))
+text = "".join(f"key{i}=value {i}\n" for i in range(40))
+
+# ---- 1. a zip base, a folder target: same / range / pieces / patch / new (text and binary), links, modes, nesting
+zip_store(P("base.zip"), [("Game/", None), ("Game/game.exe", big), ("Game/config.ini", text), ("Game/data/", None),
+                          ("Game/data/blob.bin", big[:200000]), ("Readme.TXT", "read me\n"),
+                          ("Game/lnk", ("link", "game.exe")), ("Game/z.pak", ("deflate", b"z" * 5000)), ("a/b.bin", b"abcdef" * 1000)])
+T = P("t1")
+shutil.rmtree(T, ignore_errors=True)
+write(os.path.join(T, "Game/game.exe"), big, 0o755)
+write(os.path.join(T, "Game/config.ini"), text.replace("key7=value 7", "key7=CHANGED"))
+write(os.path.join(T, "Game/data/blob.bin"), big[:100000] + bytes(8000) + big[100000:200000])
+write(os.path.join(T, "Game/part.bin"), big[1000:51000])                                   # one run of a base file: range? (by name: none)
+write(os.path.join(T, "readme.txt"), "read me\n")                                          # its name matches Readme.TXT, case aside
+write(os.path.join(T, "Game/new.txt"), "a new text file\n")
+write(os.path.join(T, "Game/new.bin"), bytes(range(256)) * 50)
+write(os.path.join(T, "Game/empty.dat"), b"")
+write(os.path.join(T, "Game/deep/er/x.txt"), "deep\n")
+os.symlink("game.exe", os.path.join(T, "Game/run"))
+os.chmod(os.path.join(T, "Game/game.exe"), 0o4755)
+bases = jsonfile("b1.json", [{"cid": "bafybase", "kind": "zip", "path": P("base.zip")}])
+r = run("--json", "tree", "make", P("t1.vgtz"), "--target", T, "--bases", bases, "--work", W)
+o = ops(P("t1.vgtz"))
+expect("same over the zip", o.get("Game/game.exe"), "same")
+expect("a patched text file", o.get("Game/config.ini"), "patch")
+expect("pieces of a binary", o.get("Game/data/blob.bin"), "pieces")
+expect("a file matched by its name, case aside", o.get("readme.txt"), "same")
+expect("new text", o.get("Game/new.txt"), "new")
+expect("new binary", o.get("Game/new.bin"), "new")
+expect("an empty file", o.get("Game/empty.dat"), "new")
+expect("a link", o.get("Game/run"), "link")
+expect("nested folders", [k for k in o if k.startswith("Game/deep")], ["Game/deep", "Game/deep/er", "Game/deep/er/x.txt"])
+lines = {l.split("\t")[1]: l for l in table(P("t1.vgtz"))}
+expect("the setuid mode kept as permission bits only", lines.get("Game/game.exe", "").split("\t")[3], "755")
+if "pieces" in lines.get("Game/data/blob.bin", "") and "zero 8000" not in lines["Game/data/blob.bin"]:
+    FAIL.append("a zero run is a zero piece: " + lines["Game/data/blob.bin"][:200])
+with zipfile.ZipFile(P("t1.vgtz")) as z:
+    names = z.namelist()
+expect("the members", sorted(n for n in names if n != "TREE.txt"),
+       sorted(["add/Game/new.txt.add", "add/Game/new.bin.add.zst", "add/Game/part.bin.add.zst",
+               "add/Game/deep/er/x.txt.add", "patch/Game/config.ini.patch"]))
+h1 = hashlib.sha256(open(P("t1.vgtz"), "rb").read()).hexdigest()
+run("--json", "tree", "make", P("t1b.vgtz"), "--target", T, "--bases", bases, "--work", W)
+expect("a second run writes the same bytes", hashlib.sha256(open(P("t1b.vgtz"), "rb").read()).hexdigest(), h1)
+
+# ---- 2. a zip target not made on Unix, out of order, with a link and a folder; a zip base given as bytes
+zip_store(P("t2.zip"), [("z.txt", "zed\n"), ("A/", None), ("A/game.exe", big), ("A/lnk", ("link", "game.exe"))])
+zip_store(P("t2dos.zip"), [("z.txt", "zed\n"), ("A/game.exe", big)], unix=False)
+b2 = jsonfile("b2.json", [{"cid": "bafybase", "kind": "zip", "bytes": P("base.zip")}])
+run("--json", "tree", "make", P("t2.vgtz"), "--target", P("t2.zip"), "--bases", b2, "--work", W)
+o = ops(P("t2.vgtz")); expect("zip target: same by content", o.get("A/game.exe"), "same"); expect("zip target: its link", o.get("A/lnk"), "link")
+run("--json", "tree", "make", P("t2d.vgtz"), "--target", P("t2dos.zip"), "--bases", b2, "--work", W)
+expect("a zip made elsewhere: no mode", {l.split("\t")[1]: l.split("\t")[3] for l in table(P("t2d.vgtz")) if l.startswith(("same", "new"))}.get("z.txt"), "-")
+
+# ---- 3. a view base over a toy content (folders, a file in two extents); a view base given as {kind: file} content
+desc = {"NAME": "two parts", "ISA": 10, "MODE": "VIEW", "NAMES": "ascii", "ENTRY": "@v",
+        "CODE": ["@v", "echar 100", "edir", "echar 100", "echar 47", "echar 102", "epart 512 4", "epart 1024 4", "efin",
+                 "echar 103", "efinish 2048 6", "end"]}
+content = bytearray(4096); content[512:516] = b"ABCD"; content[1024:1028] = b"EFGH"; content[2048:2054] = b"gggggg"
+write(P("disc.img"), bytes(content)); write(P("view.json"), json.dumps(desc))
+run("view", "ls", P("view.json"), P("disc.img"), "--out", P("disc.vgview"))
+T3 = P("t3"); shutil.rmtree(T3, ignore_errors=True)
+write(os.path.join(T3, "d/f"), b"ABCDEFGH"); write(os.path.join(T3, "g"), b"gggggg"); write(os.path.join(T3, "h"), b"gggggg-more")
+b3 = jsonfile("b3.json", [{"cid": "bafyview", "kind": "view", "path": P("disc.vgview"), "content": {"kind": "file", "path": P("disc.img")}}])
+run("--json", "tree", "make", P("t3.vgtz"), "--target", T3, "--bases", b3, "--work", W)
+o = ops(P("t3.vgtz")); expect("a file of two extents, whole", o.get("d/f"), "same"); expect("a view file", o.get("g"), "same")
+write(P("short.img"), bytes(content[:1000]))
+b3s = jsonfile("b3s.json", [{"cid": "bafyview", "kind": "view", "path": P("disc.vgview"), "content": P("short.img")}])
+run("--json", "tree", "make", P("t3s.vgtz"), "--target", T3, "--bases", b3s, "--work", W, ok=False)   # a listing past its content
+
+# ---- 4. a delta over one base and over two; a delta that does not read
+write(P("one.bin"), big[:150000]); write(P("two.bin"), big[150000:])
+write(P("whole.bin"), big[:150000] + b"!" * 100 + big[150000:])
+run("vfs", "delta", P("d2.vgdelta"), "--make", "--base", P("one.bin"), "--base", P("two.bin"), "--target", P("whole.bin"))
+zip_store(P("tz.zip"), [("whole.bin", big[:150000] + b"!" * 100 + big[150000:]), ("x.txt", "x\n")])
+run("vfs", "delta", P("tz.vgdelta"), "--make", "--base", P("base.zip"), "--target", P("tz.zip"))
+tb = jsonfile("tb.json", {"kind": "delta", "path": P("tz.vgdelta"), "bases": [P("base.zip")]})
+b4 = jsonfile("b4.json", [{"cid": "bafyd", "kind": "file", "bytes": {"kind": "delta", "path": P("d2.vgdelta"), "bases": [P("one.bin"), {"kind": "file", "path": P("two.bin")}]}}])
+run("--json", "tree", "make", P("t4.vgtz"), "--target-bytes", tb, "--bases", b4, "--work", W)
+o = ops(P("t4.vgtz")); expect("a file over a delta over two bases", o.get("whole.bin"), "same")
+write(P("junk.vgdelta"), b"not a delta at all" * 10)
+bj = jsonfile("bj.json", [{"cid": "bafyd", "kind": "file", "bytes": {"kind": "delta", "path": P("junk.vgdelta"), "bases": [P("one.bin")]}}])
+run("--json", "tree", "make", P("tj.vgtz"), "--target-bytes", tb, "--bases", bj, "--work", W, ok=False)
+
+# ---- 5. a tree base: a chain
+b5 = jsonfile("b5.json", [{"cid": "bafyt1", "kind": "tree", "path": P("t1.vgtz"), "bases": [{"cid": "bafybase", "kind": "zip", "path": P("base.zip")}]}])
+T5 = P("t5"); shutil.rmtree(T5, ignore_errors=True); shutil.copytree(T, T5, symlinks=True)
+os.remove(os.path.join(T5, "Game/new.txt"))
+run("--json", "tree", "make", P("t5.vgtz"), "--target", T5, "--bases", b5, "--work", W)
+o = ops(P("t5.vgtz")); expect("over its predecessor: the patched file same", o.get("Game/config.ini"), "same")
+expect("a deleted file is absent", "Game/new.txt" in o, False)
+
+# ---- 6. refusals
+jsonfile("notlist.json", {"kind": "zip"})
+run("--json", "tree", "make", P("x.vgtz"), "--target", T, "--bases", P("notlist.json"), "--work", W, ok=False)
+T6 = P("t6"); shutil.rmtree(T6, ignore_errors=True); os.makedirs(T6)
+os.symlink("/etc/passwd", os.path.join(T6, "abs"))
+run("--json", "tree", "make", P("x.vgtz"), "--target", T6, "--bases", bases, "--work", W, ok=False)    # a link leaving the tree
+zip_store(P("tlong.zip"), [("long", ("link", "x" * 5000))])
+run("--json", "tree", "make", P("x.vgtz"), "--target", P("tlong.zip"), "--bases", bases, "--work", W, ok=False)   # a link over 4096 bytes
+zip_store(P("tdef.zip"), [("a.txt", ("deflate", b"a" * 1000))])
+run("--json", "tree", "make", P("x.vgtz"), "--target", P("tdef.zip"), "--bases", bases, "--work", W, ok=False)   # a compressed target
+with zipfile.ZipFile(P("tdup.zip"), "w") as z:
+    z.writestr("a.txt", "1"); z.writestr("b.txt", "2")
+raw = open(P("tdup.zip"), "rb").read().replace(b"b.txt", b"a.txt"); write(P("tdup.zip"), raw)
+run("--json", "tree", "make", P("x.vgtz"), "--target", P("tdup.zip"), "--bases", bases, "--work", W, ok=False)   # a path twice
+jsonfile("badkind.json", [{"cid": "bafyx", "kind": "rar", "path": P("base.zip")}])
+run("--json", "tree", "make", P("x.vgtz"), "--target", T, "--bases", P("badkind.json"), "--work", W, ok=False)
+for n in ("x.vgtz", "x.vgtz.making"):
+    if os.path.exists(P(n)): FAIL.append("a refused run left " + n)
+
+if not a.keep: shutil.rmtree(W, ignore_errors=True)
+if FAIL:
+    print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
+print("tree_make_check: OK (6 groups)")
