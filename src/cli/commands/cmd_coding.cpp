@@ -24,6 +24,8 @@
 #include <cstring>
 #include <fstream>
 #include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace
 {
@@ -611,12 +613,13 @@ VG_COMMANDS
         "with a family mints a PREDICTED record (only what the encoder did otherwise than its family: small, for keeping and "
         "sending; a machine reads its expansion, `coding expand`); --plain mints every decision. --spacing: shipped bytes "
         "between checkpoints (default: what the description suits). --in-memory: hold the content in an ordinary buffer "
-        "(small inputs; the default reserves a lazy 4 GiB map, paid for only as the decode fills it).",
+        "(small inputs; the default reserves a lazy 4 GiB map, paid for only as the decode fills it; at WIDTH 64 the content "
+        "file itself, as <content>.part: a sparse file mapped shared, so a content past 4 GiB fills disk, not memory).",
         { AsPath(Pos("description", "a description JSON, or a node whose CODED layers carry one")), AsPath(Pos("shipped", "the shipped file")), AsPath(Pos("content", "the content to write")),
           AsPath(Pos("record", "the record to write")), Opt("spacing", "shipped bytes between checkpoints", Type::Int),
           Flag("in-memory", "decode into an ordinary buffer"), Flag("plain", "every decision in the record (no family)"), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "coding mint ~/x/BSA105.json 'Skyrim - Interface.bsa' Interface.content Interface.vgcr" },
-        { "coding::MintInto", "coding::Mint", "coding::UsesPrediction", "coding::SwapPairs", "coding::LzmaKnob", "coding::Lz4hcParser::parse", "coding::ZlibParser::ValidKnob",
+        { "coding::MintInto", "coding::Mint", "coding::MaxContent", "coding::UsesPrediction", "coding::SwapPairs", "coding::LzmaKnob", "coding::Lz4hcParser::parse", "coding::ZlibParser::ValidKnob",
           "coding::ZlibParser::ensure", "coding::ZlibParser::at", "coding::ZlibParser::reached", "coding::ZlibParser::lo", "coding::ZlibParser::kept",
           "coding::ZlibParser::tokens" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
@@ -639,6 +642,30 @@ VG_COMMANDS
                     throw std::runtime_error("refused: " + Err);
                 Len = Content.size();
                 Spit(Command::Str(A, "content"), Content.data(), Content.size());
+            }
+            else if (D.width == 64)
+            {   //WIDTH 64 (contents past 4 GiB): a file beside the content, mapped shared and sparse, is the buffer, so what the
+                //decode fills is page cache written back to disk, never anonymous memory a big content would exhaust. It
+                //becomes the content only once it codes back and is on disk (fsync); on any other end it goes
+                const std::string Out = Command::Str(A, "content"), Part = Out + ".part";
+                const size_t Cap = static_cast<size_t>(coding::MaxContent(D));
+                struct PartFile { std::string P; int F = -1; bool Keep = false;
+                    ~PartFile() { if (F >= 0) ::close(F); if (!Keep) ::unlink(P.c_str()); } } Pf{ Part };
+                Pf.F = ::open(Part.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (Pf.F < 0) throw std::runtime_error("cannot create " + Part);
+                if (::ftruncate(Pf.F, static_cast<off_t>(Cap)) != 0) throw std::runtime_error("cannot size " + Part + " (a sparse file of 1 TiB: the file system must allow it)");
+                void *Buf = ::mmap(nullptr, Cap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, Pf.F, 0);
+                if (Buf == MAP_FAILED) throw std::runtime_error("cannot map " + Part);
+                bool Ok = false;
+                {   struct Unmap { void *P; size_t N; ~Unmap() { ::munmap(P, N); } } U{ Buf, Cap };
+                    Ok = coding::MintInto(D, S.p, static_cast<size_t>(S.n), 0, static_cast<uint8_t *>(Buf), Cap, Spacing, Len, Rec, Err, !Plain, Sides);
+                    if (Ok && ::msync(Buf, Len ? Len : 1, MS_SYNC) != 0) throw std::runtime_error("cannot write " + Part + " back to disk"); }
+                if (!Ok) throw std::runtime_error("refused: " + Err);
+                if (::ftruncate(Pf.F, static_cast<off_t>(Len)) != 0 || ::fsync(Pf.F) != 0) throw std::runtime_error("cannot write " + Part);
+                const int Fd = Pf.F; Pf.F = -1;
+                if (::close(Fd) != 0) throw std::runtime_error("cannot write " + Part);
+                if (::rename(Part.c_str(), Out.c_str()) != 0) throw std::runtime_error("cannot name " + Out);
+                Pf.Keep = true;
             }
             else
             {

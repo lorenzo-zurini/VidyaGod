@@ -529,6 +529,20 @@ TEST(a_view_lowers_over_its_content)
         CHECK(Spec["bases"] == ordered_json::array({"QmDisc"}));
         CHECK_EQ(Spec.value("cid", std::string()), std::string("QmList"));
     }
+    //its side inputs (an InstallShield view's header): lowered with it and named in its mount layer, so the FS hides them
+    //wherever it hides the view
+    {   ordered_json SD = Desc; SD["SIDES"] = 2;
+        const ordered_json DiscS = { {"CID", "ds"}, {"LABEL", "ds"}, {"LAYERS", ordered_json::array({
+            {{"FILE", "disc.iso"}, {"SOURCE", "QmDisc"}, {"TARGET", "FILES/media"}},
+            {{"FILE", "data1.hdr"}, {"SOURCE", "QmHdr"}, {"TARGET", "FILES/C:/g"}},
+            {{"VIEW", "disc.vgview"}, {"SOURCE", "QmList"}, {"BASE_SOURCES", ordered_json::array({"QmDisc"})}, {"SIDES", ordered_json::array({"QmHdr"})}, {"DESCRIPTION", SD}, {"TARGET", "FILES/C:/g"}} })} };
+        Fold::Library L2; L2.Nodes["ds"] = { &DiscS, "/b" };
+        const ordered_json *V2 = nullptr;
+        const auto Ops2 = NodeLower::ContentOps(Fold::Resolve(L2, "ds"));
+        for (const auto &[J, Op] : Ops2) if (Op.value("TYPE", std::string()) == "VFSViewLayer") V2 = &Op;
+        CHECK(V2 && (*V2)["SIDES"] == ordered_json::array({"QmHdr"}));
+        if (V2) CHECK(ManifestModel::MakeVfsSpecLayer(*V2, "/x/disc.vgview", "")["sides"] == ordered_json::array({"QmHdr"}));
+    }
     ordered_json Bad = Disc["LAYERS"][1];
     Bad.erase("BASE_SOURCES"); CHECK(Refused(Bad));
     Bad = Disc["LAYERS"][1]; Bad["BASE_SOURCES"] = ordered_json::array({"a", "b"}); CHECK(!Refused(Bad));     // several, joined (a disc's tracks)

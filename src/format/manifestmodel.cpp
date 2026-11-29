@@ -745,6 +745,8 @@ nlohmann::ordered_json MakeVfsSpecLayer(const nlohmann::ordered_json &Sub, const
         J["description"] = Sub.value("DESCRIPTION", nlohmann::ordered_json());
         if (Sub.contains("SIDES") && Sub["SIDES"].is_array() && !Sub["SIDES"].empty()) J["sides"] = Sub["SIDES"];   // ISA 10: its side inputs, by CID
     }
+    //A view's side inputs: names only (its listing was made with them), so the FS hides them wherever it hides the view
+    if (LType == "view" && Sub.contains("SIDES") && Sub["SIDES"].is_array() && !Sub["SIDES"].empty()) J["sides"] = Sub["SIDES"];
     //RUNTIME-SOURCED: this layer reads from a path that only exists once something ELSE is mounted (a prefix
     //assembly layer under %RunnerMount%). Recorded here because it is the last place that still has the node —
     //by the time a plan is inspected the source is a resolved absolute path indistinguishable from any other.

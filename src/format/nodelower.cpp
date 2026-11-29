@@ -78,7 +78,7 @@ ordered_json ContentOp(const std::string &Kind, const std::string &Payload, cons
                        const std::string &Name = std::string(), const ordered_json &Sides = ordered_json())
 {
     ordered_json L = { {"TYPE", VfsType(Kind)}, {"PATH", Payload} };
-    if (Kind == "CODED" && Sides.is_array() && !Sides.empty()) L["SIDES"] = Sides;   // its side inputs, by SOURCE CID, in order
+    if ((Kind == "CODED" || Kind == "VIEW") && Sides.is_array() && !Sides.empty()) L["SIDES"] = Sides;   // its side inputs, by SOURCE CID, in order (a view's: names only, hidden with it)
     if (!Target.empty()) L["TARGET"] = Target;
     if (BaseSources.is_array()) L["BASE_SOURCES"] = BaseSources;   // a delta's bases, by SOURCE CID, in order
     //a coded stream: its description (the layer's own, carried whole) and the name it appears by
