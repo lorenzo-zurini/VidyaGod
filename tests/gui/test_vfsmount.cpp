@@ -23,6 +23,7 @@
         catch (...) { QFAIL(#Expr " threw"); }                                                                 \
     } while (0)
 #include "vfsmount.h"
+#include "cli/climodes.h"   // ReadMount: the audit's read check
 #include "launchparams.h"
 #include "commonutils.h"
 #include "launchresolver.h"
@@ -423,6 +424,27 @@ private slots:
         CP.SubComponentsArray = json::array({ DirLayer("content", "game") });
         VfsMount::BuildLayerSpec(CP);
         QVERIFY2(C.Lines.empty(), "a healthy plan must be quiet, or the noise stops meaning anything");
+    }
+
+    // The audit's read check (launch audit --read): a plan's mount opened here and every file read. Teeth: read
+    // nothing (the file count), skip failures (a delta that cannot rebuild reads clean), forget specs read (the skip).
+    void the_read_check_reads_every_file_and_names_a_layer_that_does_not_read()
+    {
+        ContainerParams CP = Make();
+        CP.SubComponentsArray = json::array({ DirLayer("content", "game") });
+        {   std::ofstream(std::filesystem::path(Root.path().toStdString()) / "PKG" / "content" / "a.txt") << "hello";
+            std::filesystem::create_directories(std::filesystem::path(Root.path().toStdString()) / "PKG" / "content" / "sub");
+            std::ofstream(std::filesystem::path(Root.path().toStdString()) / "PKG" / "content" / "sub" / "b.bin") << std::string(200000, 'x'); }
+        std::unordered_set<std::string> Seen;
+        const auto Good = CliModes::ReadMount(VfsMount::BuildLayerSpec(CP), &Seen);
+        QVERIFY2(Good.Problem.empty(), Good.Problem.c_str());
+        QCOMPARE(Good.Files, size_t(2));
+        QCOMPARE(Good.Bytes, uint64_t(5 + 2 * 65536));
+        QVERIFY(CliModes::ReadMount(VfsMount::BuildLayerSpec(CP), &Seen).Skipped);
+        //a delta whose bytes are no delta: the end does not read
+        CP.SubComponentsArray.push_back(DeltaLayer("d/x.vgdelta", "game", json::array({"bafkreinothere"})));
+        const auto Bad = CliModes::ReadMount(VfsMount::BuildLayerSpec(CP), &Seen);
+        QVERIFY2(!Bad.Problem.empty(), "a delta that cannot rebuild must not read clean");
     }
 
     // ---- cross-namespace nesting is gated off for every classic chain ----

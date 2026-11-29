@@ -9,6 +9,12 @@
 #include "launchparams.h"
 #include "vfsmount.h"
 #include "varsubst.h"
+#include "layerspec.h"   // the read check: the mount spec, as VidyaGodFS reads it
+#include "overlay.h"
+#include "treeplan.h"
+#include "vfsops.h"
+#include <functional>
+#include <unordered_set>
 
 #include <algorithm>
 #include <filesystem>
@@ -96,7 +102,69 @@ void CheckLayers(const Node &N, const std::string &Pkg, std::vector<Finding> &Ou
 
 } // namespace
 
-int CliModes::RunAuditPackages(nlohmann::ordered_json &GlobalConfigJSON, const std::string &Scope)
+CliModes::MountRead CliModes::ReadMount(const nlohmann::ordered_json &Plan, std::unordered_set<std::string> *Seen)
+{
+    MountRead R;
+    nlohmann::ordered_json S = Plan;
+    S["readonly"] = true; S["writelayer"] = nullptr;
+    nlohmann::ordered_json Ls = nlohmann::ordered_json::array();
+    size_t Left = 0;
+    for (const auto &L : S.value("layers", nlohmann::ordered_json::array()))
+    {
+        const std::string Src = L.is_object() ? L.value("source", std::string()) : std::string();
+        std::error_code Ec;
+        if (!Src.empty() && !std::filesystem::exists(Src, Ec)) { ++Left; continue; }   // (made at run time, or reported missing)
+        Ls.push_back(L);
+    }
+    S["layers"] = Ls;
+    const std::string Text = S.dump();
+    if (Seen && !Seen->insert(Text).second) { R.Skipped = true; return R; }
+    Spec Sp; std::string Err;
+    if (!ParseSpecText(Text, Sp, Err)) { R.Kind = "mount-spec"; R.Problem = "its mount spec does not parse: " + Err; return R; }
+    //the plan of the tree first: a delta whose bases are not here, or whose bytes do not rebuild, mounts NOTHING (a
+    //game missing files reads clean), so every zip's and delta's bytes are built as the mount would build them
+    {   const TreePlan P = PlanTree(Sp);
+        LayerBytes B(Sp, P, std::vector<bool>(Sp.layers.size(), false));
+        std::string Why;
+        for (size_t I = 0; I < Sp.layers.size(); ++I)
+            if (Sp.layers[I].type == LayerType::Delta || Sp.layers[I].type == LayerType::Zip) { std::string E; if (!B.Get(I, &E) && Why.empty()) Why = "layer " + std::to_string(I) + " (" + Sp.layers[I].source + "): " + (E.empty() ? "does not read" : E); }
+        if (!P.problems.empty()) { R.Kind = "mount-plan"; R.Problem = P.problems.front() + (P.problems.size() > 1 ? " (+" + std::to_string(P.problems.size() - 1) + " more)" : std::string()); return R; }
+        if (!Why.empty()) { R.Kind = "mount-bytes"; R.Problem = Why; return R; }
+    }
+    VfsState V;
+    if (!V.Init(Sp, Err)) { R.Kind = "mount-init"; R.Problem = "its mount does not open: " + Err + (Left ? " (" + std::to_string(Left) + " run-time layer(s) left out)" : std::string()); return R; }
+    size_t Bad = 0; std::string First;
+    std::vector<char> Buf(64 << 10);
+    std::function<void(const std::string &, int)> Walk = [&](const std::string &Dir, int Depth) {
+        if (Depth > 64) return;
+        std::vector<std::pair<std::string, VfsAttr>> Kids;
+        if (VfsReaddirTyped(V, Dir, [&](const std::string &Name, const VfsAttr &A) { if (Name != "." && Name != "..") Kids.push_back({Name, A}); }) != 0)
+        { ++Bad; if (First.empty()) First = "cannot list '" + Dir + "'"; return; }
+        for (const auto &[Name, A] : Kids)
+        {
+            const std::string P = Dir.empty() ? Name : Dir + "/" + Name;
+            if (A.isDir) { Walk(P, Depth + 1); continue; }
+            if (A.isSymlink) continue;
+            OpenFile *Of = nullptr;
+            if (VfsOpen(V, P, 0, Of) != 0 || !Of) { ++Bad; if (First.empty()) First = "cannot open '" + P + "'"; continue; }
+            ++R.Files;
+            for (const uint64_t At : { (uint64_t)0, A.size > Buf.size() ? A.size - Buf.size() : (uint64_t)0 })
+            {
+                const size_t Want = (size_t)std::min<uint64_t>(Buf.size(), A.size - std::min(At, A.size));
+                const ssize_t Got = VfsRead(Of, Buf.data(), Want, At);
+                if (Got != (ssize_t)Want) { ++Bad; if (First.empty()) First = "'" + P + "' reads " + std::to_string(Got) + " of " + std::to_string(Want) + " bytes at " + std::to_string(At); break; }
+                R.Bytes += Want;
+                if (A.size <= Buf.size()) break;
+            }
+            VfsRelease(Of);
+        }
+    };
+    Walk("", 0);
+    if (Bad) { R.Kind = "mount-read"; R.Problem = std::to_string(Bad) + " file(s) or folder(s) do not read; first: " + First; }
+    return R;
+}
+
+int CliModes::RunAuditPackages(nlohmann::ordered_json &GlobalConfigJSON, const std::string &Scope, bool Read)
 {
     NodeIndex Index = PackageCatalog::BuildCatalogIndex(GlobalConfigJSON);
 
@@ -212,6 +280,19 @@ int CliModes::RunAuditPackages(nlohmann::ordered_json &GlobalConfigJSON, const s
             Captured.push_back({Lv, Ctx + ": " + Msg});
     });
 
+    //THE READ CHECK (--read): the end's mount opened here, as the FUSE helper opens it (read-only; the layers a launch
+    //makes at run time — the prefix, the runner's build — left out), its tree walked, and the first and last 64 KiB
+    //of every file read: a delta that does not rebuild, a record that does not code back, a tree whose base is not
+    //there all fail HERE, offline, not at Play. A spec already read (rows sharing their layers) is read once.
+    std::unordered_set<std::string> ReadSpecs;
+    size_t ReadEnds = 0, ReadFiles = 0; uint64_t ReadBytes = 0;
+    const auto ReadCheck = [&](const std::string &Id, const std::string &Pkg, const nlohmann::ordered_json &Plan) {
+        CliModes::MountRead R = CliModes::ReadMount(Plan, &ReadSpecs);
+        if (R.Skipped) return;
+        ++ReadEnds; ReadFiles += R.Files; ReadBytes += R.Bytes;
+        if (!R.Problem.empty()) Findings.push_back({Id, Pkg, R.Kind, R.Problem, true});
+    };
+
     for (const std::string &Id : Launchables)
     {
         const Node *N = Index.Find(Id);
@@ -251,6 +332,7 @@ int CliModes::RunAuditPackages(nlohmann::ordered_json &GlobalConfigJSON, const s
             //("data/mian.zip") validates clean, audits clean, mounts EMPTY and the game silently misses content.
             const nlohmann::ordered_json Plan = VfsMount::BuildLayerSpec(CP);
             (void)VfsMount::ReportMissingSources(Plan, /*SkipRuntimeSourced=*/true);
+            if (Read) ReadCheck(Id, Pkg, Plan);
             if (VfsMount::RunnerShipsMountableBuild(CP))
                 (void)VfsMount::ReportMissingSources(VfsMount::BuildRunnerLayerSpec(CP), true);
         }
@@ -283,6 +365,7 @@ int CliModes::RunAuditPackages(nlohmann::ordered_json &GlobalConfigJSON, const s
     std::map<std::string, std::vector<const Finding*>> ByPkg;
     for (const auto &F : Findings) ByPkg[F.Package].push_back(&F);
 
+    if (Read) LogOut("audit", "read check: " + std::to_string(ReadEnds) + " mounts opened, " + std::to_string(ReadFiles) + " files read (" + std::to_string(ReadBytes >> 20) + " MiB)");
     size_t Errors = 0, Warnings = 0;
     for (const auto &F : Findings) (F.Error ? Errors : Warnings)++;
 

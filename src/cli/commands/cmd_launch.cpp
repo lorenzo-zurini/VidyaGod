@@ -310,9 +310,10 @@ VG_COMMANDS
         "launch audit", "resolve every launchable and report what is wrong (the --audit-packages report)",
         "Every launchable of the library (or --scope: a package's UID or folder) resolved in this process, and the "
         "warnings, errors and silently inert authoring each produced; non-zero exit when anything was found.",
-        { Opt("scope", "a package (UID or folder name)") }, { "launch audit", "launch audit --scope 749" }, { "CliModes::RunAuditPackages" }, Needs::Config, false,
+        { Opt("scope", "a package (UID or folder name)"), Flag("read", "also open every end's mount here and read the start and end of every file (every delta, record and tree built)") },
+        { "launch audit", "launch audit --scope 749", "launch audit --read" }, { "CliModes::RunAuditPackages", "CliModes::ReadMount" }, Needs::Config, false,
         [](Command::Context &C, const json &A) {
-            const int Rc = CliModes::RunAuditPackages(*C.Config, Command::Str(A, "scope", ""));
+            const int Rc = CliModes::RunAuditPackages(*C.Config, Command::Str(A, "scope", ""), Command::Bool(A, "read", false));
             if (Rc != 0) throw std::runtime_error("the audit found problems (listed above)");
             return json{{"clean", true}};
         }, {} });

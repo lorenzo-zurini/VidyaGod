@@ -1,6 +1,7 @@
 #ifndef CLIMODES_H
 #define CLIMODES_H
 
+#include <unordered_set>
 #include "manifestmodel.h"
 #include "ipfswrapper.h"
 #include "commonutils.h"   // Diagnostics::Report
@@ -42,7 +43,13 @@ int RunMaintenanceModes(LaunchParameters &LP, nlohmann::ordered_json &GlobalConf
 // --audit-packages: resolve EVERY launchable in-process and report the warnings/errors nobody reads, plus static
 // checks for authoring that silently does nothing. Non-zero exit when anything was found (so it can gate a
 // publish). See cliaudit.cpp for why static validation is not enough.
-int RunAuditPackages(nlohmann::ordered_json &GlobalConfigJSON, const std::string &Scope = {});
+//An end's mount opened in this process as the FUSE helper opens it (read-only; layers whose source is made at run
+//time left out), its tree walked and the first and last 64 KiB of every file read. Seen: specs already read (Skipped).
+struct MountRead { bool Skipped = false; size_t Files = 0; uint64_t Bytes = 0; std::string Kind, Problem; };
+MountRead ReadMount(const nlohmann::ordered_json &Plan, std::unordered_set<std::string> *Seen = nullptr);
+//Read: also open every end's mount (in this process, no FUSE) and read the start and the end of every file it shows:
+//every zip, delta, coded, decoded, tree and view layer built as a launch builds it.
+int RunAuditPackages(nlohmann::ordered_json &GlobalConfigJSON, const std::string &Scope = {}, bool Read = false);
 int RunNodeLaunch      (LaunchParameters &LP, nlohmann::ordered_json &GlobalConfigJSON, QDir &AppDataDir);
 //One launch of a node (or of a tile's row): resolve it and — unless ResolveOnly — build its runtime, run it to its
 //exit and take the runtime down; what --node / --tile do, and the `launch` commands. Returns the exit code (0: a
