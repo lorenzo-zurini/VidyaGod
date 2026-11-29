@@ -143,10 +143,7 @@ TreeBaseFiles LoadTreeBase(const json &B)
         for (const auto &E : V)
         {
             if (E.dir) continue;
-            if (E.extents.size() == 1) { Out.files.push_back({ E.path, std::make_shared<SliceByteSource>(C, E.extents[0].first, E.extents[0].second) }); continue; }
-            std::vector<std::shared_ptr<ByteSource>> Parts;
-            for (const auto &[O, N] : E.extents) Parts.push_back(std::make_shared<SliceByteSource>(C, O, N));
-            Out.files.push_back({ E.path, std::make_shared<ConcatByteSource>(Parts) });
+            Out.files.push_back({ E.path, coding::ViewFileBytes(E, C) });
         }
         return Out;
     }
@@ -313,6 +310,35 @@ VG_COMMANDS
             const bool Same = coding::ViewListing(V) == std::string(Ls.begin(), Ls.end());
             if (!Same) throw std::runtime_error("the listing is NOT what the description lists over this content");
             return json{{"entries", Stored.size()}, {"identical", true}};
+        }, {} });
+
+    Command::Register({
+        "view cat", "write one file of a .vgview listing over its content: its parts in order (content ranges, the bytes the view wrote)",
+        "Reads the listing as a mount would and writes the named file's bytes to --out (a cue sheet a disc view writes, a "
+        "track, any listed file). The listing is not checked against a run: `view verify` does that.",
+        { AsPath(Pos("content", "the content it reads")), AsPath(Pos("listing", "the .vgview listing")), Pos("path", "the listed file"),
+          AsPath(Opt("out", "where to write its bytes")), AsPath(Opt("more", "more content joined after it, in order (again for each: --more track2.bin --more track3.bin)")) },
+        { "view cat disc.bin disc.vgview 'disc.cue' --more track2.bin --out disc.cue" },
+        { "coding::ViewFileBytes", "coding::ViewEntry::written" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const auto Ls = Slurp(Command::Str(A, "listing"));
+            const auto C = ViewContent(A);
+            std::vector<coding::ViewEntry> V; std::string Err;
+            if (!coding::ReadViewListing(std::string(Ls.begin(), Ls.end()), V, Err, C->size())) throw std::runtime_error("the listing: " + Err);
+            const std::string Want = Command::Str(A, "path");
+            for (const auto &E : V) {
+                if (E.path != Want) continue;
+                if (E.dir) throw Command::BadArgs("'" + Want + "' is a folder");
+                const auto F = coding::ViewFileBytes(E, C);
+                std::vector<uint8_t> B((size_t)F->size());
+                if (!B.empty() && !F->preadAll(B.data(), B.size(), 0)) throw std::runtime_error("its bytes did not read");
+                const std::string O = Command::Str(A, "out", "");
+                if (O.empty()) throw Command::BadArgs("--out: where to write its bytes");
+                Spit(O, B.data(), B.size());
+                uint64_t W = 0; for (size_t i = 0; i < E.extents.size(); ++i) if (E.written(i)) W += E.extents[i].second;
+                return json{{"path", Want}, {"bytes", B.size()}, {"written", W}, {"parts", E.extents.size()}};
+            }
+            throw Command::BadArgs("the listing has no '" + Want + "'");
         }, {} });
 
     Command::RegisterGroup("tree", "TREE (.vgtz): an install as files over the bytes of its bases (views, archives, files), readable: a zip of TREE.txt, patches and adds");
