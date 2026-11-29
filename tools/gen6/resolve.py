@@ -1152,10 +1152,17 @@ def launch_row(nodes, row, base=None, requested=None, instance=None, builtins=No
     chain = into_chain(nodes, row, base) if base else None
     if chain is None:
         raise ValueError(f"{row} runs on no end here")
-    if requested is None:   # a fresh instance: the end's plain mods ticked by default, never a row (a part with an entry)
-        requested = [g for g in applied_grafts(R, idx, base, face, None, instance, builtins)
-                     if not any(isinstance(L.get("EXEC"), dict) for L in nodes[g][0]["LAYERS"])]
-    want = list(dict.fromkeys(list(requested) + chain + [row]))
+    if requested is None:   # a fresh instance: the plain mods ticked by default, judged WITH the row's parts applied
+        want = list(dict.fromkeys(chain + [row]))           # (a mod INTO the card's graft is ticked too: the C++ FreshSelection)
+        for _ in range(len(nodes) + 1):
+            plan = R.resolve(base, instance, builtins, applied_grafts(R, idx, base, face, want, instance, builtins))
+            add = [g for g in offered_grafts(nodes, idx, plan, face)[1] if g not in want
+                   and not nodes[g][0].get("VARIANT") and not any(isinstance(L.get("EXEC"), dict) for L in nodes[g][0]["LAYERS"])]
+            if not add:
+                break
+            want += add
+    else:
+        want = list(dict.fromkeys(list(requested) + chain + [row]))
     applied = applied_grafts(R, idx, base, face, want, instance, builtins)
     return base, applied, R.resolve(base, instance, builtins, applied)
 
@@ -1620,6 +1627,12 @@ def self_test():
     assert graft_bases(gn, "fe") == ["c"] and into_chain(gn, "fe", "c") == ["e", "up"], (graft_bases(gn, "fe"), into_chain(gn, "fe", "c"))
     root, applied, plan = launch_row(gn, "fe")
     assert root == "c" and applied == ["e", "up", "fe"] and [i["payload"] for i in plan["seq"]] == ["c", "e", "up", "fe"], (root, applied)
+    # ...and a fresh instance ticks a RECOMMENDED mod INTO the card's graft and another applied part (HoMM3's HotA mode,
+    # INTO HD Mod and HotA, 2026-11-29): judged with the row's parts applied, round after round
+    gn["mode"] = ({"LAYERS": [{"INTO": ["up"], "RECOMMENDED": True}, {"INTO": ["fe"], "RECOMMENDED": True}, {"ZIP": "mode", "TARGET": "FILES/C:/g"}]}, "/b")
+    root, applied, plan = launch_row(gn, "fe")
+    assert root == "c" and "mode" in applied and applied.index("mode") > applied.index("fe"), applied
+    del gn["mode"]
     e = R(fx).resolve("ren")["exec"]
     assert list(e) == ["A v2"], e                                  # the inherited Play deleted, the new label alone
     # REG: a path tree; later wins per value, null deletes, an empty key is created; a "/" in a key name is a character

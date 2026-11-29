@@ -458,6 +458,39 @@ std::vector<std::string> TickGraft(const NodeIndex &Idx, const std::string &Laun
     return Keep;
 }
 
+std::vector<std::string> FreshSelection(const NodeIndex &Idx, const std::string &LaunchNodeId, const std::vector<std::string> &Forced,
+                                        const std::map<std::string, std::string> &Instance,
+                                        const std::map<std::string, std::string> &Builtins)
+{
+    const Node *L = Idx.Find(LaunchNodeId);
+    if (!L) return Forced;
+    const Fold::Library Lib = ManifestModel::LibraryOf(Idx);
+    const Fold::GraftIndex GIdx = Fold::BuildGraftIndex(Lib);
+    const auto U = Builtins.find("UID");
+    const std::string Face = U != Builtins.end() && !U->second.empty() ? U->second : L->Uid;
+    std::vector<std::string> Sel = Forced;
+    //(a fixpoint: each round can only add, and a library has finitely many parts)
+    for (size_t Round = 0; Round <= Idx.Nodes.size(); ++Round)
+    {
+        const std::vector<std::string> Applied = AppliedGrafts(Idx, LaunchNodeId, Sel, Instance, Builtins);
+        const Fold::Plan P = Fold::Resolve(Lib, L->Key(), Instance, Builtins, Applied);
+        bool Added = false;
+        for (const std::string &G : Fold::OfferedGrafts(Lib, GIdx, P, Face).Ticked)
+        {
+            if (std::find(Sel.begin(), Sel.end(), G) != Sel.end()) continue;
+            const Node *Gn = Idx.Find(G);
+            if (!Gn || !Gn->Variant.empty() || !Gn->Faces.empty()) continue;
+            Sel.push_back(G); Added = true;
+        }
+        if (!Added) break;
+    }
+    //What applies of it (a default that does not hold here is left out quietly, as a fresh list always was: it is no
+    //drop to report); a forced part that does not apply stays, so the launch says why.
+    std::vector<std::string> Out = AppliedGrafts(Idx, LaunchNodeId, Sel, Instance, Builtins);
+    for (const std::string &F : Forced) if (std::find(Out.begin(), Out.end(), F) == Out.end()) Out.insert(Out.begin(), F);
+    return Out;
+}
+
 std::vector<std::string> OfferedGrafts(const NodeIndex &Idx, const std::string &LaunchNodeId, std::vector<std::string> *PreTicked,
                                        const GraftChoice &Chosen, const std::string &FaceUid)
 {
@@ -467,7 +500,16 @@ std::vector<std::string> OfferedGrafts(const NodeIndex &Idx, const std::string &
     const std::string Face = FaceUid.empty() ? L->Uid : FaceUid;
     const std::map<std::string, std::string> Builtins{ {"UID", Face} };
     const Fold::Library Lib = ManifestModel::LibraryOf(Idx);
-    const std::vector<std::string> Fresh = AppliedGrafts(Idx, LaunchNodeId, std::nullopt, {}, Builtins);
+    //A graft card's row: its graft (and the ends between it and this end) are the row, so what is ticked by default is
+    //judged with them applied (the launch forces them the same way: LaunchResolver::InitializeFromNode).
+    std::vector<std::string> Forced;
+    if (const auto It = Idx.TileGraft.find(Face); It != Idx.TileGraft.end() && !It->second.empty() && It->second != L->Key())
+    {
+        if (const auto Chain = IntoChain(Idx, It->second, L->Key())) Forced = *Chain;
+        Forced.push_back(It->second);
+    }
+    const std::vector<std::string> Fresh = Forced.empty() ? AppliedGrafts(Idx, LaunchNodeId, std::nullopt, {}, Builtins)
+                                                          : AppliedGrafts(Idx, LaunchNodeId, FreshSelection(Idx, LaunchNodeId, Forced, {}, Builtins), {}, Builtins);
     if (PreTicked) *PreTicked = Fresh;
     const Fold::Plan P = Fold::Resolve(Lib, L->Key(), {}, Builtins, Chosen ? AppliedGrafts(Idx, LaunchNodeId, Chosen, {}, Builtins) : Fresh);
     std::vector<std::string> Out;

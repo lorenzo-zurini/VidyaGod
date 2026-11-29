@@ -213,16 +213,12 @@ bool LaunchResolver::InitializeFromNodeOnce(struct ContainerParams &ContainerPar
     //On a graft's card that graft is the game: first, whatever else is chosen.
     Shelf::GraftChoice Chosen = CP.Grafts;
     //...and the row's own graft (a graft that is a version) right after.
+    const bool Fresh = !Chosen;
+    std::vector<std::string> Forced;                          // the row's own parts, the card's first
     for (const std::string &Must : { RowGraft, CardGraft })   // inserted at the front in turn: the card's first
         if (!Must.empty())
         {
-            //A fresh instance's list is the tile's RECOMMENDED grafts: the forced one joins it, never replaces it.
-            if (!Chosen)
-            {   //...minus versions and cards: RECOMMENDED on those picks the default row, it is not an add-on
-                Chosen.emplace();
-                for (const std::string &G : Shelf::AppliedGrafts(Idx, LaunchKey, std::nullopt, Instance, Builtins))
-                    if (const Node *Gn = Idx.Find(G); Gn && Gn->Variant.empty() && Gn->Faces.empty()) Chosen->push_back(G);
-            }
+            if (!Chosen) Chosen.emplace();
             if (std::find(Chosen->begin(), Chosen->end(), Must) == Chosen->end()) Chosen->insert(Chosen->begin(), Must);
             //A part that is an end built on ends (FE INTO 1.0e INTO 1.0c): the ends between it and the end launched
             //are its row's hard links, applied with it.
@@ -230,6 +226,9 @@ bool LaunchResolver::InitializeFromNodeOnce(struct ContainerParams &ContainerPar
                 for (const std::string &C : *Chain)
                     if (std::find(Chosen->begin(), Chosen->end(), C) == Chosen->end()) Chosen->insert(Chosen->begin(), C);
         }
+    //A fresh instance's list is the RECOMMENDED plain mods, judged WITH the forced parts applied: a mod INTO the card's
+    //graft is ticked too (HoMM3's HotA mode INTO HD Mod and HotA, 2026-11-29); the forced ones join it, never replaced.
+    if (Fresh && Chosen) Chosen = Shelf::FreshSelection(Idx, LaunchKey, *Chosen, Instance, Builtins);
     //--with: parts added to the selection, whatever it was (the instance's, else a fresh one's).
     if (!CP.WithGrafts.empty())
     {

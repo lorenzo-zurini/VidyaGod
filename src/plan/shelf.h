@@ -57,6 +57,14 @@ std::vector<std::string> AppliedGrafts(const NodeIndex &Idx, const std::string &
 // that is itself an end runs with every end it is built on applied — those become hard links of its row. nullopt when
 // End is not reached; an empty list when Part goes INTO End directly.
 std::optional<std::vector<std::string>> IntoChain(const NodeIndex &Idx, const std::string &Part, const std::string &End);
+
+// A fresh instance's selection when Forced parts are part of the row (a graft card's graft and the ends between it and
+// the end launched, a graft that is a version): Forced, then every plain mod RECOMMENDED where it is offered WITH what
+// is applied so far, round after round until nothing more is ticked (a mod INTO the card's graft is ticked too: HoMM3's
+// HotA mode, INTO HD Mod and HotA). Never a version or a card (RECOMMENDED there picks a row, it is no add-on).
+std::vector<std::string> FreshSelection(const NodeIndex &Idx, const std::string &LaunchNodeId, const std::vector<std::string> &Forced,
+                                        const std::map<std::string, std::string> &Instance,
+                                        const std::map<std::string, std::string> &Builtins);
 // Two applied parts that write one unit differently (MetaPackageFormat 23 §23.4): the address (FILES/<path> for a file,
 // FILES/<file>#<key> for a keyed edit, REG/…, ENV/…, DLL/…, VARS/…) and the two parts. Parts that write it identically
 // do not conflict, and neither do a part and one it goes INTO (a patch on a mod: structure, intended). Each part's

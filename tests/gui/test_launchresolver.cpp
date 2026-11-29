@@ -1968,6 +1968,42 @@ private slots:
         QCOMPARE(Applied, (std::set<std::string>{"fe25", "up"}));
     }
 
+    // A fresh instance on a graft card's row ticks the RECOMMENDED mods that go INTO the card's graft, and those that
+    // need it beside another part (HoMM3's "HD Mod - HotA mode", INTO [HD Mod] and INTO [HotA], was never pre-selected:
+    // the defaults were judged before the card's graft was applied, 2026-11-29). The launch and the launch window's
+    // pre-ticked list agree. Teeth: judge the defaults without the forced graft (mode missing); judge one round only.
+    void a_card_rows_fresh_ticks_include_mods_into_its_graft()
+    {
+        NodeIndex idx;
+        const auto entry = [](const char *Exe, const char *Uid, const char *Title) {
+            return json{ {"LABEL", "Play"}, {"HOST", kMachine}, {"EXE", Exe}, {"TILE", {{"UID", Uid}, {"TITLE", Title}}} };
+        };
+        idx.Nodes["sod"] = parse(json{ {"CID", "sod"}, {"LABEL", "sod"}, {"VARIANT", "Complete"},
+            {"LAYERS", json::array({ json{{"DIR", "sod"}}, json{{"EXEC", NodeFixture::ExecOf({ entry("h3.exe", "102410", "Heroes III") })}} })} }, "/tmp/vg_bundle");
+        idx.Nodes["hota"] = parse(json{ {"CID", "hota"}, {"LABEL", "hota"},
+            {"LAYERS", json::array({ json{{"INTO", json::array({"sod"})}}, json{{"DIR", "hota"}},
+                json{{"EXEC", NodeFixture::ExecOf({ entry("hota.exe", "102410000001", "Horn of the Abyss") })}} })} }, "/tmp/vg_bundle");
+        idx.Nodes["hd"] = parse(json{ {"CID", "hd"}, {"LABEL", "hd"},
+            {"LAYERS", json::array({ json{{"INTO", json::array({"sod"})}, {"RECOMMENDED", true}}, json{{"DIR", "hd"}} })} }, "/tmp/vg_bundle");
+        idx.Nodes["mode"] = parse(json{ {"CID", "mode"}, {"LABEL", "mode"},
+            {"LAYERS", json::array({ json{{"INTO", json::array({"hd"})}, {"RECOMMENDED", true}},
+                json{{"INTO", json::array({"hota"})}, {"RECOMMENDED", true}}, json{{"DIR", "mode"}} })} }, "/tmp/vg_bundle");
+        finish(idx);
+
+        ContainerParams cp("/tmp/vg_bundle");
+        cp.NodeIdx = &idx; cp.LaunchNodeId = "sod"; cp.LaunchFace = "102410000001";
+        QVERIFY(LaunchResolver::InitializeFromNode(cp, json{{"Settings", json::object()}}));
+        QCOMPARE(std::set<std::string>(cp.AppliedGrafts.begin(), cp.AppliedGrafts.end()), (std::set<std::string>{"hota", "hd", "mode"}));
+        std::vector<std::string> Pre;
+        Shelf::OfferedGrafts(idx, "sod", &Pre, std::nullopt, "102410000001");
+        QVERIFY2(std::find(Pre.begin(), Pre.end(), "mode") != Pre.end(), "the launch window pre-ticks it too");
+        // the base game's own card: no HotA, so no HotA mode
+        ContainerParams base("/tmp/vg_bundle");
+        base.NodeIdx = &idx; base.LaunchNodeId = "sod"; base.LaunchFace = "102410";
+        QVERIFY(LaunchResolver::InitializeFromNode(base, json{{"Settings", json::object()}}));
+        QCOMPARE(base.AppliedGrafts, (std::vector<std::string>{"hd"}));
+    }
+
     // What a graft's row puts on disk is what it mounts: a graft that is a version runs on its base, so its content and
     // its "installed" verdict take in the base's, though the graft names the base only through INTO. Without that, a
     // peer downloading Forgotten Empires got FE and never The Conquerors, and the card read installed. A dehydrate
