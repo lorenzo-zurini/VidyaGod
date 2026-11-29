@@ -58,6 +58,7 @@ struct Item
     json        Sides;           // CODED / VIEW (ISA 10): SIDES as written, the SOURCE CIDs of its side inputs in order
     json        Description;     // CODED: its format's coding description (the layer's DESCRIPTION, inline)
     std::string Name;            // CODED: the file name the shipped stream appears by, in Target
+    bool        Decoded = false; // CODED, ISA 10 ("DECODED": true): its bytes are what its description decodes from its base
     std::vector<std::string> Except;   // content: a re-provided copy — the paths (guest coordinates) it leaves to below
     std::string From;            // the node it came from
     int         At = 0;          // its index in that node's LAYERS

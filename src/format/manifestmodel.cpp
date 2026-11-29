@@ -741,6 +741,7 @@ nlohmann::ordered_json MakeVfsSpecLayer(const nlohmann::ordered_json &Sub, const
     //A coded stream: the name it appears by, and its description (its layer's DESCRIPTION), carried whole: data the FS reads
     if (LType == "coded")
     {
+        if (Sub.contains("DECODED") && Sub["DECODED"].is_boolean() && Sub["DECODED"].get<bool>()) J["type"] = "decoded";   // ISA 10: its bytes decoded from its base
         J["name"] = Sub.value("NAME", std::string());
         J["description"] = Sub.value("DESCRIPTION", nlohmann::ordered_json());
         if (Sub.contains("SIDES") && Sub["SIDES"].is_array() && !Sub["SIDES"].empty()) J["sides"] = Sub["SIDES"];   // ISA 10: its side inputs, by CID

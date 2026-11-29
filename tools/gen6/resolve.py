@@ -665,7 +665,7 @@ class Resolver:
 
     # TAKE: filter + rename one address; None = not taken
     def _taken(self, take, addr):
-        if not take:
+        if take is None:                                       # (no TAKE: all; an empty one: nothing)
             return addr
         for sel in take:
             if isinstance(sel, list):                          # [address, new name]: rename a file/dir/key
@@ -864,7 +864,8 @@ def footprint_take(take):
 
 def within(view, take, at, files_only=False):
     """files_only: a part's footprint (its INTO's TAKE) places files and never filters facts."""
-    return (take or None, at, view, bool(take) or view_takes(view), files_only)
+    # (an empty TAKE takes NOTHING: "no TAKE = all, TAKE = exactly that"; the C++ fold's Takes())
+    return (take, at, view, take is not None or view_takes(view), files_only)
 
 
 def view_takes(view):

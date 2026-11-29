@@ -280,6 +280,21 @@ std::vector<std::string> Shelf(const NodeIndex &Idx, const std::set<std::string>
     return Out;
 }
 
+std::set<std::string> ScopeOf(const NodeIndex &Idx, const std::string &S)
+{
+    std::set<std::string> Scope;
+    std::set<std::filesystem::path> Packages;
+    for (const auto &[Id, N] : Idx.Nodes)
+        if (Id == S || N.Uid == S || N.BundleDir.filename().string() == S)
+        {
+            for (const std::string &D : ManifestModel::Closure(Idx, Id)) Scope.insert(D);
+            if (Id != S) Packages.insert(N.BundleDir);
+        }
+    //(the Golden Pass's NetMech disc, 2026-11-29: a package validated clean with an unlowerable node in it)
+    for (const auto &[Id, N] : Idx.Nodes) if (Packages.count(N.BundleDir)) Scope.insert(Id);
+    return Scope;
+}
+
 void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<std::string> &Warnings,
                        const std::set<std::string> *OnlyNodes)
 {

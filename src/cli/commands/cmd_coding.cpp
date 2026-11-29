@@ -768,6 +768,74 @@ VG_COMMANDS
         }, {} });
 
     Command::Register({
+        "coding decoded-mint", "decode a stored stream (a CHD, an RVZ) into what its description decodes, and refuse unless that is the expected file",
+        "A DECODED layer (ISA 10) is the bytes its description decodes from a stored stream: the stream is kept as it ships, "
+        "the decoded file (the Redump bin a CHD holds) is the layer's. Its record holds only checkpoints (the decoder's state "
+        "at MARKs every --spacing decoded bytes, default 1 MiB). Nothing is written unless the decode is the expected file.",
+        { AsPath(Pos("description", "a description JSON, or a node whose CODED layers carry one")), AsPath(Pos("stream", "the stored stream")),
+          AsPath(Pos("expected", "the file it must decode to")), AsPath(Pos("record", "the record to write")),
+          Opt("spacing", "decoded bytes between checkpoints", Type::Int), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
+        { "coding decoded-mint 'CHD v5 CD decoded v1.json' disc.chd 'Disc (Track 1).bin' disc.vgdr" },
+        { "coding::MintDecoded" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const coding::Description D = Described(Command::Str(A, "description"));
+            MmapByteSource S, E;
+            if (!S.Map(Command::Str(A, "stream"))) throw Command::BadArgs("cannot read " + Command::Str(A, "stream"));
+            if (!E.Map(Command::Str(A, "expected"))) throw Command::BadArgs("cannot read " + Command::Str(A, "expected"));
+            const auto SideF = SideFiles(A); const auto Sides = SideSpans(SideF);
+            if (A.contains("spacing") && (Command::Int(A, "spacing") < 1 || Command::Int(A, "spacing") > (64 << 20))) throw Command::BadArgs("--spacing: 1 to 67108864 bytes");
+            const uint64_t Spacing = A.contains("spacing") ? static_cast<uint64_t>(Command::Int(A, "spacing")) : (1u << 20);
+            //room for the decode: what it must make, and as much again (a format writes then cuts: a track's padding)
+            const size_t Cap = static_cast<size_t>(std::min<uint64_t>(coding::MaxContent(D), 2 * E.n + (64u << 20)));
+            void *Buf = ::mmap(nullptr, Cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (Buf == MAP_FAILED) throw std::runtime_error("cannot reserve the decode's buffer");
+            struct Unmap { void *P; size_t N; ~Unmap() { ::munmap(P, N); } } U{ Buf, Cap };
+            std::vector<uint8_t> Rec; std::string Err; size_t Len = 0;
+            const double T0 = Now();
+            if (!coding::MintDecoded(D, S.p, static_cast<size_t>(S.n), static_cast<uint8_t *>(Buf), Cap, Spacing, E.p, static_cast<size_t>(E.n), Len, Rec, Err, Sides))
+                throw std::runtime_error("refused: " + Err);
+            Spit(Command::Str(A, "record"), Rec.data(), Rec.size());
+            return json{{"description", D.name}, {"stream", S.n}, {"decoded", Len}, {"record", Rec.size()}, {"spacing", Spacing},
+                        {"seconds", Now() - T0}, {"decodes_to", "the expected file"}};
+        }, {} });
+
+    Command::Register({
+        "coding decoded-verify", "read a DECODED layer back through the read path (checkpoints, segments) and compare with the expected file",
+        "Every byte, front to back, as a game or an emulator reading the mounted file would get it.",
+        { AsPath(Pos("description", "a description JSON, or a node whose CODED layers carry one")), AsPath(Pos("record", "the record")),
+          AsPath(Pos("stream", "the stored stream")), AsPath(Pos("expected", "the file it must read as")),
+          AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
+        { "coding decoded-verify 'CHD v5 CD decoded v1.json' disc.vgdr disc.chd 'Disc (Track 1).bin'" },
+        { "coding::DecodedByteSource::Create", "coding::DecodedByteSource::pread", "coding::DecodedByteSource::size",
+          "coding::DecodedByteSource::checkpoints", "coding::DecodedByteSource::lastError" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            MmapByteSource E;
+            if (!E.Map(Command::Str(A, "expected"))) throw Command::BadArgs("cannot read " + Command::Str(A, "expected"));
+            const coding::Description D = Described(Command::Str(A, "description"));
+            const auto B = coding::Serialize(D);
+            auto Stream = std::make_shared<MmapByteSource>();
+            if (!Stream->Map(Command::Str(A, "stream"))) throw Command::BadArgs("cannot read " + Command::Str(A, "stream"));
+            std::string Err;
+            auto S = coding::DecodedByteSource::Create(std::make_shared<MemByteSource>(B), Map(Command::Str(A, "record")), Stream, Err, SideFiles(A));
+            if (!S) throw std::runtime_error("refused: " + Err);
+            if (S->size() != E.n) throw std::runtime_error("it decodes to " + std::to_string(S->size()) + " bytes, the expected file is " + std::to_string(E.n));
+            std::vector<uint8_t> Bf(8u << 20); const double T0 = Now();
+            for (uint64_t O = 0; O < S->size(); O += Bf.size()) {
+                const size_t N = static_cast<size_t>(std::min<uint64_t>(Bf.size(), S->size() - O));
+                if (!S->preadAll(Bf.data(), N, O)) throw std::runtime_error("read failed at " + std::to_string(O) + ": " + S->lastError());
+                if (std::memcmp(Bf.data(), E.p + O, N)) throw std::runtime_error("DIFFERENT in [" + std::to_string(O) + ", " + std::to_string(O + N) + ")");
+            }
+            const double T = Now() - T0;
+            //and cold, from its end: a reader seeking first far into the file (an emulator's FMV) walks from checkpoints
+            if (S->size()) {
+                auto C = coding::DecodedByteSource::Create(std::make_shared<MemByteSource>(B), Map(Command::Str(A, "record")), Stream, Err, SideFiles(A));
+                uint8_t Last = 0;
+                if (!C || !C->preadAll(&Last, 1, C->size() - 1) || Last != E.p[E.n - 1]) throw std::runtime_error("a cold read of its last byte fails: " + (C ? C->lastError() : Err));
+            }
+            return json{{"identical", true}, {"bytes", S->size()}, {"seconds", T}, {"mb_per_s", T > 0 ? S->size() / T / 1e6 : 0.0}, {"checkpoints", S->checkpoints()}};
+        }, {} });
+
+    Command::Register({
         "coding cat", "rebuild the shipped bytes into a file",
         "", { AsPath(Pos("description", "a description JSON, or a node whose CODED layers carry one")), AsPath(Pos("record", "the record")), AsPath(Pos("content", "the content")),
               AsPath(Pos("out", "the file to write")), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },

@@ -546,7 +546,7 @@ TEST(a_view_lowers_over_its_content)
     ordered_json Bad = Disc["LAYERS"][1];
     Bad.erase("BASE_SOURCES"); CHECK(Refused(Bad));
     Bad = Disc["LAYERS"][1]; Bad["BASE_SOURCES"] = ordered_json::array({"a", "b"}); CHECK(!Refused(Bad));     // several, joined (a disc's tracks)
-    Bad = Disc["LAYERS"][1]; Bad["BASE_SOURCES"] = ordered_json::array({"a", "a"}); CHECK(Refused(Bad));      // one twice
+    Bad = Disc["LAYERS"][1]; Bad["BASE_SOURCES"] = ordered_json::array({"a", "b", "a"}); CHECK(!Refused(Bad)); // one again: a disc whose tracks repeat
     Bad = Disc["LAYERS"][1]; Bad["BASE_SOURCES"] = ordered_json::array(); CHECK(Refused(Bad));
     Bad = Disc["LAYERS"][1]; Bad["DESCRIPTION"] = { {"NAME", "c"}, {"ISA", 10}, {"CODER", "BITS"}, {"ENTRY", "@v"}, {"CODE", ordered_json::array({"@v", "end"})} }; CHECK(Refused(Bad));
     Bad = Disc["LAYERS"][1]; Bad["VIEW"] = "disc.txt"; CHECK(Refused(Bad));
@@ -613,4 +613,52 @@ TEST(a_tree_lowers_over_its_view_and_disc)
     ordered_json Bad = Pkg["LAYERS"][2]; Bad["TREE"] = "install.zip"; CHECK(Refused(Bad));
     Bad = Pkg["LAYERS"][2]; Bad["BASE_SOURCES"] = ordered_json::array({"a", "a"}); CHECK(Refused(Bad));
     Bad = Pkg["LAYERS"][2]; Bad.erase("BASE_SOURCES"); CHECK(Refused(Bad));
+}
+
+// A DECODED layer (ISA 10): a CODED node layer with "DECODED": true lowers to a mount layer of type "decoded" (its bytes
+// what its description decodes from its base, the stored stream), its base read for its bytes only, as a CODED's content.
+TEST(a_decoded_layer_lowers_to_a_decoded_mount_layer)
+{
+    const ordered_json Desc = { {"NAME", "toy"}, {"ISA", 10}, {"CODER", "BITS"}, {"ENTRY", "@s"}, {"CODE", ordered_json::array({"@s", "end"})} };
+    const ordered_json N = { {"CID", "n"}, {"LABEL", "n"}, {"LAYERS", ordered_json::array({
+        {{"FILE", "disc.chd"}, {"SOURCE", "QmChd"}, {"TARGET", "FILES/C:/g"}},
+        {{"CODED", "disc.vgdr"}, {"SOURCE", "QmRec"}, {"NAME", "disc.bin"}, {"BASE_SOURCES", ordered_json::array({"QmChd"})},
+         {"DECODED", true}, {"DESCRIPTION", Desc}, {"TARGET", "FILES/C:/g"}} })} };
+    Fold::Library Lib; Lib.Nodes["n"] = { &N, "/b" };
+    const auto Ops = NodeLower::ContentOps(Fold::Resolve(Lib, "n"));
+    const ordered_json *Coded = nullptr, *Chd = nullptr;
+    for (const auto &[J, Op] : Ops) {
+        if (Op.value("TYPE", std::string()) == "VFSCodedLayer") Coded = &Op;
+        if (Op.contains("SOURCE") && Op["SOURCE"].value("CID", std::string()) == "QmChd") Chd = &Op;
+    }
+    CHECK(Coded && Coded->value("DECODED", false));
+    CHECK(Chd && Chd->value("BYTES_ONLY", false));                         // the stream: bytes, never a file of the game
+    if (Coded) { const ordered_json Spec = ManifestModel::MakeVfsSpecLayer(*Coded, "/x/disc.vgdr", ""); CHECK_EQ(Spec.value("type", std::string()), std::string("decoded")); }
+    ordered_json Bad = N["LAYERS"][1]; CHECK(!Refused(Bad));
+    Bad["DECODED"] = false; CHECK(Refused(Bad));
+    Bad["DECODED"] = "yes"; CHECK(Refused(Bad));
+    Bad = N["LAYERS"][1]; Bad["DESCRIPTION"]["ISA"] = 9; CHECK(Refused(Bad));
+}
+
+// An empty TAKE takes NOTHING (USER 2026-11-27: "no TAKE = all, TAKE = exactly that"): a NODE so named brings its layers
+// in to be read for their bytes only (a FLAC holder naming its disc node: the disc's view and tracks appear nowhere; the
+// track a delta reads is mounted for its bytes).
+TEST(a_node_taken_with_an_empty_take_shows_nothing)
+{
+    const ordered_json VDesc = { {"NAME", "v"}, {"ISA", 10}, {"MODE", "VIEW"}, {"NAMES", "ascii"}, {"ENTRY", "@v"}, {"CODE", ordered_json::array({"@v", "end"})} };
+    const ordered_json Disc = { {"CID", "disc"}, {"LABEL", "disc"}, {"LAYERS", ordered_json::array({
+        {{"FILE", "Track 02.bin"}, {"SOURCE", "QmT2"}, {"TARGET", "FILES/C:/g"}},
+        {{"VIEW", "disc.vgview"}, {"SOURCE", "QmList"}, {"BASE_SOURCES", ordered_json::array({"QmT2"})}, {"DESCRIPTION", VDesc}, {"TARGET", "FILES/C:/g"}} })} };
+    const ordered_json Holder = { {"CID", "h"}, {"LABEL", "h"}, {"LAYERS", ordered_json::array({
+        {{"NODE", "disc"}, {"TAKE", ordered_json::array()}},
+        {{"DELTA", "Track02.flac.pcm.vgdelta"}, {"SOURCE", "QmD"}, {"BASE_SOURCES", ordered_json::array({"QmT2"})}, {"TARGET", "FILES/C:/g/music"}} })} };
+    Fold::Library Lib; Lib.Nodes["disc"] = { &Disc, "/b" }; Lib.Nodes["h"] = { &Holder, "/b" };
+    const auto Ops = NodeLower::ContentOps(Fold::Resolve(Lib, "h"));
+    bool ViewShown = false; const ordered_json *T2 = nullptr;
+    for (const auto &[J, Op] : Ops) {
+        if (Op.value("TYPE", std::string()) == "VFSViewLayer") ViewShown = true;
+        if (Op.contains("SOURCE") && Op["SOURCE"].value("CID", std::string()) == "QmT2") T2 = &Op;
+    }
+    CHECK(!ViewShown);
+    CHECK(T2 && T2->value("BYTES_ONLY", false));
 }

@@ -135,7 +135,7 @@ std::optional<std::string> TakeMatch(const std::string &Addr, const std::string 
 //What one TAKE keeps of an address, renamed; nullopt = not taken.
 std::optional<std::string> Taken(const json &Take, const std::string &Addr)
 {
-    if (Take.is_null() || (Take.is_array() && Take.empty())) return Addr;
+    if (Take.is_null()) return Addr;                                     // (no TAKE: all; an empty one: nothing)
     for (const auto &Sel : Take)
     {
         if (Sel.is_array() && Sel.size() == 2)
@@ -172,7 +172,9 @@ struct Step
 };
 using View = std::shared_ptr<const Step>;
 
-bool Takes(const json *T) { return T && !T->is_null() && !(T->is_array() && T->empty()); }
+//(an empty TAKE takes NOTHING: USER 2026-11-27 "no TAKE = all, TAKE = exactly that"; a NODE so named is read for its bytes
+// only, a FLAC holder's disc: the Golden Pass, 2026-11-29)
+bool Takes(const json *T) { return T && !T->is_null(); }
 
 View Within(const View &V, const json *Take, std::string At, bool FilesOnly = false)
 {
@@ -915,6 +917,7 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
             {   //a coded stream: its format's description (the layer's own) and the name it appears by
                 It.Description = L.contains("DESCRIPTION") ? L["DESCRIPTION"] : json();
                 It.Name = L.contains("NAME") ? Str(L["NAME"]) : std::string();
+                It.Decoded = L.contains("DECODED") && L["DECODED"].is_boolean() && L["DECODED"].get<bool>();
             }
             for (const auto &A : S.Exc) It.Except.push_back(NsPath(A).second);   // a re-provided copy: these stay below
             P.Seq.push_back(std::move(It));

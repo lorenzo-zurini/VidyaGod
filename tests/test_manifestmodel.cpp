@@ -232,6 +232,31 @@ TEST(a_card_has_one_recommended_row)
     CHECK(!AnyContains(Es, "tile 6") && !AnyContains(Es, "tile 5"));
 }
 
+// A package scope is all of the package (the Golden Pass's NetMech disc, 2026-11-29: a disc node that did not lower,
+// named by no row, validated clean under --scope <uid>). Teeth: scope a UID to its closure only (bad is missed); take
+// every package's nodes (other comes in); take a node id's whole folder (sib comes in).
+TEST(a_package_scope_validates_every_node_of_the_package)
+{
+    NodeIndex Idx;
+    Add(Idx, { {"CID", "row"}, {"LABEL", "row"}, {"VARIANT", "row"}, {"LAYERS", ordered_json::array({
+        {{"EXEC", {{"Play", {{"HOST", "win32"}, {"EXE", "g.exe"}, {"TILE", {{"UID", "9257"}, {"TITLE", "T"}}}}}}}} })} }, "/lib/[9257] T");
+    Add(Idx, { {"CID", "bad"}, {"LABEL", "bad"}, {"LAYERS", ordered_json::array({ {{"BOGUS", 1}} })} }, "/lib/[9257] T");
+    Add(Idx, { {"CID", "sib"}, {"LABEL", "sib"}, {"LAYERS", ordered_json::array({ ordered_json{{"ZIP", "s.zip"}} })} }, "/lib/[9257] T");
+    Add(Idx, { {"CID", "other"}, {"LABEL", "other"}, {"LAYERS", ordered_json::array({ ordered_json{{"ZIP", "o.zip"}} })} }, "/lib/[1] O");
+    ManifestModel::DeriveFacts(Idx);
+    CHECK(!Idx.Nodes.at("bad").LowerError.empty());
+    auto Sc = Validate::ScopeOf(Idx, "9257");
+    CHECK(Sc.count("row") && Sc.count("bad") && Sc.count("sib") && !Sc.count("other"));
+    std::vector<std::string> Es, Ws;
+    Validate::Nodes(Idx, Es, Ws, &Sc);
+    CHECK(AnyContains(Es, "bad"));
+    Sc = Validate::ScopeOf(Idx, "[9257] T");
+    CHECK(Sc.count("bad") && !Sc.count("other"));
+    Sc = Validate::ScopeOf(Idx, "row");                     // a node: its closure only
+    CHECK(Sc.count("row") && !Sc.count("sib") && !Sc.count("bad"));
+    CHECK(Validate::ScopeOf(Idx, "nothing").empty());
+}
+
 // A graft that runs is a row: with no TILE and no TAKE of one it appears on no card. And one TAKE selecting a place
 // twice (one selection inside another: a folder's file, a key's subkey or value) is refused. Teeth: accept the
 // faceless graft; miss the registry's \ or #; double a trailing separator.

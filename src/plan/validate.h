@@ -21,6 +21,11 @@ namespace Validate
 void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<std::string> &Warnings,
            const std::set<std::string> *OnlyNodes = nullptr);
 
+// What `catalog validate --scope S` checks: a node id, its closure; a package (a UID one of its nodes presents, or its
+// folder's name), its closure and EVERY node in its folder, named by a row or not (a node that does not lower presents
+// no UID and is in no closure). Empty: S matched nothing.
+std::set<std::string> ScopeOf(const NodeIndex &Idx, const std::string &S);
+
 // The shelf's view of the tiles, which no single node shows: a tile no variant presents (its card has no row to
 // launch; a graft's card is exempt, its rows are the versions it applies onto), and a tile whose presentation — its
 // recommended variant's folded tile, docs/09 §9.3 — has no TITLE (the card is named by a CID). OnlyNodes: only tiles

@@ -75,14 +75,14 @@ void EmitRegPaths(const ordered_json &L, const ordered_json &Arch, ordered_json 
 ordered_json ContentOp(const std::string &Kind, const std::string &Payload, const std::string &Target,
                        const ordered_json &Source, const ordered_json &Size, const ordered_json &Submounts,
                        const ordered_json &BaseSources = ordered_json(), const ordered_json &Description = ordered_json(),
-                       const std::string &Name = std::string(), const ordered_json &Sides = ordered_json())
+                       const std::string &Name = std::string(), const ordered_json &Sides = ordered_json(), bool Decoded = false)
 {
     ordered_json L = { {"TYPE", VfsType(Kind)}, {"PATH", Payload} };
     if ((Kind == "CODED" || Kind == "VIEW") && Sides.is_array() && !Sides.empty()) L["SIDES"] = Sides;   // its side inputs, by SOURCE CID, in order (a view's: names only, hidden with it)
     if (!Target.empty()) L["TARGET"] = Target;
     if (BaseSources.is_array()) L["BASE_SOURCES"] = BaseSources;   // a delta's bases, by SOURCE CID, in order
     //a coded stream: its description (the layer's own, carried whole) and the name it appears by
-    if (Kind == "CODED") { L["DESCRIPTION"] = Description; L["NAME"] = Name; }
+    if (Kind == "CODED") { L["DESCRIPTION"] = Description; L["NAME"] = Name; if (Decoded) L["DECODED"] = true; }   // (a DECODED one: its base the stored stream)
     if (Source.is_string())
     {
         L["SOURCE"] = { {"TYPE", "ipfs"}, {"CID", Source} };
@@ -173,7 +173,7 @@ std::string CheckLayer(const ordered_json &L)
     static const std::map<std::string, std::set<std::string>> Allowed = {
         {"ZIP",   {"SOURCE", "SIZE", "TARGET"}}, {"FILE",  {"SOURCE", "SIZE", "TARGET"}},
         {"DELTA", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"DIR",   {"TARGET"}},
-        {"CODED", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "NAME", "SIDES"}},
+        {"CODED", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "NAME", "SIDES", "DECODED"}},
         {"VIEW",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "SIDES"}},
         {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}},
         {"NODE",  {"TAKE", "TARGET"}}, {"EDIT", {"TARGET"}}, {"REG", {"ARCH", "KEY"}},
@@ -228,6 +228,9 @@ std::string CheckLayer(const ordered_json &L)
         if (!L.contains("NAME") || !L["NAME"].is_string()) return "CODED needs NAME: the file name it appears by";
         if (const std::string Why = FileNameFault(L["NAME"].get<std::string>()); !Why.empty()) return "CODED NAME " + Why;
         if (L["NAME"].get<std::string>().find('/') != std::string::npos) return "CODED NAME is one file name, not a path";
+        if (L.contains("DECODED") && (!L["DECODED"].is_boolean() || !L["DECODED"].get<bool>())) return "CODED DECODED is true (a decoded layer) or left out";
+        if (L.contains("DECODED")) { coding::Description D; std::string Why;
+            if (coding::Read(L["DESCRIPTION"].dump(), D, Why) && D.isa < 10) return "CODED DECODED needs a description of ISA 10"; }
     }
     //Side inputs (ISA 10): the files a description reads beside its stream (or content), by SOURCE CID, as many as its
     //"SIDES" declares beyond the stream itself
@@ -252,13 +255,8 @@ std::string CheckLayer(const ordered_json &L)
     {
         if (!L.contains("BASE_SOURCES") || !StrArray(L["BASE_SOURCES"]) || L["BASE_SOURCES"].empty())
             return "VIEW needs BASE_SOURCES: its content's CID, or several joined in order (a disc's tracks)";
-        {   std::set<std::string> Seen;
-            for (const auto &E : L["BASE_SOURCES"])
-            {
-                if (E.get<std::string>().empty()) return "BASE_SOURCES has an empty CID";
-                if (!Seen.insert(E.get<std::string>()).second) return "BASE_SOURCES names '" + E.get<std::string>() + "' twice";
-            }
-        }
+        //(a CID may come again: a disc whose tracks repeat, the Golden Pass's NetMech, 2026-11-29: joined in order)
+        for (const auto &E : L["BASE_SOURCES"]) if (E.get<std::string>().empty()) return "BASE_SOURCES has an empty CID";
         if (!L.contains("DESCRIPTION") || !L["DESCRIPTION"].is_object() || L["DESCRIPTION"].empty())
             return "VIEW needs DESCRIPTION: the VIEW description that lists its files (an object, 22.17)";
         {   coding::Description D; std::string Why;
@@ -675,7 +673,8 @@ nlohmann::ordered_json LowerNode(const nlohmann::ordered_json &J, const std::str
         {
             Ops.push_back(ContentOp(T, Str(L[T]), FilesPath(L), L.value("SOURCE", ordered_json()),
                                     L.value("SIZE", ordered_json()), ordered_json(), L.value("BASE_SOURCES", ordered_json()),
-                                    L.value("DESCRIPTION", ordered_json()), Str(L.value("NAME", ordered_json()))));
+                                    L.value("DESCRIPTION", ordered_json()), Str(L.value("NAME", ordered_json())), ordered_json(),
+                                    L.contains("DECODED") && L["DECODED"].is_boolean() && L["DECODED"].get<bool>()));
         }
         else if (T == "EDIT")
             for (const auto &O : L["EDIT"]) Ops.push_back(EditOp(O, FilesPath(L)));
@@ -811,7 +810,7 @@ namespace {
 using Mount = std::pair<std::string, std::string>;
 std::vector<Mount> ApplyTake(const std::vector<Mount> &In, const ordered_json &Take)
 {
-    if (Take.is_null() || (Take.is_array() && Take.empty())) return In;
+    if (Take.is_null()) return In;                                       // (no TAKE: all; an empty one: nothing)
     std::vector<Mount> Out;
     const auto Add = [&](const Mount &M) { if (std::find(Out.begin(), Out.end(), M) == Out.end()) Out.push_back(M); };
     for (const auto &[Src, A] : In)
@@ -952,13 +951,13 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
         if (!Sh[J].Shown)
         {
             if (!BytesOnly[J]) continue;                                      // nothing of it is taken, nothing reads it
-            ordered_json L = ContentOp(I.Kind, Sh[J].Path, I.Target, I.Source, I.Size, ordered_json(), I.BaseSources, I.Description, I.Name, I.Sides);
+            ordered_json L = ContentOp(I.Kind, Sh[J].Path, I.Target, I.Source, I.Size, ordered_json(), I.BaseSources, I.Description, I.Name, I.Sides, I.Decoded);
             L["BYTES_ONLY"] = true;
             Out.emplace_back(J, std::move(L));
             continue;
         }
         ordered_json L = ContentOp(I.Kind, Sh[J].Path, I.Target, I.Source, I.Size, Sh[J].Mounts ? *Sh[J].Mounts : ordered_json(),
-                                   I.BaseSources, I.Description, I.Name, I.Sides);
+                                   I.BaseSources, I.Description, I.Name, I.Sides, I.Decoded);
         //A re-provided copy (05 §5.4): the places later layers of its composition rewrite stay with the layers below it.
         //Guest paths, like a submount's destination (substituted with it).
         if (!I.Except.empty()) L["HIDE"] = I.Except;

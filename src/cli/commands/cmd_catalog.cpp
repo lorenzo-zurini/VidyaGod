@@ -313,7 +313,7 @@ VG_COMMANDS
         "library, or the package, UID or node given.",
         { Command::Opt("scope", "a package UID, package folder name, or node id"), Command::Flag("errors-only", "leave the warnings out") },
         { "catalog validate", "catalog validate --scope 749", "catalog validate --errors-only --json" },
-        { "Validate::Nodes", "ManifestModel::Closure" }, Needs::Config, false,
+        { "Validate::Nodes", "Validate::ScopeOf", "ManifestModel::Closure" }, Needs::Config, false,
         [](Command::Context &C, const json &A) {
             const auto Snap = CmdUtil::Index(C);
             const NodeIndex &Idx = *Snap;
@@ -321,9 +321,7 @@ VG_COMMANDS
             if (A.contains("scope"))
             {
                 const std::string S = Command::Str(A, "scope");
-                for (const auto &[Id, N] : Idx.Nodes)
-                    if (Id == S || N.Uid == S || N.BundleDir.filename().string() == S)
-                        for (const std::string &D : ManifestModel::Closure(Idx, Id)) Scope.insert(D);
+                Scope = Validate::ScopeOf(Idx, S);
                 if (Scope.empty()) throw Command::BadArgs("scope '" + S + "' matched no package or node");
             }
             std::vector<std::string> Errors, Warnings;

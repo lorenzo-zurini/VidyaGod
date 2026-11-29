@@ -605,7 +605,11 @@ VG_COMMANDS
                     PkgGraph::RegRowsInto(L["REG"], Rows);
                 }
             }
-            if (A.contains("take")) LayerAt()["TAKE"] = PkgGraph::TextToTake(Command::Str(A, "take"));
+            if (A.contains("take"))
+            {   //(empty: no TAKE, everything; a "TAKE": [] takes NOTHING, so --take "" never writes one)
+                const json T = PkgGraph::TextToTake(Command::Str(A, "take"));
+                if (T.empty()) LayerAt().erase("TAKE"); else LayerAt()["TAKE"] = T;
+            }
             if (A.contains("vars-visible")) PkgGraph::SetVarVisible(N, Command::Str(A, "vars-visible") == "on");
             if (A.contains("keep-apart") && !PkgGraph::NameKeepApart(N, Command::Str(A, "keep-apart"))) throw std::runtime_error("no such KEEP address");
             D.Replace(I, N);
