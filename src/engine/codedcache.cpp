@@ -120,12 +120,15 @@ bool PlainTwin(const std::filesystem::path &Dir, const std::string &Description,
     //what a record says its stream is, its content must account for (ExpandInto checks it too): before any scratch exists
     if (Sn > Cn + Cn / 8 + Rec->n + (1u << 20)) { Err = "the record claims a stream far bigger than its content"; return false; }
     //room for the scratch (the stream and its content) and the twin (about a quarter of the stream), with a margin
-    if (const auto Sp = std::filesystem::space(Dir, Ec); !Ec && Sp.available < Sn + Cn + Sn / 2 + (256u << 20))
-    { Err = "not enough free disk in " + Dir.string() + " (" + std::to_string((Sn + Cn + Sn / 2) >> 20) + " MiB needed, " + std::to_string(Sp.available >> 20) + " free)"; return false; }
+    //(and its decisions, kept beside it on disk: a plain mint's, up to ~2.5 x the stream)
+    if (const auto Sp = std::filesystem::space(Dir, Ec); !Ec && Sp.available < Sn + Cn + Sn / 2 + 3 * Sn + (256u << 20))
+    { Err = "not enough free disk in " + Dir.string() + " (" + std::to_string((Sn + Cn + Sn / 2 + 3 * Sn) >> 20) + " MiB needed, " + std::to_string(Sp.available >> 20) + " free)"; return false; }
     coding::Description D;
     if (!coding::Read(Description, D, Err)) return false;
     const std::string Tag = RecordKey + "." + std::to_string(::getpid()) + "." + std::to_string(++Seq);
     MappedFile Ship, Con;
+    struct Scratch { std::string Was = coding::MintScratch(); ~Scratch() { coding::SetMintScratch(Was); } } Sc;
+    coding::SetMintScratch(Dir.string());                               // (its decisions on this disk too, not in memory)
     if (!Ship.Open(Dir / (Tag + ".shipped.part"), static_cast<size_t>(Sn), Err) || !Con.Open(Dir / (Tag + ".content.part"), static_cast<size_t>(Cn), Err))
         return false;
     std::vector<uint8_t> Plain;
@@ -166,6 +169,19 @@ size_t UsePlainRecords(nlohmann::ordered_json &Spec, const std::filesystem::path
     if (!ParseSpecText(Plan.dump(), S, Err)) { LogErr("CodedCache::UsePlainRecords", "the mount plan does not parse (" + Err + "): coded layers read their predicted records"); return 0; }
     const TreePlan T = PlanTree(S);
     LayerBytes Bytes(S, T, std::vector<bool>(S.layers.size(), true));
+    //what this launch reads: a layer that surfaces somewhere, and what a layer it reads is made from (its bases, its side
+    //inputs). A coded layer nothing reads (a GOG installer slice hidden under the tree that reads its content's view) gets
+    //no twin: making one would expand gigabytes for nothing
+    std::vector<bool> Read(S.layers.size(), false);
+    for (size_t I = 0; I < S.layers.size(); ++I) Read[I] = !T.broken[I] && !T.whole[I];
+    for (bool More = true; More;) {
+        More = false;
+        for (size_t J = 0; J < S.layers.size(); ++J) {
+            if (!Read[J] || T.broken[J]) continue;
+            for (const size_t K : T.bases[J]) if (K < Read.size() && !Read[K]) { Read[K] = true; More = true; }
+            for (const size_t K : T.sides[J]) if (K < Read.size() && !Read[K]) { Read[K] = true; More = true; }
+        }
+    }
     //what to expand: each predicted layer with its content's bytes (got here, in order: the plan's reader is one thread's)
     struct Job { size_t I = 0; std::string Name, Key, ContentCid, DescCid; std::shared_ptr<ByteSource> Content; std::vector<std::shared_ptr<ByteSource>> Sides; std::vector<std::string> SideCids; std::filesystem::path Out; std::string Err; bool Ok = false, Transient = false; };
     std::vector<Job> Jobs;
@@ -175,6 +191,7 @@ size_t UsePlainRecords(nlohmann::ordered_json &Spec, const std::filesystem::path
         if (X.type != LayerType::Coded || !Magic(X.source, "VGCQ")) continue;
         const std::string Name = X.name.empty() ? X.source : X.name;
         if (T.broken[I] || T.bases[I].empty()) { LogErr("CodedCache::UsePlainRecords", Name + ": its content is not in this launch; it reads as planned"); continue; }
+        if (!Read[I]) { LogOut("CodedCache::UsePlainRecords", Name + ": nothing in this launch reads it (hidden everywhere, no layer is made from it): no twin"); continue; }
         auto Content = Bytes.Get(T.bases[I][0], &Err);
         if (!Content) { LogErr("CodedCache::UsePlainRecords", Name + ": its content has no bytes (" + Err + "); it reads its predicted record"); continue; }
         //the description's CID: that of its canonical text (two texts that read alike key one twin)
@@ -204,7 +221,7 @@ size_t UsePlainRecords(nlohmann::ordered_json &Spec, const std::filesystem::path
     size_t Todo = 0;
     for (const Job &J : Jobs) if (!Magic(Dir / (J.Key + ".vgcr"), "VGCR")) ++Todo;
     if (Todo) LogOut("CodedCache::UsePlainRecords", "Preparing " + std::to_string(Todo) + " coded file(s) for this machine (once): expanding their records");
-    //two at a time: an expansion holds its stream's decisions in memory (a 1.5 GB archive: about 1 GB)
+    //two at a time: an expansion holds its plain record in memory (its decisions go to a file in the cache folder)
     std::atomic<size_t> Next{0};
     size_t Done = 0;
     std::mutex LogMu;

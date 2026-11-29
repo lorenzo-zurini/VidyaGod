@@ -1914,6 +1914,16 @@ TEST(a_predicted_coded_record_mounts_its_plain_twin)
     CHECK_EQ(CodedCache::UsePlainRecords(S3, Dir / "cache"), 0u);
     CHECK_EQ(S3["layers"][1].value("source", std::string()), (Dir / "a.bsa.vgcq").string());
     CHECK(!fs::exists(Dir / "cache" / ("QmRecord.QmOther." + DescCid + ".vgcr")));
+    //a coded layer nothing in the launch reads (bytes only, no layer made from it: an installer slice its tree's view
+    //reads through its content) gets no twin; one a layer reads from does (a disc image's delta over it)
+    {   ordered_json S4 = SpecOf(true); S4["layers"][1]["bytesOnly"] = true; S4["layers"][1]["cid"] = "QmRecord2";
+        CHECK_EQ(CodedCache::UsePlainRecords(S4, Dir / "cache"), 0u);
+        CHECK_EQ(S4["layers"][1].value("source", std::string()), (Dir / "a.bsa.vgcq").string());
+        ordered_json S5 = S4;
+        S5["layers"].push_back({{"type", "delta"}, {"source", (Dir / "a.bsa.content.vgdelta").string()}, {"target", "h"}, {"cid", "QmOver"},
+                                {"bases", ordered_json::array({"QmRecord2"})}, {"rw", false}});
+        CHECK_EQ(CodedCache::UsePlainRecords(S5, Dir / "cache"), 1u);
+    }
     CHECK(fs::exists(Dir / "cache" / ("QmRecord.QmOther." + DescCid + ".failed")));
     CHECK(fs::last_write_time(Twin) == T0);
     const auto F0 = fs::last_write_time(Dir / "cache" / ("QmRecord.QmOther." + DescCid + ".failed"));
