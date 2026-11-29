@@ -640,7 +640,9 @@ void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<s
             for (const auto &[Ev, Cid] : P.Events)
                 if (Ev == "raise")
                     Once(Res.Warnings, Tag + ": '" + [&]{ const Node *M = Idx.Find(Cid); return M && !M->NodeId.empty() ? M->NodeId + "' (" + Cid + ")" : Cid + "'"; }()
-                         + " is mentioned again and its own layers now win over what came after its first mention — a re-mention overriding a newer value; drop the mention if it is not meant");
+                         + " provides again something already beneath it (the node mentioned a second time, or one of its content layers"
+                           " with the same SOURCE at the same place as a layer below), and that copy now wins over what came after the first"
+                           " — drop the second mention or the duplicate layer if it is not meant");
             //A DELTA names its bases by CID (chapter 04 §4.1): VidyaGodFS's reading of this launch says which cannot
             //rebuild (a file it names is not in it), and the bytes of the files it names must be what its header says it
             //was built over.
