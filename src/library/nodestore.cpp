@@ -186,6 +186,19 @@ std::string HydratePackage(const std::filesystem::path &DestRoot, const std::str
 }
 
 namespace {
+//A gen 10 node (read lowered, NodeGraph::ReadNodeBytes) is stored as its file's bytes, never frozen again: true when Raw
+//is one (Bytes/Want set, or Want empty and Err why not: its file changed, or it is over one block, which publishing does
+//not do yet); false for a gen 9 node.
+bool Gen10Block(const nlohmann::ordered_json &Raw, std::string &Bytes, std::string &Want, std::string &Err)
+{
+    if (!Raw.contains("GEN10")) return false;
+    Want.clear();
+    if (!NodeGraph::Gen10Bytes(Raw, Bytes, &Err)) return true;
+    if (Bytes.size() > Cid::MaxNodeBytes) { Err = "a gen 10 node over one block (256 KiB): publishing it is not built yet"; return true; }
+    Want = Raw["GEN10"].value("CID", std::string());
+    return true;
+}
+
 //Mint, a node at a time: what Mint falls back to when the nodes cannot be stored as one batch.
 bool MintEach(const std::map<std::string, nlohmann::ordered_json> &WorkingTree, const std::vector<std::string> &Order,
               MintResult &Out, std::string *Error)
@@ -194,10 +207,13 @@ bool MintEach(const std::map<std::string, nlohmann::ordered_json> &WorkingTree, 
     for (const std::string &Handle : Order)
     {
         const nlohmann::ordered_json &Raw = WorkingTree.at(Handle);
-        std::string Dangling, Err;
-        const std::string Bytes = Cid::Canonical(FreezeNodeJson(Raw, Out.HandleToCid, &WorkingTree, &Dangling));
-        if (!Dangling.empty()) Err = "it references '" + Dangling + "', which did not freeze";
-        const std::string Want = Dangling.empty() ? Cid::OfBytes(Bytes, &Err) : std::string();
+        std::string Dangling, Err, Bytes, Want;
+        if (!Gen10Block(Raw, Bytes, Want, Err))
+        {
+            Bytes = Cid::Canonical(FreezeNodeJson(Raw, Out.HandleToCid, &WorkingTree, &Dangling));
+            if (!Dangling.empty()) Err = "it references '" + Dangling + "', which did not freeze";
+            Want = Dangling.empty() ? Cid::OfBytes(Bytes, &Err) : std::string();
+        }
         const std::string Cid = Want.empty() ? std::string() : IpfsWrapper::BlockPut(Bytes, &Err);
         if (!Cid.empty() && Cid != Want)
         {   // the node stored something else than the app computes: every reference to it would dangle
@@ -241,10 +257,13 @@ bool Mint(const std::map<std::string, nlohmann::ordered_json> &WorkingTree, Mint
     for (const std::string &Handle : Order)
     {
         const nlohmann::ordered_json &Raw = WorkingTree.at(Handle);
-        std::string Dangling, Err;
-        const std::string Bytes = Cid::Canonical(FreezeNodeJson(Raw, Planned.HandleToCid, &WorkingTree, &Dangling));
-        if (!Dangling.empty()) Err = "it references '" + Dangling + "', which did not freeze";
-        const std::string Want = Dangling.empty() ? Cid::OfBytes(Bytes, &Err) : std::string();
+        std::string Dangling, Err, Bytes, Want;
+        if (!Gen10Block(Raw, Bytes, Want, Err))
+        {
+            Bytes = Cid::Canonical(FreezeNodeJson(Raw, Planned.HandleToCid, &WorkingTree, &Dangling));
+            if (!Dangling.empty()) Err = "it references '" + Dangling + "', which did not freeze";
+            Want = Dangling.empty() ? Cid::OfBytes(Bytes, &Err) : std::string();
+        }
         if (Want.empty())
         {
             LogWarn("NodeStore::Mint", "skipping node '" + Handle + "' (dangling ref / bad link): " + Err);

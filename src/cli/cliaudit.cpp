@@ -1,3 +1,5 @@
+#include "apppaths.h"
+#include "cidcache.h"
 #include "cli/climodes.h"
 #include "shelf.h"
 #include "validate.h"
@@ -107,6 +109,8 @@ CliModes::MountRead CliModes::ReadMount(const nlohmann::ordered_json &Plan, std:
     MountRead R;
     nlohmann::ordered_json S = Plan;
     S["readonly"] = true; S["writelayer"] = nullptr;
+    if (const size_t N = CidCache::UseRecipes(S, AppPaths::DataRoot() / "CACHE"))   // gen 10: files by CID, as a launch reads them
+    { R.Kind = "hydration"; R.Problem = std::to_string(N) + " file(s) listed by CID that nothing in their packages makes"; return R; }
     nlohmann::ordered_json Ls = nlohmann::ordered_json::array();
     size_t Left = 0;
     for (const auto &L : S.value("layers", nlohmann::ordered_json::array()))

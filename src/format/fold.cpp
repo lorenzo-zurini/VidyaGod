@@ -17,12 +17,12 @@ namespace
 
 const std::vector<std::string> &TypeKeys()
 {
-    static const std::vector<std::string> K = { "ZIP", "FILE", "DELTA", "CODED", "VIEW", "TREE", "DIR", "NODE", "EDIT", "REG", "VARS", "ENV",
+    static const std::vector<std::string> K = { "ZIP", "FILE", "DELTA", "CODED", "VIEW", "TREE", "CIDS", "DIR", "NODE", "EDIT", "REG", "VARS", "ENV",
                                                 "DLL", "EXEC", "KEEP", "INTO" };
     return K;
 }
 
-bool IsContent(const std::string &T) { return T == "ZIP" || T == "FILE" || T == "DELTA" || T == "CODED" || T == "VIEW" || T == "TREE" || T == "DIR"; }
+bool IsContent(const std::string &T) { return T == "ZIP" || T == "FILE" || T == "DELTA" || T == "CODED" || T == "VIEW" || T == "TREE" || T == "CIDS" || T == "DIR"; }
 
 std::string Lower(std::string S)
 {
@@ -913,6 +913,7 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
             It.Target = Place(It.Own, S.Prefix);
             if ((S.Kind == "DELTA" || S.Kind == "CODED" || S.Kind == "VIEW" || S.Kind == "TREE") && L.contains("BASE_SOURCES")) It.BaseSources = L["BASE_SOURCES"];
             if ((S.Kind == "CODED" || S.Kind == "VIEW") && L.contains("SIDES")) It.Sides = L["SIDES"];
+            if (S.Kind == "CIDS") It.Files = { {"ROOT", L.value("ROOT", json(""))}, {"BRANCH", L.value("BRANCH", json(""))} };   // gen 10: which list of its node's file
             if (S.Kind == "CODED")
             {   //a coded stream: its format's description (the layer's own) and the name it appears by
                 It.Description = L.contains("DESCRIPTION") ? L["DESCRIPTION"] : json();
@@ -991,6 +992,8 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
         }
     }
     for (const auto &O : X->Order) P.Order.push_back(O.second);
+    for (const std::string &C : P.Order)                                   // the composition's package folders, once each
+        if (const Library::Entry *E = Lib.Find(C); E && std::find(P.Dirs.begin(), P.Dirs.end(), E->Dir) == P.Dirs.end()) P.Dirs.push_back(E->Dir);
     P.Events = X->Events;
     return P;
 }

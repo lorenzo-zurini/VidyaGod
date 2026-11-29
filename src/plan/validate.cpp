@@ -3,6 +3,7 @@
 // shelf; and the fix for content whose names collide by case across layers. Reads the content (zips, delta chains)
 // but never changes anything but what FixCaseConflicts is asked to fix.
 #include "validate.h"
+#include "cidcache.h"     // gen 10 completeness: what a package's storage makes
 #include "manifestmodel.h"
 #include "nodegraph.h"
 #include "parallel.h"
@@ -1306,5 +1307,58 @@ int FixCaseConflicts(const NodeIndex &Idx, std::vector<std::string> &Log, const 
     return Fixed;
 }
 
+
+void Completeness(const NodeIndex &Idx, const std::filesystem::path &CacheDir, std::vector<std::string> &Errors,
+                  const std::set<std::string> *OnlyNodes)
+{
+    std::map<std::filesystem::path, std::vector<const Node *>> Packages;
+    for (const auto &[K, N] : Idx.Nodes)
+    {
+        if (!N.Json->contains("GEN10")) continue;
+        if (OnlyNodes && !OnlyNodes->count(K)) continue;
+        Packages[N.BundleDir].push_back(&N);
+    }
+    for (const auto &[Dir, Ns] : Packages)
+    {
+        std::map<std::string, std::string> Need;                       // CID -> the first node file and path listing it
+        std::vector<std::filesystem::path> Folders{ Dir };
+        std::set<std::string> Seen;
+        std::vector<std::string> Todo;
+        for (const Node *N : Ns)
+        {
+            for (const std::string &R : N->Refs) Todo.push_back(R);
+            std::ifstream In(N->File, std::ios::binary);
+            const nlohmann::ordered_json J = nlohmann::ordered_json::parse(In, nullptr, false);
+            const auto Collect = [&](const nlohmann::ordered_json &F) {
+                if (!F.is_object()) return;
+                for (const auto &[P, V] : F.items())
+                    if (P.find('#') == std::string::npos && V.is_array() && V.size() >= 2 && V[1].is_string())
+                        Need.emplace(V[1].get<std::string>(), N->File.filename().string() + ": " + P);
+            };
+            if (J.is_object() && J.contains("FILES")) Collect(J["FILES"]);
+            if (J.is_object() && J.contains("WHEN") && J["WHEN"].is_object()) for (const auto &[C, T] : J["WHEN"].items()) if (T.contains("FILES")) Collect(T["FILES"]);
+        }
+        while (!Todo.empty())                                         // the packages of what it takes from, all the way down
+        {
+            const std::string R = Todo.back(); Todo.pop_back();
+            if (!Seen.insert(R).second) continue;
+            const Node *M = Idx.Find(R);
+            if (!M) continue;
+            if (std::find(Folders.begin(), Folders.end(), M->BundleDir) == Folders.end()) Folders.push_back(M->BundleDir);
+            for (const std::string &X : M->Refs) Todo.push_back(X);
+        }
+        std::set<std::string> Want, Missing;
+        for (const auto &[C, Where] : Need) Want.insert(C);
+        CidCache::Recipes(Folders, Want, CacheDir, Missing);
+        size_t Told = 0;
+        for (const std::string &C : Missing)
+        {
+            if (!Need.count(C)) continue;                                // (an input of a recipe: told through the file it makes)
+            if (++Told > 20) continue;
+            Errors.push_back(Dir.filename().string() + ": " + Need[C] + " (" + C + ") is made by nothing in its package or the packages it takes from");
+        }
+        if (Told > 20) Errors.push_back(Dir.filename().string() + ": " + std::to_string(Told - 20) + " more files nothing makes");
+    }
+}
 
 } // namespace Validate

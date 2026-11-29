@@ -3,6 +3,7 @@
 #include <regex>
 #include <sstream>
 #include <map>
+#include "apppaths.h"
 #include "fold.h"        // Fold::OwnsGameEntry
 #include "cli/cliapp.h"   // RenderGeneric
 #include "installed.h"
@@ -313,7 +314,7 @@ VG_COMMANDS
         "library, or the package, UID or node given.",
         { Command::Opt("scope", "a package UID, package folder name, or node id"), Command::Flag("errors-only", "leave the warnings out") },
         { "catalog validate", "catalog validate --scope 749", "catalog validate --errors-only --json" },
-        { "Validate::Nodes", "Validate::ScopeOf", "ManifestModel::Closure" }, Needs::Config, false,
+        { "Validate::Nodes", "Validate::ScopeOf", "Validate::Completeness", "ManifestModel::Closure" }, Needs::Config, false,
         [](Command::Context &C, const json &A) {
             const auto Snap = CmdUtil::Index(C);
             const NodeIndex &Idx = *Snap;
@@ -326,6 +327,7 @@ VG_COMMANDS
             }
             std::vector<std::string> Errors, Warnings;
             Validate::Nodes(Idx, Errors, Warnings, Scope.empty() ? nullptr : &Scope);
+            Validate::Completeness(Idx, AppPaths::DataRoot() / "CACHE" / "cids", Errors, Scope.empty() ? nullptr : &Scope);   // gen 10
             json Out = json::array();
             for (const auto &E : Errors) Out.push_back({{"severity", "error"}, {"message", E}});
             if (!Command::Bool(A, "errors-only", false)) for (const auto &W : Warnings) Out.push_back({{"severity", "warning"}, {"message", W}});

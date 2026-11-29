@@ -491,6 +491,7 @@ int StampNodeCids(const std::filesystem::path &Root,
         if (!E.is_regular_file(Ec) || E.path().extension() != ".json") continue;
         nlohmann::ordered_json J;
         if (!NodeGraph::ReadTreeJsonBounded(E.path(), J)) continue;
+        if (J.is_object() && J.contains("GEN10")) continue;   // a gen 10 node is never written from how it was read (lowered)
         bool Ch = false;
         if (J.is_array()) { for (auto &N : J) Ch = UpdateNode(N) || Ch; }
         else Ch = UpdateNode(J);

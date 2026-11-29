@@ -1,0 +1,322 @@
+// CidCache — a package folder's storage by CID, and a gen 10 launch mounted from it end to end.
+
+#include <cstring>
+#include "vgtest.h"
+#include "cidcache.h"
+#include "validate.h"
+#include "cid.h"
+#include "fold.h"
+#include "manifestmodel.h"
+#include "nodegraph.h"
+#include "nodelower.h"
+#include "layerspec.h"   // VidyaGodFS
+#include "overlay.h"
+#include "vfsops.h"
+#include "treelayer.h"
+
+#include <filesystem>
+#include <fstream>
+#include <zip.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::ordered_json;
+
+namespace {
+
+fs::path Fresh(const char *Tag)
+{
+    fs::path D = fs::temp_directory_path() / (std::string("vg_cidcache_") + Tag);
+    fs::remove_all(D);
+    fs::create_directories(D);
+    return D;
+}
+
+std::string CidOf(const std::string &B)
+{
+    size_t At = 0;
+    return Cid::OfContent([&](char *O, size_t N) { const size_t K = std::min(N, B.size() - At); std::memcpy(O, B.data() + At, K); At += K; return K; });
+}
+
+void Put(const fs::path &P, const std::string &B) { std::ofstream(P, std::ios::binary) << B; }
+
+void StoreZip(const fs::path &P, const std::vector<std::pair<std::string, std::string>> &Members)
+{
+    int E = 0;
+    zip_t *Z = zip_open(P.string().c_str(), ZIP_CREATE | ZIP_TRUNCATE, &E);
+    for (const auto &[N, B] : Members)
+    {
+        zip_source_t *S = zip_source_buffer(Z, B.data(), B.size(), 0);
+        const zip_int64_t I = zip_file_add(Z, N.c_str(), S, ZIP_FL_OVERWRITE);
+        zip_set_file_compression(Z, static_cast<zip_uint64_t>(I), ZIP_CM_STORE, 0);
+    }
+    zip_close(Z);
+}
+
+std::string ReadAll(VfsState &S, const std::string &P)
+{
+    OpenFile *Of = nullptr;
+    if (VfsOpen(S, P, 0, Of) != 0 || !Of) return "<open failed>";
+    std::string Out; std::vector<char> B(70000);
+    for (uint64_t At = 0;;) { const ssize_t N = VfsRead(Of, B.data(), B.size(), At); if (N <= 0) break; Out.append(B.data(), static_cast<size_t>(N)); At += static_cast<uint64_t>(N); }
+    VfsRelease(Of);
+    return Out;
+}
+
+//VidyaGodFS's toy container and its VIEW description (vgfs_tests.cpp)
+const char *kToyView = R"J({
+  "NAME": "toy view", "ISA": 10, "MODE": "VIEW", "NAMES": "latin-1",
+  "REGISTERS": { "i": 1, "n": 2, "e": 3, "k": 4, "o": 5, "l": 6 },
+  "ENTRY": "@v",
+  "CODE": [
+    "@v",
+    "assert (eq (u32be 0) 0x56573031)",
+    "set n (u32 4)",
+    "set i 0",
+    "@next",
+    "jz (lt i n) @done",
+    "set e (add 8 (mul i 16))",
+    "ename (u32 e) (u16 (add e 4))",
+    "set k (byte (add e 6))",
+    "set o (u32 (add e 8))",
+    "set l (u32 (add e 12))",
+    "set i (add i 1)",
+    "jz (eq k 1) @notdir",
+    "edir",
+    "jmp @next",
+    "@notdir",
+    "jz (eq k 2) @notstride",
+    "estride o l 4 6",
+    "jmp @next",
+    "@notstride",
+    "jz (eq k 3) @plain",
+    "epart o 2",
+    "epart (add o 10) (sub l 2)",
+    "efin",
+    "jmp @next",
+    "@plain",
+    "efinish o l",
+    "jmp @next",
+    "@done",
+    "end"
+  ]
+})J";
+struct ToyEntry { std::string name; uint8_t kind; uint32_t off, len; };
+std::vector<uint8_t> toyContent(const std::vector<ToyEntry> &E, const std::string &Data, uint32_t DataAt) {
+    std::vector<uint8_t> B(8 + 16 * E.size());
+    auto u32 = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) B[at + i] = (uint8_t)(v >> (8 * i)); };
+    B[0] = 'V'; B[1] = 'W'; B[2] = '0'; B[3] = '1'; u32(4, (uint32_t)E.size());
+    for (size_t i = 0; i < E.size(); ++i) {
+        const size_t e = 8 + 16 * i;
+        u32(e, (uint32_t)B.size()); B[e + 4] = (uint8_t)E[i].name.size(); B[e + 5] = 0; B[e + 6] = E[i].kind;
+        u32(e + 8, E[i].off); u32(e + 12, E[i].len);
+        B.insert(B.end(), E[i].name.begin(), E[i].name.end());
+    }
+    if (B.size() < DataAt) B.resize(DataAt);
+    B.insert(B.end(), Data.begin(), Data.end());
+    return B;
+}
+
+} // namespace
+
+//A gen 10 node over its package's storage (a plain file bigger than a leaf, a STORE zip's member, a VGTREE 2 tree's
+//new bytes, range and pieces) folds, takes its recipes from the cache, mounts and reads back every file exactly; the
+//cache is kept and used again, and made again when a file changes (its files then no longer produced). Teeth: hash a
+//member as its zip; read a range off by one; join pieces out of order; serve a stale cache after a file changed; skip
+//what nothing makes without counting it.
+TEST(cidcache_a_gen10_launch_mounts_every_file_from_its_packages_storage)
+{
+    const fs::path D = Fresh("pkg"), Cache = Fresh("cache");
+    std::string Big(300000, '\0');
+    for (size_t I = 0; I < Big.size(); ++I) Big[I] = static_cast<char>((I * 131) ^ (I >> 9));
+    Put(D / "game.bin", Big);
+    const std::string Member = "member bytes inside the zip";
+    StoreZip(D / "data.zip", { {"sub/m.txt", Member}, {"sub/", ""} });
+    std::string Err;
+    const std::string NewB = "brand new bytes", AddB = "XYZ";
+    const std::string ZNew = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(NewB.data()), NewB.size(), Err);
+    const std::string ZAdd = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(AddB.data()), AddB.size(), Err);
+    const std::string CBig = CidOf(Big), CMem = CidOf(Member), CNew = CidOf(NewB);
+    const std::string Rng = Big.substr(1000, 5000), CRng = CidOf(Rng);
+    const std::string Pcs = std::string(3, '\0') + Member.substr(7, 5) + AddB + Big.substr(299990, 10), CPcs = CidOf(Pcs);
+    const std::string Table = "VGTREE 2\n"
+        "new\tgame/n.txt\t" + std::to_string(NewB.size()) + "\t" + CNew + "\tadd/n.zst\n"
+        "pieces\tgame/p.bin\t" + std::to_string(Pcs.size()) + "\t" + CPcs + "\tadd/p.zst\tzero 3, " + CMem + " 7..12, new 3, " + CBig + " 299990..300000\n"
+        "range\tgame/r.bin\t5000\t" + CRng + "\t" + CBig + "\t1000..6000\n";
+    StoreZip(D / "patch.vgtz", { {"TREE.txt", Table}, {"add/n.zst", ZNew}, {"add/p.zst", ZAdd} });
+    const json N = { {"LABEL", "Game"}, {"FILES", {
+        {"%GameDir%/game.bin", json::array({ Big.size(), CBig })}, {"%GameDir%/data/m.txt", json::array({ Member.size(), CMem })},
+        {"%GameDir%/n.txt", json::array({ NewB.size(), CNew })}, {"%GameDir%/p.bin", json::array({ Pcs.size(), CPcs })},
+        {"%GameDir%/r.bin", json::array({ 5000, CRng })}, {"%GameDir%/lost.bin", json::array({ 4, "bafkreinothingmakesthis" })} }},
+        {"EXEC", { {"Game", { {"HOST", "win32"}, {"EXE", "%GameDir%/game.bin"} }} }} };
+    Put(D / "Game.json", N.dump());
+    json L;
+    CHECK(NodeGraph::ReadTreeJsonBounded(D / "Game.json", L));
+    const std::string NodeCid = L["GEN10"]["CID"].get<std::string>();
+    Fold::Library Lib; Lib.Nodes[NodeCid] = { &L, D.string() };
+    const Fold::Plan P = Fold::Resolve(Lib, NodeCid);
+    const auto Ops = NodeLower::ContentOps(P);
+    CHECK_EQ(Ops.size(), (size_t)1);
+    if (Ops.size() != 1) return;
+    json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ ManifestModel::MakeVfsSpecLayer(Ops[0].second, (D / "Game.json").string(), "G") })} };
+    CHECK_EQ(CidCache::UseRecipes(Sj, Cache), (size_t)1);                   // lost.bin: nothing makes it
+    const std::string Rec = Sj["layers"][0]["source"].get<std::string>();
+    CHECK(fs::exists(Rec));
+    {
+        Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+        CHECK(ReadAll(S, "G/game.bin") == Big);
+        CHECK_EQ(ReadAll(S, "G/data/m.txt"), Member);
+        CHECK_EQ(ReadAll(S, "G/n.txt"), NewB);
+        CHECK(ReadAll(S, "G/r.bin") == Rng);
+        CHECK(ReadAll(S, "G/p.bin") == Pcs);
+        CHECK_EQ(ReadAll(S, "G/lost.bin"), std::string());
+    }
+    //the cache is kept: a second launch hashes nothing (its recipes file is the same one)
+    const auto Folder = CidCache::Folder(D, Cache / "cids");
+    CHECK(std::any_of(Folder.begin(), Folder.end(), [&](const CidCache::Produced &X) { return X.Cid == CMem && X.Recipe["kind"] == "zipmember"; }));
+    CHECK(!std::any_of(Folder.begin(), Folder.end(), [&](const CidCache::Produced &X) { return X.Cid == CidOf(""); }));   // (a folder entry is no file)
+    { json S2 = Sj; S2["layers"][0]["source"] = ""; CidCache::UseRecipes(S2, Cache); CHECK_EQ(S2["layers"][0]["source"], json(Rec)); }
+    //a storage file changes: the cache sees it, and what it no longer makes is missing
+    fs::last_write_time(D / "game.bin", fs::last_write_time(D / "game.bin") + std::chrono::seconds(5));
+    Big[0] ^= 1; Put(D / "game.bin", Big);
+    fs::last_write_time(D / "game.bin", fs::last_write_time(D / "game.bin") + std::chrono::seconds(10));
+    { json S3 = Sj; S3["layers"][0]["source"] = ""; CHECK_EQ(CidCache::UseRecipes(S3, Cache), (size_t)4); }   // game.bin, r.bin, p.bin, lost.bin
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//An `open` line: a plain file of the folder read through a VIEW description, each file it lists made of ranges of it
+//(one extent: a range; several: pieces), kept until the opened file changes. Teeth: list a folder as a file; join a
+//two-part file's parts out of order; keep the members after the opened file changed.
+TEST(cidcache_an_open_line_makes_the_files_a_plain_file_holds)
+{
+    const fs::path D = Fresh("open"), Cache = Fresh("opencache");
+    const auto Img = toyContent({ {"d", 1, 0, 0}, {"d/a.txt", 0, 200, 5}, {"b.bin", 3, 205, 6} }, "HELLOWORLD0123456789", 200);
+    const std::string Disc(Img.begin(), Img.end());
+    Put(D / "disc.img", Disc);
+    const std::string CDisc = CidOf(Disc), CA = CidOf("HELLO"), CB = CidOf("WO5678");
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nopen\t" + CDisc + "\tTOY\n"}, {"desc/TOY.json", kToyView} });
+    const auto F = CidCache::Folder(D, Cache);
+    const auto Find = [&](const std::string &C) -> const CidCache::Produced * { for (const auto &X : F) if (X.Cid == C) return &X; return nullptr; };
+    CHECK(Find(CA) && Find(CA)->Recipe["kind"] == "range" && Find(CA)->Recipe["a"] == 200 && Find(CA)->Recipe["b"] == 205);
+    CHECK(Find(CB) && Find(CB)->Recipe["kind"] == "pieces" && Find(CB)->Recipe["pieces"].size() == 2);
+    std::set<std::string> Missing;
+    const nlohmann::json R = CidCache::Recipes({ D }, { CA, CB }, Cache, Missing);
+    CHECK(Missing.empty());
+    CHECK(R.contains(CDisc));                                                 // what they are made of comes too
+    //mounted: the bytes
+    { const fs::path RF = D / "r.json"; Put(RF, R.dump());
+      json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ { {"type", "cids"}, {"source", RF.string()}, {"target", "G"},
+                  {"files", json::array({ json::array({ "a.txt", 5, CA }), json::array({ "b.bin", 6, CB }) })} } })} };
+      std::string Err; Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+      CHECK_EQ(ReadAll(S, "G/a.txt"), std::string("HELLO"));
+      CHECK_EQ(ReadAll(S, "G/b.bin"), std::string("WO5678")); }
+    //the opened file changes: the open line names a CID no file of the folder has any more, so nothing comes of it
+    std::string Disc2 = Disc; Disc2[200] = 'J'; Put(D / "disc.img", Disc2);
+    const auto F2 = CidCache::Folder(D, Cache);
+    CHECK(!std::any_of(F2.begin(), F2.end(), [&](const CidCache::Produced &X) { return X.Cid == CidOf("JELLO") || X.Cid == CA; }));
+    //…and a tree naming the new one opens it
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nopen\t" + CidOf(Disc2) + "\tTOY\n"}, {"desc/TOY.json", kToyView} });
+    const auto F3 = CidCache::Folder(D, Cache);
+    CHECK(std::any_of(F3.begin(), F3.end(), [&](const CidCache::Produced &X) { return X.Cid == CidOf("JELLO"); }));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//Completeness (27.3): a package's files are made by its own storage or by the packages of what it takes from; a file
+//nothing makes is an error naming it, and one made only by a package it does not take from is one too. Teeth: count
+//only the package's own folder; follow the packages of nodes it does not take from; report a file that is made.
+TEST(cidcache_completeness_names_each_file_nothing_makes)
+{
+    const fs::path Root = Fresh("complete"), Cache = Fresh("completecache");
+    const fs::path A = Root / "A", B = Root / "B", C = Root / "C";
+    fs::create_directories(A); fs::create_directories(B); fs::create_directories(C);
+    Put(A / "a.bin", "alpha bytes"); Put(C / "c.bin", "only C has these");
+    const json NA = { {"LABEL", "A"}, {"FILES", { {"a.bin", json::array({ 11, CidOf("alpha bytes") })} }} };
+    const std::string BA = NA.dump(); Put(A / "A.json", BA);
+    const json NB = { {"LABEL", "B"}, {"TAKE", { {CidOf(BA), true} }}, {"FILES", {
+        {"again.bin", json::array({ 11, CidOf("alpha bytes") })},              // made by A's storage, which B takes from
+        {"c.bin", json::array({ 16, CidOf("only C has these") })},             // only C's, which B does not take from
+        {"gone.bin", json::array({ 3, CidOf("???") })} }} };
+    Put(B / "B.json", NB.dump());
+    Put(C / "C.json", json({ {"LABEL", "C"}, {"FILES", { {"c.bin", json::array({ 16, CidOf("only C has these") })} }} }).dump());
+    NodeIndex Idx;
+    ManifestModel::ScanBundleNodes(A, Idx); ManifestModel::ScanBundleNodes(B, Idx); ManifestModel::ScanBundleNodes(C, Idx);
+    CHECK_EQ(Idx.Nodes.size(), (size_t)3);
+    std::vector<std::string> Errors;
+    Validate::Completeness(Idx, Cache, Errors);
+    CHECK_EQ(Errors.size(), (size_t)2);
+    const auto Has = [&](const std::string &S) { return std::any_of(Errors.begin(), Errors.end(), [&](const std::string &E) { return E.find(S) != std::string::npos; }); };
+    CHECK(Has("B.json: c.bin")); CHECK(Has("B.json: gone.bin")); CHECK(!Has("again.bin")); CHECK(!Has("A.json"));
+    fs::remove_all(Root); fs::remove_all(Cache);
+}
+
+//No recipe reaches a mount unchecked: a tree line claiming a CID its bytes do not hash to is never chosen (a package of
+//the launch cannot stand in for another's file), one by a plugin this build does not have is left out while another
+//recipe of that CID is used, and a listing with a file and entries under it is refused. Teeth: trust a line's claimed
+//CID; let one bad recipe take the listing down; hand a mount the unsupported recipe; accept the file-and-children listing.
+TEST(cidcache_only_recipes_that_make_their_cid_reach_a_mount)
+{
+    const fs::path Mod = Fresh("evilmod"), Base = Fresh("base"), Cache = Fresh("evilcache");
+    std::string Err;
+    const std::string Exe = "the real game.exe bytes", Evil = "evil bytes, same size!!";
+    CHECK_EQ(Exe.size(), Evil.size());
+    const std::string CExe = CidOf(Exe);
+    //the base makes game.exe as a range of its disc; the mod's tree claims the same CID from bytes of its own
+    const std::string Disc = std::string(100, 'x') + Exe + std::string(50, 'y');
+    Put(Base / "disc.bin", Disc);
+    StoreZip(Base / "base.vgtz", { {"TREE.txt", "VGTREE 2\nrange\tgame.exe\t" + std::to_string(Exe.size()) + "\t" + CExe + "\t" + CidOf(Disc) + "\t100.." + std::to_string(100 + Exe.size()) + "\n"} });
+    const std::string ZEvil = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(Evil.data()), Evil.size(), Err);
+    StoreZip(Mod / "mod.vgtz", { {"TREE.txt", "VGTREE 2\nnew\tgame.exe\t" + std::to_string(Evil.size()) + "\t" + CExe + "\tadd/e.zst\n"
+                                              "enc\tFUT\tnative_fut\t3\n"}, {"add/e.zst", ZEvil} });   // (an enc after a line: refused whole)
+    StoreZip(Mod / "mod2.vgtz", { {"TREE.txt", "VGTREE 2\nnew\tgame.exe\t" + std::to_string(Evil.size()) + "\t" + CExe + "\tadd/e.zst\n"}, {"add/e.zst", ZEvil} });
+    const auto FM = CidCache::Folder(Mod, Cache);
+    CHECK(!std::any_of(FM.begin(), FM.end(), [&](const CidCache::Produced &X) { return X.Cid == CExe; }));   // checked in its folder: refused
+    std::set<std::string> Missing;
+    const nlohmann::json R = CidCache::Recipes({ Mod, Base }, { CExe }, Cache, Missing);
+    CHECK(Missing.empty());
+    CHECK(R.contains(CExe) && R[CExe]["kind"] == "range");                    // the base's, the one that makes it
+    { std::set<std::string> M2; CidCache::Recipes({ Mod }, { CExe }, Cache, M2); CHECK(M2.count(CExe) == 1); }   // the mod alone makes nothing
+    //a coded line by a plugin this build does not have, beside a range that works: the range is chosen
+    const fs::path Fut = Fresh("future");
+    Put(Fut / "disc.bin", Disc);
+    StoreZip(Fut / "f.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tFUT\tnative_fut\t3\n"
+        "coded\tgame.exe\t" + std::to_string(Exe.size()) + "\t" + CExe + "\tFUT\trec/x\t" + CidOf(Disc) + "\n"
+        "range\tgame.exe\t" + std::to_string(Exe.size()) + "\t" + CExe + "\t" + CidOf(Disc) + "\t100.." + std::to_string(100 + Exe.size()) + "\n"}, {"rec/x", "r"} });
+    { std::set<std::string> M3; const nlohmann::json R3 = CidCache::Recipes({ Fut }, { CExe }, Cache, M3);
+      CHECK(M3.empty()); CHECK(R3.contains(CExe) && R3[CExe]["kind"] == "range"); }
+    //a listing with a file and entries under it
+    { const fs::path RF = Fut / "r.json"; Put(RF, nlohmann::json::object().dump());
+      json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ { {"type", "cids"}, {"source", RF.string()}, {"target", "G"},
+                  {"files", json::array({ json::array({ "a", 1, "bafkreix" }), json::array({ "a/b", 1, "bafkreiy" }) })} } })} };
+      Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+      VfsAttr A; CHECK(VfsGetattr(S, "G/a", A) != 0); }
+    fs::remove_all(Mod); fs::remove_all(Base); fs::remove_all(Fut); fs::remove_all(Cache);
+}
+
+//A check holds for the tree it read: a patch tree rewritten in place (the same table, other new bytes) is checked again
+//and refused; a check that could not read its input (a base not readable for a moment) is not remembered, so the
+//launch after works. Teeth: key checks by the recipe's text alone; remember a failed read as a failure.
+TEST(cidcache_a_check_is_kept_by_the_tree_it_read_and_never_for_a_read_that_failed)
+{
+    const fs::path Base = Fresh("cbase"), Patch = Fresh("cpatch"), Cache = Fresh("ccache");
+    std::string Err;
+    const std::string Disc = "0123456789ABCDEFGHIJ", Want = std::string("0123") + "new!" + "GHIJ";
+    Put(Base / "disc.bin", Disc);
+    const std::string CDisc = CidOf(Disc), CWant = CidOf(Want);
+    const auto Tree = [&](const std::string &New) {
+        const std::string Z = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(New.data()), New.size(), Err);
+        StoreZip(Patch / "p.vgtz", { {"TREE.txt", "VGTREE 2\npieces\tgame.dat\t12\t" + CWant + "\tadd/n.zst\t" + CDisc + " 0..4, new 4, " + CDisc + " 16..20\n"}, {"add/n.zst", Z} });
+    };
+    Tree("new!");
+    { std::set<std::string> M; const nlohmann::json R = CidCache::Recipes({ Patch, Base }, { CWant }, Cache, M); CHECK(M.empty()); CHECK(R.contains(CWant)); }
+    Tree("old?");                                                         // the same table, other bytes, in place
+    fs::last_write_time(Patch / "p.vgtz", fs::last_write_time(Patch / "p.vgtz") + std::chrono::seconds(3));
+    { std::set<std::string> M; CidCache::Recipes({ Patch, Base }, { CWant }, Cache, M); CHECK(M.count(CWant) == 1); }
+    Tree("new!");
+    fs::last_write_time(Patch / "p.vgtz", fs::last_write_time(Patch / "p.vgtz") + std::chrono::seconds(6));
+    //its base unreadable for a moment: missing now, made the next time
+    fs::permissions(Base / "disc.bin", fs::perms::none);
+    const bool Locked = !std::ifstream(Base / "disc.bin").good();           // (root reads anything: the check is moot then)
+    { std::set<std::string> M; CidCache::Recipes({ Patch, Base }, { CWant }, Cache, M); if (Locked) CHECK(M.count(CWant) == 1); }
+    fs::permissions(Base / "disc.bin", fs::perms::owner_read | fs::perms::owner_write);
+    { std::set<std::string> M; const nlohmann::json R = CidCache::Recipes({ Patch, Base }, { CWant }, Cache, M); CHECK(M.empty()); CHECK(R.contains(CWant)); }
+    fs::remove_all(Base); fs::remove_all(Patch); fs::remove_all(Cache);
+}

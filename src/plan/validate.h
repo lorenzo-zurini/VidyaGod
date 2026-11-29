@@ -21,6 +21,13 @@ namespace Validate
 void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<std::string> &Warnings,
            const std::set<std::string> *OnlyNodes = nullptr);
 
+// Gen 10 completeness (MetaPackageFormat 27.3): every file a package's gen 10 nodes list (under every condition) is made
+// by its own storage or the storage of the packages of the nodes it takes from, through this machine's CID cache
+// (CacheDir: <data root>/CACHE/cids; worked out where missing, so a first run reads every storage file once). An error
+// per file nothing makes, at most 20 per package. OnlyNodes: only packages one of those nodes is in.
+void Completeness(const NodeIndex &Idx, const std::filesystem::path &CacheDir, std::vector<std::string> &Errors,
+                  const std::set<std::string> *OnlyNodes = nullptr);
+
 // What `catalog validate --scope S` checks: a node id, its closure; a package (a UID one of its nodes presents, or its
 // folder's name), its closure and EVERY node in its folder, named by a row or not (a node that does not lower presents
 // no UID and is in no closure). Empty: S matched nothing.

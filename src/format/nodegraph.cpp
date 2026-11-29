@@ -1,4 +1,6 @@
 #include "nodegraph.h"
+#include <cstring>
+#include "node10.h"
 #include "noderefs.h"
 #include "cid.h"
 #include "commonutils.h"   // LogWarn/LogErr — surface duplicate-handle conflicts (never silent)
@@ -80,6 +82,7 @@ nlohmann::ordered_json FreezeNodeJson(nlohmann::ordered_json Raw,
                                       std::string *Dangling)
 {
     Raw.erase("POS");   // blueprint-canvas coordinates — non-semantic; never part of identity
+    if (Raw.contains("GEN10")) return Raw;   // a gen 10 node is its file's bytes, already frozen: its refs are CIDs as written
     Raw.erase("CID");   // the node's OWN last-minted CID: a working-tree handle only (the block is ADDRESSED by its
                         // CID, so storing it inside would be circular). Stripped like POS → identity stays purely
                         // the hash of {TYPE, refs→CIDs, LABEL, payload}; the stored CID is never shipped.
@@ -111,22 +114,61 @@ static std::vector<std::string> IntraTreeDeps(const nlohmann::ordered_json &Node
     return Deps;
 }
 
+nlohmann::ordered_json ReadNodeBytes(const std::string &Bytes, const std::string &FileName, const std::string &Path)
+{
+    nlohmann::ordered_json J = ParseBounded(Bytes);
+    if (J.is_discarded() || !J.is_object()) return J;
+    if (J.contains("LAYERS")) { J.erase("GEN10"); return J; }       // gen 9: a marker only the reader below writes
+    if (!Node10::Is(J)) return J;
+    //Gen 10: its CID is its bytes' (as written, which must be its canonical form); lowered to gen 9 layers here, so
+    //nothing downstream holds its file list (its CIDS layers name this file instead), the CID kept as its handle.
+    const std::string Cid = Cid::OfContent([&, At = size_t(0)](char *B, size_t N) mutable {
+        const size_t K = std::min(N, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, K); At += K; return K; });
+    std::string Err;
+    if (Node10::Canonical(J) != Bytes) Err = "not in canonical form (compact, its keys as written)";
+    nlohmann::ordered_json L = Err.empty() ? Node10::Lower(J, FileName, Err) : nlohmann::ordered_json();
+    if (L.is_null()) { L = { {"LAYERS", nlohmann::ordered_json::array()} }; if (J.contains("LABEL") && J["LABEL"].is_string()) L["LABEL"] = J["LABEL"]; }
+    nlohmann::ordered_json M = { {"CID", Cid}, {"FILE", FileName} };
+    if (!Path.empty()) M["PATH"] = Path;
+    if (!Err.empty()) M["ERROR"] = Err;
+    L["GEN10"] = std::move(M);                                       // (no "CID": that is a gen 9 working-tree handle)
+    return L;
+}
+
 nlohmann::ordered_json ParseBounded(const std::string &Bytes)
 {
     if (!JsonDepthWithinLimit(Bytes, 64)) return nlohmann::ordered_json(nlohmann::ordered_json::value_t::discarded);
-    return nlohmann::ordered_json::parse(Bytes, nullptr, false);
+    nlohmann::ordered_json J = nlohmann::ordered_json::parse(Bytes, nullptr, false);
+    if (J.is_object()) J.erase("GEN10");                             // only ReadNodeBytes writes one, from the bytes it read
+    return J;
+}
+
+bool Gen10Bytes(const nlohmann::ordered_json &Node, std::string &Bytes, std::string *Err)
+{
+    const auto No = [&](const std::string &W) { if (Err) *Err = W; return false; };
+    if (!Node.contains("GEN10") || !Node["GEN10"].is_object()) return No("not a gen 10 node");
+    const std::string P = Node["GEN10"].value("PATH", std::string()), C = Node["GEN10"].value("CID", std::string());
+    if (P.empty() || C.empty()) return No("a gen 10 node read without its file");
+    std::ifstream In(P, std::ios::binary);
+    if (!In) return No("cannot read " + P);
+    Bytes.assign((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+    size_t At = 0;
+    if (Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, K); At += K; return K; }) != C)
+        return No(P + " changed since the library was read");
+    return true;
 }
 
 bool ReadTreeJsonBounded(const std::filesystem::path &File, nlohmann::ordered_json &J)
 {
     std::error_code Ec;
     const auto Sz = std::filesystem::file_size(File, Ec);
-    if (Ec || Sz > (8u << 20)) return false;
+    if (Ec) return false;
+    if (Sz > (256u << 20)) { LogWarn("NodeGraph::ReadTreeJsonBounded", "skipping " + File.string() + ": over 256 MiB, no node is"); return false; }
     std::ifstream In(File, std::ios::binary);
     if (!In) return false;
     std::string Bytes((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
     if (!JsonDepthWithinLimit(Bytes, 64)) { LogWarn("NodeGraph::ReadTreeJsonBounded", "skipping too-deep JSON " + File.string()); return false; }
-    J = nlohmann::ordered_json::parse(Bytes, nullptr, false);
+    J = ReadNodeBytes(Bytes, File.filename().string(), File.string());
     return !J.is_discarded();
 }
 
@@ -179,6 +221,7 @@ void GatherWorkingTree(const std::filesystem::path &Root,
         // From an UNTRUSTED root (received CATALOG stubs), the stored "CID" is attacker-controlled — ignore it so
         // the node is synthetic-keyed (browse-only, never a resolvable handle). An honest stub has none anyway.
         std::string Handle = (TrustStoredCid && N.contains("CID") && N["CID"].is_string()) ? N["CID"].get<std::string>() : std::string();
+        if (TrustStoredCid && N.contains("GEN10") && N["GEN10"].is_object()) Handle = N["GEN10"].value("CID", std::string());   // gen 10: worked out from its bytes here
         // A real CID handle is base32/base58 — no control bytes. Reject a handle carrying any (< 0x20) as
         // handle-less (→ synthetic key): the synthetic key is control-byte-prefixed, so a hostile working-tree
         // "CID":"<path>#N" could otherwise forge exactly that key and evict a local node.
@@ -292,8 +335,8 @@ NodeIndex FreezeToIndex(const std::map<std::string, nlohmann::ordered_json> &Wor
             std::string Dangling;
             const nlohmann::ordered_json J = FreezeNodeJson(WorkingTree.at(Handle), HandleToCid, &WorkingTree, &Dangling);
             if (!Dangling.empty()) { F.Err = "it references '" + Dangling + "', which did not freeze"; return; }
-            const std::string Bytes = Cid::Canonical(J);
-            F.Cid = Cid::OfBytes(Bytes, &F.Err);
+            const std::string Bytes = J.contains("GEN10") ? std::string() : Cid::Canonical(J);
+            F.Cid = J.contains("GEN10") ? J["GEN10"].value("CID", std::string()) : Cid::OfBytes(Bytes, &F.Err);   // gen 10: its file's CID
             F.TooLarge = Bytes.size() > Cid::MaxNodeBytes;
             if (!F.Cid.empty()) F.Parsed = ManifestModel::ParseNode(J, {}, {}, F.N);
         });

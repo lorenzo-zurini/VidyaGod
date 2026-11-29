@@ -190,6 +190,7 @@ set(SHARED_SOURCES
     src/cli/commands/cmd_author.cpp
     src/cli/commands/cmd_vfs.cpp
     src/cli/commands/cmd_coding.cpp
+    src/cli/commands/cmd_gen10.cpp
     src/cli/commands/cmd_launch.cpp
     src/cli/commands/cmd_appui.cpp
     src/cli/commands/cmd_controller.cpp
@@ -242,6 +243,7 @@ set(SHARED_SOURCES
     src/engine/vfsmount.h
     src/engine/vfsmount.cpp
     src/engine/codedcache.cpp
+    src/format/cidcache.cpp
 
     src/plan/launchsources.h
     src/plan/launchsources.cpp
@@ -283,6 +285,7 @@ set(SHARED_SOURCES
 
     src/format/nodelower.h
     src/format/nodelower.cpp
+    src/format/node10.cpp
     src/format/contentfile.h
     src/format/contentfile.cpp
     src/format/nodefiles.h
@@ -557,6 +560,8 @@ add_executable(vg_tests
     tests/test_vgdelta.cpp
     tests/test_pkgdoc.cpp
     tests/test_nodefiles.cpp
+    tests/test_node10.cpp
+    tests/test_cidcache.cpp
     tests/test_optionreadback.cpp
     tests/test_parallel.cpp
     src/format/manifestmodel.cpp
@@ -565,6 +570,7 @@ add_executable(vg_tests
     src/base/cid.cpp
     src/format/nodegraph.cpp   # the gigagraph's PURE transforms (freeze/topo/gather/landing checks) — no IPFS/Qt
     src/format/nodelower.cpp
+    src/format/node10.cpp
     src/format/contentfile.cpp
     src/format/nodefiles.cpp
     src/format/varsubst.cpp
@@ -577,6 +583,7 @@ add_executable(vg_tests
     src/engine/persistlayer.cpp
     src/engine/optionreadback.cpp
     src/engine/codedcache.cpp      # a predicted coded record's plain twin (Qt-free; the mount passes the cache)
+    src/format/cidcache.cpp        # gen 10: a package folder's storage by CID, the recipes a launch reads
     src/editor/pkggraph.cpp
     src/editor/pkglayout.cpp
     src/library/pkgdoc.cpp

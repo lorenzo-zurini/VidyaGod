@@ -1,0 +1,434 @@
+#include "node10.h"
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <vector>
+
+using nlohmann::ordered_json;
+
+namespace Node10
+{
+namespace
+{
+
+//The fields of a node, in the order they must come (25.1)
+const std::vector<std::string> &Fields()
+{
+    static const std::vector<std::string> F = { "LABEL", "VARIANT", "COMMENT", "SECTION", "INTO", "RECOMMENDED", "TAKE",
+                                                "FILES", "REG", "VARS", "ENV", "DLL", "KEEP", "EXEC", "WHEN", "NOTES" };
+    return F;
+}
+//What a WHEN subtree may hold, in order (25.5)
+const std::vector<std::string> &Branches()
+{
+    static const std::vector<std::string> B = { "TAKE", "FILES", "REG", "VARS", "ENV", "DLL", "KEEP", "EXEC" };
+    return B;
+}
+
+bool InOrder(const ordered_json &J, const std::vector<std::string> &Order, std::string &Why, const std::string &Where)
+{
+    size_t At = 0;
+    for (const auto &[K, V] : J.items())
+    {
+        size_t I = 0;
+        while (I < Order.size() && Order[I] != K) ++I;
+        if (I == Order.size()) { Why = Where + "unknown field '" + K + "'"; return false; }
+        if (I < At) { Why = Where + "'" + K + "' comes after '" + Order[At] + "' (fields come in the order 25.1 gives)"; return false; }
+        At = I;
+    }
+    return true;
+}
+
+bool IsVarChar(char C) { return (C >= 'A' && C <= 'Z') || (C >= 'a' && C <= 'z') || (C >= '0' && C <= '9') || C == '_'; }
+
+//Length of a %name% or %name:format% variable starting at I (0: none there)
+size_t VarAt(const std::string &S, size_t I)
+{
+    if (S[I] != '%') return 0;
+    //a name starts with a letter or '_': every escape (%23 %25 %2F %3A) starts with a digit, so the two never meet
+    if (I + 1 >= S.size() || (S[I + 1] >= '0' && S[I + 1] <= '9')) return 0;
+    size_t J = I + 1;
+    while (J < S.size() && IsVarChar(S[J])) ++J;
+    if (J == I + 1 || J >= S.size()) return 0;
+    if (S[J] == ':')
+    {
+        const size_t F = ++J;
+        while (J < S.size() && IsVarChar(S[J])) ++J;
+        if (J == F || J >= S.size()) return 0;
+    }
+    return S[J] == '%' ? J - I + 1 : 0;
+}
+
+bool HasVar(const std::string &S) { for (size_t I = 0; I < S.size(); ++I) if (VarAt(S, I)) return true; return false; }
+
+//A FILES path: no leading or trailing '/', no empty, "." or ".." component, no '\\' or control byte
+std::string PathFault(const std::string &P)
+{
+    if (P.empty()) return "an empty path";
+    if (P.front() == '/') return "a path starts with '/' (it is %Anchor%/… or relative to where the node is placed)";
+    if (P.back() == '/') return "a path ends with '/'";
+    for (size_t A = 0, B; A <= P.size(); A = B + 1)
+    {
+        B = P.find('/', A);
+        if (B == std::string::npos) B = P.size();
+        const std::string C = P.substr(A, B - A);
+        if (C.empty() || C == "." || C == "..") return "a path with an empty, '.' or '..' part";
+    }
+    for (unsigned char C : P) if (C < 0x20 || C == '\\') return "a path with a control byte or a backslash";
+    for (size_t I = 0; I < P.size(); ++I)                               // ':' is written %3A, but inside a variable's format
+    {
+        if (const size_t V = VarAt(P, I)) { I += V - 1; continue; }
+        if (P[I] == ':') return "a ':' in a name is written %3A";
+    }
+    return std::string();
+}
+
+bool IsFileValue(const ordered_json &V)
+{
+    if (!V.is_array() || V.size() < 2 || V.size() > 3) return false;
+    if (!V[0].is_number_unsigned() || !V[1].is_string() || V[1].get<std::string>().empty()) return false;
+    if (V.size() == 3)
+    {
+        if (!V[2].is_string() || V[2].get<std::string>().empty() || V[2].get<std::string>().size() > 4) return false;
+        for (char C : V[2].get<std::string>()) if (C < '0' || C > '7') return false;
+    }
+    return true;
+}
+
+std::string CheckFiles(const ordered_json &F, const std::string &Where)
+{
+    if (!F.is_object()) return Where + "FILES is an object";
+    for (const auto &[K, V] : F.items())
+    {
+        const size_t H = K.find('#');
+        const std::string Path = K.substr(0, H);
+        if (const std::string Why = PathFault(Path); !Why.empty()) return Where + "FILES '" + K + "': " + Why;
+        std::string Plain;
+        if (!Unescape(Path, Plain)) return Where + "FILES '" + K + "': a bad escape, or a '/' inside a name";
+        if (H != std::string::npos)
+        {
+            const std::string U = K.substr(H + 1);
+            const size_t C = U.find(':');
+            const std::string Enc = U.substr(0, C);
+            bool EncOk = !Enc.empty();
+            for (char X : Enc) if (!((X >= 'A' && X <= 'Z') || (X >= '0' && X <= '9') || X == '_')) EncOk = false;
+            if (!EncOk) return Where + "FILES '" + K + "': an encoding is [A-Z0-9_]+";
+            if (U.find('#') != std::string::npos) return Where + "FILES '" + K + "': an address inside a member is not built yet";
+            if (!V.is_object() || !V.contains("MODE") || !V["MODE"].is_string()) return Where + "FILES '" + K + "': an edit is its op (with its MODE)";
+            continue;
+        }
+        if (V.is_null() || IsFileValue(V)) continue;
+        if (V.is_object() && V.empty()) continue;                                  // a folder that exists empty
+        if (V.is_object() && V.size() == 1 && V.contains("LINK") && V["LINK"].is_string() && !V["LINK"].get<std::string>().empty()) continue;
+        return Where + "FILES '" + K + "': a file is [size, CID] (or [size, CID, mode]), null, {} or {\"LINK\": target}";
+    }
+    return std::string();
+}
+
+std::string CheckTake(const ordered_json &T, const std::string &Where)
+{
+    if (!T.is_object()) return Where + "TAKE is an object";
+    for (const auto &[K, V] : T.items())
+    {
+        const size_t S = K.find('/');
+        if (K.empty() || S == 0) return Where + "TAKE: a key is rooted at a node's CID";
+        if (S != std::string::npos)
+        {
+            const std::string A = K.substr(S + 1);
+            const std::string Ns = A.substr(0, A.find('/'));
+            static const std::set<std::string> Known = { "FILES", "REG", "VARS", "ENV", "DLL", "KEEP", "EXEC" };
+            if (!Known.count(Ns) || A.size() <= Ns.size() + 1) return Where + "TAKE '" + K + "': an address is FILES/…, REG/<arch>/…, VARS/…, ENV/…, DLL/…, KEEP/… or EXEC/…";
+            if (Ns == "REG")
+            {
+                const std::string R = A.substr(4);
+                if (R.rfind("32/", 0) != 0 && R.rfind("64/", 0) != 0) return Where + "TAKE '" + K + "': a registry address names its ARCH (REG/32/… or REG/64/…)";
+            }
+        }
+        if (V.is_boolean()) { if (!V.get<bool>()) return Where + "TAKE '" + K + "': leaving out under a broader take (false) is not built yet"; continue; }
+        if (V.is_string())
+        {
+            const std::string A = V.get<std::string>();
+            if (A.rfind("FILES", 0) != 0 || (A.size() > 5 && A[5] != '/')) return Where + "TAKE '" + K + "': a place is a FILES address";
+            if (A.size() > 6) { if (const std::string Why = PathFault(A.substr(6)); !Why.empty()) return Where + "TAKE '" + K + "': " + Why; }
+            continue;
+        }
+        if (V.is_object())
+        {
+            for (const auto &[F, X] : V.items())
+            {
+                if (F != "WHEN" && F != "AT") return Where + "TAKE '" + K + "': an entry is {WHEN, AT}";
+                if (!X.is_string() || X.get<std::string>().empty()) return Where + "TAKE '" + K + "': " + F + " is a string";
+            }
+            if (!V.contains("WHEN")) return Where + "TAKE '" + K + "': an entry object takes it WHEN a condition holds";
+            continue;
+        }
+        return Where + "TAKE '" + K + "': true, an address, or {WHEN, AT}";
+    }
+    return std::string();
+}
+
+std::string CheckBranches(const ordered_json &J, const std::string &Where)
+{
+    if (J.contains("TAKE")) if (std::string Why = CheckTake(J["TAKE"], Where); !Why.empty()) return Why;
+    if (J.contains("FILES")) if (std::string Why = CheckFiles(J["FILES"], Where); !Why.empty()) return Why;
+    if (J.contains("REG"))
+    {
+        if (!J["REG"].is_object()) return Where + "REG is an object, by ARCH";
+        for (const auto &[A, T] : J["REG"].items())
+        {
+            if (A != "32" && A != "64") return Where + "REG: an ARCH is \"32\" or \"64\"";
+            if (!T.is_object()) return Where + "REG/" + A + " is an object of keys";
+            for (const auto &[Key, Vals] : T.items()) if (!Vals.is_object()) return Where + "REG/" + A + "/" + Key + ": a key is an object of values";
+        }
+    }
+    for (const char *B : { "VARS", "ENV", "DLL", "KEEP", "EXEC" })
+        if (J.contains(B) && !J[B].is_object()) return Where + B + " is an object";
+    return std::string();
+}
+
+std::string Str(const ordered_json &J) { return J.is_string() ? J.get<std::string>() : std::string(); }
+
+//The folder a file's listing is placed at: every leading part that holds a variable (the launch substitutes a layer's
+//TARGET, never the names inside it). "%GameDir%/%sub%/a/b" -> "%GameDir%/%sub%", "a/b"; "a/b" -> "", "a/b".
+std::pair<std::string, std::string> SplitRoot(const std::string &P)
+{
+    size_t Cut = 0;                                                     // the end of the last part holding a variable
+    for (size_t A = 0, B; A < P.size(); A = B + 1)
+    {
+        B = P.find('/', A);
+        if (B == std::string::npos) break;                              // (a file name is never a place)
+        if (HasVar(P.substr(A, B - A))) Cut = B;
+    }
+    if (Cut == 0) return { std::string(), P };
+    return { P.substr(0, Cut), P.substr(Cut + 1) };
+}
+
+//An escaped path as a name the mount serves (no variables inside a listing: they are a TARGET's): %% -> %
+std::string Served(const std::string &G9)
+{
+    std::string O;
+    for (size_t I = 0; I < G9.size(); ++I) { O.push_back(G9[I]); if (G9[I] == '%' && I + 1 < G9.size() && G9[I + 1] == '%') ++I; }
+    return O;
+}
+
+//One branch set (a node's own, or a WHEN subtree's) as gen 9 layers, appended to Out, each carrying When when given
+bool LowerBranches(const ordered_json &J, const std::string &When, const std::string &File, ordered_json &Out, std::string &Err)
+{
+    const auto Push = [&](ordered_json L) { if (!When.empty()) L["WHEN"] = When; Out.push_back(std::move(L)); };
+    //TAKE: one NODE layer per run of entries of one node (whole, or the addresses it takes, each kept where it is or
+    //placed), in written order
+    if (J.contains("TAKE"))
+    {
+        std::string Cur; ordered_json CurTake = ordered_json::array(); std::string CurWhen; bool Open = false, Whole = false; std::string Target;
+        const auto Flush = [&]() {
+            if (!Open) return;
+            ordered_json L = { {"NODE", Cur} };
+            if (!Whole) L["TAKE"] = CurTake;
+            if (!Target.empty()) L["TARGET"] = Target;
+            if (!CurWhen.empty()) L["WHEN"] = When.empty() ? CurWhen : "(" + When + ")&&(" + CurWhen + ")";
+            else if (!When.empty()) L["WHEN"] = When;
+            Out.push_back(std::move(L));
+            Open = false; CurTake = ordered_json::array(); Whole = false; Target.clear(); CurWhen.clear();
+        };
+        for (const auto &[K, V] : J["TAKE"].items())
+        {
+            const size_t S = K.find('/');
+            const std::string C = K.substr(0, S);
+            const std::string Addr = S == std::string::npos ? std::string() : K.substr(S + 1);
+            const std::string W = V.is_object() ? Str(V["WHEN"]) : std::string();
+            const std::string At = V.is_string() ? V.get<std::string>() : V.is_object() ? Str(V.value("AT", ordered_json())) : std::string();
+            //a run continues while the node, its condition and its kind (whole or by address) stay the same
+            if (!Open || C != Cur || W != CurWhen || Whole || Addr.empty()) Flush();
+            Open = true; Cur = C; CurWhen = W;
+            if (Addr.empty()) { Whole = true; if (!At.empty() && At != "FILES") Target = At; continue; }
+            std::string G9 = Addr;
+            if (G9.rfind("REG/", 0) == 0) G9 = "REG/" + G9.substr(7);                      // gen 9: a key, every ARCH
+            if (G9.rfind("FILES/", 0) == 0)
+            {
+                std::string P; if (!Unescape(G9.substr(6), P)) { Err = "TAKE '" + K + "': a bad escape"; return false; }
+                G9 = "FILES/" + P;
+                std::string Place = G9;                                                      // a taken file keeps its path
+                if (!At.empty()) { std::string Q; if (!Unescape(At.size() > 6 ? At.substr(6) : std::string(), Q)) { Err = "TAKE '" + K + "': a bad escape in its place"; return false; } Place = "FILES" + (Q.empty() ? std::string() : "/" + Q); }
+                CurTake.push_back(ordered_json::array({ G9, Place }));
+            }
+            else
+            {
+                if (!At.empty()) { Err = "TAKE '" + K + "': only files are placed"; return false; }
+                if (std::find(CurTake.begin(), CurTake.end(), ordered_json(G9)) == CurTake.end()) CurTake.push_back(G9);
+            }
+        }
+        Flush();
+    }
+    //FILES, in the order of 25.3's meaning: first what the node removes from what its parents gave (null: a file or a
+    //folder, so a file the node adds inside a removed folder stays), then its files by CID as listings placed at their
+    //variable-rooted folder (in the order the folders first come; each names the node's file and its folder: the index
+    //never holds the files, Listing reads them at launch), then its edits in written order (one EDIT layer per run of a
+    //file's own). A null file that its own edits write whole is not removed first.
+    if (J.contains("FILES"))
+    {
+        std::set<std::string> Edited;
+        for (const auto &[K, V] : J["FILES"].items()) if (K.find('#') != std::string::npos) Edited.insert(K.substr(0, K.find('#')));
+        std::string Run; ordered_json Ops = ordered_json::array();
+        const auto FlushEdits = [&]() { if (!Run.empty()) Push({ {"EDIT", Ops}, {"TARGET", "FILES/" + Run} }); Run.clear(); Ops = ordered_json::array(); };
+        for (const auto &[K, V] : J["FILES"].items())
+        {
+            if (K.find('#') != std::string::npos || !V.is_null() || Edited.count(K)) continue;
+            std::string P; Unescape(K, P);
+            Push({ {"EDIT", ordered_json::array({ { {"MODE", "Delete"} } })}, {"TARGET", "FILES/" + P} });
+        }
+        std::vector<std::string> Roots; std::set<std::string> Seen;
+        for (const auto &[K, V] : J["FILES"].items())
+        {
+            if (K.find('#') != std::string::npos || V.is_null()) continue;
+            std::string P; Unescape(K, P);
+            const std::string Root = SplitRoot(P).first;
+            if (Seen.insert(Root).second) Roots.push_back(Root);
+        }
+        for (const std::string &R : Roots)
+        {
+            ordered_json L = { {"CIDS", File}, {"ROOT", R} };
+            if (!When.empty()) L["BRANCH"] = When;                              // the subtree it lists
+            L["TARGET"] = R.empty() ? std::string("FILES") : "FILES/" + R;
+            Push(std::move(L));
+        }
+        for (const auto &[K, V] : J["FILES"].items())
+        {
+            const size_t H = K.find('#');
+            if (H == std::string::npos) continue;
+            std::string P; Unescape(K.substr(0, H), P);
+            if (P != Run) FlushEdits();
+            Run = P;
+            Ops.push_back(V);
+        }
+        FlushEdits();
+    }
+    if (J.contains("REG"))
+        for (const auto &[A, T] : J["REG"].items())
+            if (!T.empty()) Push({ {"REG", T}, {"ARCH", ordered_json::array({ A })} });
+    for (const char *B : { "VARS", "ENV", "DLL", "KEEP", "EXEC" })
+        if (J.contains(B) && !J[B].empty()) Push({ {B, J[B]} });
+    return true;
+}
+
+} // namespace
+
+bool Is(const ordered_json &J)
+{
+    //every key a gen 10 field (an object holding anything else is no node: a legacy block, a stray JSON file)
+    if (!J.is_object() || J.empty()) return false;
+    for (const auto &[K, V] : J.items()) if (std::find(Fields().begin(), Fields().end(), K) == Fields().end()) return false;
+    return true;
+}
+
+std::string Canonical(const ordered_json &J) { return J.dump(); }
+
+bool Unescape(const std::string &In, std::string &Out)
+{
+    Out.clear();
+    for (size_t I = 0; I < In.size(); ++I)
+    {
+        if (In[I] != '%') { Out.push_back(In[I]); continue; }
+        if (const size_t V = VarAt(In, I)) { Out.append(In, I, V); I += V - 1; continue; }
+        if (I + 2 >= In.size()) return false;
+        const std::string E = In.substr(I + 1, 2);
+        if (E == "23") Out.push_back('#');
+        else if (E == "3A") Out.push_back(':');
+        else if (E == "25") Out.append("%%");
+        else return false;                                                 // %2F (a '/' inside a name) or no escape at all
+        I += 2;
+    }
+    return true;
+}
+
+std::string Check(const ordered_json &J)
+{
+    if (!J.is_object() || J.contains("LAYERS")) return "not a gen 10 node";   // (an unknown field is named below)
+    std::string Why;
+    if (!InOrder(J, Fields(), Why, std::string())) return Why;
+    for (const char *F : { "LABEL", "COMMENT" }) if (J.contains(F) && !J[F].is_string()) return std::string(F) + " is a string";
+    for (const char *F : { "VARIANT", "SECTION" }) if (J.contains(F) && (!J[F].is_string() || J[F].get<std::string>().empty())) return std::string(F) + " is a non-empty string";
+    if (J.contains("INTO"))
+    {
+        if (!J["INTO"].is_array() || J["INTO"].empty()) return "INTO is a list of the node CIDs it goes into";
+        for (const auto &C : J["INTO"]) if (!C.is_string() || C.get<std::string>().empty()) return "INTO is a list of the node CIDs it goes into";
+    }
+    if (J.contains("RECOMMENDED") && (!J["RECOMMENDED"].is_boolean() || !J.contains("INTO"))) return "RECOMMENDED is true or false, on a graft (a node with INTO)";
+    if (std::string W = CheckBranches(J, std::string()); !W.empty()) return W;
+    if (J.contains("WHEN"))
+    {
+        if (!J["WHEN"].is_object()) return "WHEN is an object of conditions";
+        for (const auto &[C, T] : J["WHEN"].items())
+        {
+            const std::string Where = "WHEN '" + C + "': ";
+            if (C.empty() || !T.is_object()) return Where + "a condition maps to a subtree";
+            if (!InOrder(T, Branches(), Why, Where)) return Why;
+            if (std::string W = CheckBranches(T, Where); !W.empty()) return W;
+        }
+    }
+    //a node taken whole and some of its addresses besides (in any of the node's TAKEs, its WHEN subtrees' too): the most
+    //specific entry decides (25.2), which gen 9's NODE layers cannot say yet (they would take those addresses twice); a
+    //taken address is placed at a path, never at FILES itself
+    {
+        std::vector<const ordered_json *> Takes;
+        if (J.contains("TAKE")) Takes.push_back(&J["TAKE"]);
+        if (J.contains("WHEN")) for (const auto &[C, T] : J["WHEN"].items()) if (T.contains("TAKE")) Takes.push_back(&T["TAKE"]);
+        std::set<std::string> Whole;
+        for (const ordered_json *T : Takes) for (const auto &[K, V] : T->items()) if (K.find('/') == std::string::npos) Whole.insert(K);
+        for (const ordered_json *T : Takes)
+            for (const auto &[K, V] : T->items())
+            {
+                const size_t S = K.find('/');
+                if (S == std::string::npos) continue;
+                if (Whole.count(K.substr(0, S))) return "TAKE '" + K + "': a node taken whole and an address of it too is not built yet";
+                const std::string At = V.is_string() ? V.get<std::string>() : V.is_object() && V.contains("AT") ? V["AT"].get<std::string>() : std::string();
+                if (At == "FILES") return "TAKE '" + K + "': an address is placed at a path under FILES, not FILES itself";
+            }
+    }
+    if (J.contains("NOTES"))
+    {
+        if (!J["NOTES"].is_object()) return "NOTES is an object of texts by address";
+        for (const auto &[A, T] : J["NOTES"].items()) if (!T.is_string()) return "NOTES '" + A + "' is a text";
+    }
+    return std::string();
+}
+
+ordered_json Lower(const ordered_json &J, const std::string &File, std::string &Err)
+{
+    Err = Check(J);
+    if (!Err.empty()) return nullptr;
+    ordered_json Out = ordered_json::object();
+    for (const char *F : { "LABEL", "VARIANT", "COMMENT", "SECTION" }) if (J.contains(F)) Out[F] = J[F];
+    ordered_json Ls = ordered_json::array();
+    if (J.contains("INTO"))
+    {
+        ordered_json In = { {"INTO", J["INTO"]} };
+        if (J.contains("RECOMMENDED")) In["RECOMMENDED"] = J["RECOMMENDED"];
+        Ls.push_back(std::move(In));
+    }
+    if (!LowerBranches(J, std::string(), File, Ls, Err)) return nullptr;
+    if (J.contains("WHEN"))
+        for (const auto &[C, T] : J["WHEN"].items())
+            if (!LowerBranches(T, C, File, Ls, Err)) { Err = "WHEN '" + C + "': " + Err; return nullptr; }
+    Out["LAYERS"] = std::move(Ls);
+    return Out;
+}
+
+ordered_json Listing(const ordered_json &J, const std::string &Branch, const std::string &Root)
+{
+    ordered_json Out = ordered_json::object();
+    const ordered_json *F = nullptr;
+    if (Branch.empty()) { if (J.contains("FILES")) F = &J["FILES"]; }
+    else if (J.contains("WHEN") && J["WHEN"].is_object() && J["WHEN"].contains(Branch) && J["WHEN"][Branch].contains("FILES")) F = &J["WHEN"][Branch]["FILES"];
+    if (!F || !F->is_object()) return Out;
+    for (const auto &[K, V] : F->items())
+    {
+        if (K.find('#') != std::string::npos || V.is_null()) continue;
+        std::string P; if (!Unescape(K, P)) continue;
+        const auto [R, Rel] = SplitRoot(P);
+        if (R == Root) Out[Served(Rel)] = V;
+    }
+    return Out;
+}
+
+} // namespace Node10

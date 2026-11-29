@@ -3,6 +3,8 @@
 
 #include <nlohmann/json.hpp>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <string>
 
 // ---------------------------------------------------------------------------
@@ -26,6 +28,13 @@ std::string OfBytes(const std::string &Bytes, std::string *Error = nullptr);
 
 //Canonical + OfBytes.
 std::string OfNode(const nlohmann::ordered_json &Node, std::string *Error = nullptr);
+
+//GEN 10: the content CID of any bytes, the library's recipe (spec 27.1): up to 256 KiB the raw block's CIDv1
+//("bafkrei…"); bigger, 256 KiB raw leaves under balanced UnixFS dag-pb nodes of at most 174 links, the root as CIDv0
+//("Qm…"): what `ipfs add --raw-leaves` gives. Read is called until it returns 0; *Size gets the length.
+std::string OfContent(const std::function<size_t(char *, size_t)> &Read, uint64_t *Size = nullptr);
+//OfContent over a file ("" when it does not open).
+std::string OfFile(const std::string &Path, uint64_t *Size = nullptr);
 
 //SHA-256 of Bytes (raw 32-byte digest). Exposed for the known-answer tests.
 std::string Sha256(const std::string &Bytes);

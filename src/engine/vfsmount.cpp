@@ -1,3 +1,4 @@
+#include "cidcache.h"
 #include "vfsmount.h"
 #include "binarypatch.h"   // PlanReadTime: patches the mount serves
 #include "codedcache.h"    // UsePlainRecords: a predicted coded record mounts its plain twin
@@ -476,6 +477,13 @@ bool VfsMount::MountVFS(struct ContainerParams &ContainerParams)
     //A coded layer whose record is PREDICTED (small, the package's form) mounts its plain twin from this machine's cache
     //(made once, here, the first time): reads then never run the encoder family.
     CodedCache::UsePlainRecords(Spec, AppPaths::DataRoot() / "CACHE" / "coded", false, /*Wait=*/false);
+    //Gen 10: every listing of files by CID reads the recipes this machine's CID cache chose from its packages' storage
+    if (const size_t Missing = CidCache::UseRecipes(Spec, AppPaths::DataRoot() / "CACHE"))
+    {   //a game missing files runs into I/O errors far from here: said once, whole, before anything mounts
+        LogErr("VfsMount::MountVFS", std::to_string(Missing) + " file(s) of this launch are listed by CID but nothing in its packages' storage "
+               "makes them (the first are logged above): the package is incomplete on this machine (`catalog validate` names them)");
+        return false;
+    }
 
     //Zip layers are served zero-copy, which requires STORE (uncompressed). Block any compressed
     //archive up front with a re-zip dialog (GUI) / log (headless), before mounting.

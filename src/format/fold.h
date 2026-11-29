@@ -59,6 +59,7 @@ struct Item
     json        Description;     // CODED: its format's coding description (the layer's DESCRIPTION, inline)
     std::string Name;            // CODED: the file name the shipped stream appears by, in Target
     bool        Decoded = false; // CODED, ISA 10 ("DECODED": true): its bytes are what its description decodes from its base
+    json        Files;           // CIDS (gen 10): which list of its node's file it is, {ROOT, BRANCH} (Node10::Listing)
     std::vector<std::string> Except;   // content: a re-provided copy — the paths (guest coordinates) it leaves to below
     std::string From;            // the node it came from
     int         At = 0;          // its index in that node's LAYERS
@@ -73,6 +74,7 @@ struct Plan
     std::map<std::string, std::pair<json, std::string>> RegKeys;       // key: arch|path-lower -> (arch, path)
     json Dll = json::object(), Env = json::object(), Exec = json::object(), Keep = json::object(), Decls = json::object();
     std::vector<std::string> Order;                                     // occurrences' nodes, in expansion order
+    std::vector<std::string> Dirs;                                      // their package folders, in that order, once each (gen 10: where its files' storage is)
     std::vector<std::string> Parts;                                     // the parts applied onto the end (INTO), in order
     std::vector<std::pair<std::string, std::string>> Events;            // raise/cycle/missing/into-unmet/into-off
     std::map<std::string, std::string> WhenVars;                       // what phase 1 resolved (layer WHEN reads these)

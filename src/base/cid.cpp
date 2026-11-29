@@ -1,3 +1,6 @@
+#include <functional>
+#include <cstdio>
+#include <vector>
 #include "cid.h"
 
 #include <array>
@@ -109,7 +112,84 @@ std::string OfBytes(const std::string &Bytes, std::string *Error)
 
 std::string OfNode(const nlohmann::ordered_json &Node, std::string *Error)
 {
+    //a gen 10 node as the index holds it (lowered when read, NodeGraph::ReadNodeBytes): its CID is its file's bytes'
+    if (Node.is_object() && Node.contains("GEN10") && Node["GEN10"].is_object() && Node["GEN10"].contains("CID") && Node["GEN10"]["CID"].is_string())
+        return Node["GEN10"]["CID"].get<std::string>();
     return OfBytes(Canonical(Node), Error);
+}
+
+namespace {
+std::string Varint(uint64_t N) { std::string O; do { uint8_t B = N & 0x7f; N >>= 7; O.push_back(static_cast<char>(N ? (B | 0x80) : B)); } while (N); return O; }
+std::string Base58(const std::string &In)
+{
+    static const char *A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    std::vector<uint8_t> D(In.begin(), In.end());
+    size_t Zeros = 0; while (Zeros < D.size() && D[Zeros] == 0) ++Zeros;
+    std::string Out;
+    std::vector<uint8_t> Num(D.begin() + static_cast<long>(Zeros), D.end());
+    while (!Num.empty())
+    {
+        std::vector<uint8_t> Q; uint32_t R = 0;
+        for (uint8_t X : Num) { const uint32_t V = R * 256 + X; const uint8_t Qd = static_cast<uint8_t>(V / 58); R = V % 58; if (!Q.empty() || Qd) Q.push_back(Qd); }
+        Out.push_back(A[R]); Num.swap(Q);
+    }
+    Out.append(Zeros, '1');
+    return std::string(Out.rbegin(), Out.rend());
+}
+struct Link { std::string Mh; uint64_t Data = 0, Encoded = 0; };   // multihash (CIDv1 raw for a leaf), data size, encoded size
+Link Parent(const std::vector<Link> &Children)
+{
+    std::string Links, Ufs = std::string("\x08\x02", 2);
+    uint64_t Total = 0, TSize = 0;
+    for (const Link &C : Children) Total += C.Data;
+    Ufs += '\x18' + Varint(Total);
+    for (const Link &C : Children)
+    {
+        const std::string L = std::string(1, '\x0a') + Varint(C.Mh.size()) + C.Mh + std::string("\x12\x00", 2) + '\x18' + Varint(C.Encoded);
+        Links += '\x12' + Varint(L.size()) + L;
+        Ufs += '\x20' + Varint(C.Data);
+        TSize += C.Encoded;
+    }
+    const std::string Blk = Links + '\x0a' + Varint(Ufs.size()) + Ufs;
+    return { std::string("\x12\x20", 2) + Sha256(Blk), Total, TSize + Blk.size() };
+}
+}
+
+std::string OfContent(const std::function<size_t(char *, size_t)> &Read, uint64_t *Size)
+{
+    constexpr size_t Chunk = 256 * 1024, MaxLinks = 174;
+    std::vector<Link> Level;
+    std::string Buf(Chunk, '\0');
+    uint64_t Total = 0;
+    for (;;)
+    {
+        size_t Got = 0;
+        while (Got < Chunk) { const size_t N = Read(Buf.data() + Got, Chunk - Got); if (N == 0) break; Got += N; }
+        if (Got == 0) break;
+        Total += Got;
+        Level.push_back({ std::string("\x01\x55\x12\x20", 4) + Sha256(Buf.substr(0, Got)), Got, Got });
+        if (Got < Chunk) break;
+    }
+    if (Size) *Size = Total;
+    if (Level.empty()) return "b" + Base32Lower(std::string("\x01\x55\x12\x20", 4) + Sha256(std::string()));
+    if (Level.size() == 1) return "b" + Base32Lower(Level[0].Mh);
+    while (Level.size() > 1)
+    {
+        std::vector<Link> Up;
+        for (size_t I = 0; I < Level.size(); I += MaxLinks)
+            Up.push_back(Parent(std::vector<Link>(Level.begin() + static_cast<long>(I), Level.begin() + static_cast<long>(std::min(Level.size(), I + MaxLinks)))));
+        Level.swap(Up);
+    }
+    return Base58(Level[0].Mh);
+}
+
+std::string OfFile(const std::string &Path, uint64_t *Size)
+{
+    std::FILE *F = std::fopen(Path.c_str(), "rb");
+    if (!F) return std::string();
+    const std::string C = OfContent([&](char *B, size_t N) { return std::fread(B, 1, N, F); }, Size);
+    std::fclose(F);
+    return C;
 }
 
 } // namespace Cid

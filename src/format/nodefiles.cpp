@@ -78,12 +78,13 @@ std::map<std::string, File> In(const fs::path &Dir, std::vector<fs::path> *Twins
         std::ostringstream S;
         S << F.rdbuf();
         const std::string Bytes = S.str();
-        nlohmann::ordered_json J = NodeGraph::ParseBounded(Bytes);
+        nlohmann::ordered_json J = NodeGraph::ReadNodeBytes(Bytes, P.filename().string(), P.string());
         if (J.is_discarded() || !ManifestModel::IsNodeObject(J)) continue;
         const std::string Cid = Cid::OfNode(J);
         if (Cid.empty()) continue;                                    // over one block: not a node any machine holds
         if (Out.count(Cid)) { if (Twins) Twins->push_back(P); continue; }
-        const bool Frozen = !J.contains("CID") && !J.contains("POS") && Bytes == Cid::Canonical(J);
+        const bool Frozen = J.contains("GEN10") ? !J["GEN10"].contains("ERROR")                    // gen 10: canonical, checked as read
+                                                : !J.contains("CID") && !J.contains("POS") && Bytes == Cid::Canonical(J);
         Out.emplace(Cid, File{ P, std::move(J), Frozen });
     }
     return Out;

@@ -6,6 +6,7 @@
 #include "contentfile.h"
 #include "commonutils.h"
 #include "fold.h"        // Fold::Resolve — a node's facts are folded, never inherited by graph distance
+#include "node10.h"      // Node10::Listing — a gen 10 node's files, read at launch
 #include "nodelower.h"   // NodeLower — the gen-6 vocabulary check and the lowering to engine ops
 #include "varsubst.h"    // VarSubst::ConditionParses — WHEN syntax lint
 #include "bytesource.h"  // FdByteSource — a delta chain's zip listing (covered-edit check)
@@ -69,6 +70,7 @@ bool ParseNode(const nlohmann::ordered_json &J, const std::filesystem::path &Fil
     if (!IsNodeObject(J)) return false;
     Out = Node{};
     Out.Cid       = (J.contains("CID") && J["CID"].is_string()) ? J["CID"].get<std::string>() : std::string();
+    if (J.contains("GEN10") && J["GEN10"].is_object()) Out.Cid = J["GEN10"].value("CID", std::string());   // gen 10: its bytes
     //A published node carries no "CID": its key is the CID of its bytes (its file is named by its label). Without it
     //every such node fell back to its LABEL as its key, so the references between them (all CIDs) dangled and two
     //nodes sharing a LABEL collided.
@@ -659,7 +661,8 @@ std::string VfsSpecType(const std::string &Type)
 {
     return Type == "VFSZipLayer"  ? "zip" : Type == "VFSDirLayer"   ? "dir"
          : Type == "VFSFileLayer" ? "file": Type == "VFSDeltaLayer" ? "delta"
-         : Type == "VFSCodedLayer" ? "coded" : Type == "VFSViewLayer" ? "view" : Type == "VFSTreeLayer" ? "tree" : "";
+         : Type == "VFSCodedLayer" ? "coded" : Type == "VFSViewLayer" ? "view" : Type == "VFSTreeLayer" ? "tree"
+         : Type == "VFSCidsLayer" ? "cids" : "";
 }
 
 
@@ -706,6 +709,19 @@ std::string LayerType(const nlohmann::ordered_json &Sub)
     return Sub.is_object() ? Sub.value("TYPE", std::string()) : std::string();
 }
 
+//A gen 10 node's list of files (Node10::Listing) read from its file, which must still be the node of that CID.
+nlohmann::ordered_json Node10Listing(const std::string &File, const std::string &NodeCid, const std::string &Branch, const std::string &Root, std::string &Why)
+{
+    std::ifstream In(File, std::ios::binary);
+    if (!In) { Why = "cannot read the node file"; return nlohmann::ordered_json::object(); }
+    std::string Bytes((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+    if (Cid::OfContent([&, At = size_t(0)](char *B, size_t N) mutable { const size_t K = std::min(N, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, K); At += K; return K; }) != NodeCid)
+    { Why = "the node file changed since the library was read (it is no longer " + NodeCid + ")"; return nlohmann::ordered_json::object(); }
+    const nlohmann::ordered_json J = nlohmann::ordered_json::parse(Bytes, nullptr, false);
+    if (!Node10::Is(J)) { Why = "not a gen 10 node"; return nlohmann::ordered_json::object(); }
+    return Node10::Listing(J, Branch, Root);
+}
+
 //Build ONE vidyagodfs spec-layer object from a package VFS layer `Sub`, with caller-resolved `Source`/`Target`.
 //Returns a null json if `Sub` is not a VFS layer (caller skips). The source/target resolution stays at the call site
 //because it genuinely differs (package path vs per-link base prefix vs var-subst).
@@ -745,6 +761,29 @@ nlohmann::ordered_json MakeVfsSpecLayer(const nlohmann::ordered_json &Sub, const
         J["name"] = Sub.value("NAME", std::string());
         J["description"] = Sub.value("DESCRIPTION", nlohmann::ordered_json());
         if (Sub.contains("SIDES") && Sub["SIDES"].is_array() && !Sub["SIDES"].empty()) J["sides"] = Sub["SIDES"];   // ISA 10: its side inputs, by CID
+    }
+    //Gen 10: files by CID, inline, read from the node's own file (checked to be the node the index holds); `source` is
+    //the launch's recipes file, which CidCache::UseRecipes fills in (a spec not passed through it mounts none of these)
+    if (LType == "cids")
+    {
+        nlohmann::ordered_json F = nlohmann::ordered_json::array(), D = nlohmann::ordered_json::array(), Ln = nlohmann::ordered_json::array();
+        const nlohmann::ordered_json Sel = Sub.value("CIDS", nlohmann::ordered_json::object());
+        std::string Why;
+        const nlohmann::ordered_json List = Node10Listing(Source, Sel.value("NODE", std::string()), Sel.value("BRANCH", std::string()), Sel.value("ROOT", std::string()), Why);
+        if (!Why.empty()) LogErr("ManifestModel::MakeVfsSpecLayer", "the files of " + Source + " do not list: " + Why);
+        for (const auto &[P, V] : List.items())
+        {
+            if (V.is_array() && V.size() >= 2) F.push_back({ P, V[0], V[1] });
+            else if (V.is_object() && V.contains("LINK")) Ln.push_back({ P, V["LINK"] });
+            else if (V.is_object()) D.push_back(P);
+        }
+        J["source"] = std::string();
+        J["node"] = Source;                                                // its package folder holds what makes them
+        if (Sel.contains("FOLDERS") && Sel["FOLDERS"].is_array()) J["folders"] = Sel["FOLDERS"];   // and the composition's
+        J["files"] = std::move(F);
+        if (!D.empty()) J["dirs"] = std::move(D);
+        if (!Ln.empty()) J["links"] = std::move(Ln);
+        if (!Why.empty()) J["error"] = Why;
     }
     //A view's side inputs: names only (its listing was made with them), so the FS hides them wherever it hides the view
     if (LType == "view" && Sub.contains("SIDES") && Sub["SIDES"].is_array() && !Sub["SIDES"].empty()) J["sides"] = Sub["SIDES"];

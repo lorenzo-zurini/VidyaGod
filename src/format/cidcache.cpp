@@ -1,0 +1,597 @@
+#include "cidcache.h"
+
+#include "bytesource.h"     // VidyaGodFS: FdByteSource, SliceByteSource
+#include "cid.h"            // Cid::OfContent: the library's content recipe
+#include "cidstore.h"       // VidyaGodFS: the recipes a mount reads, made here to check them
+#include "commonutils.h"    // Log*
+#include "hostio.h"         // VidyaGodFS: HostIO::Open
+#include "node10.h"         // Node10::Is: a folder's node files are not storage
+#include "ziplayer.h"       // VidyaGodFS: BuildZipIndex, ZipDataOffset
+#include "viewmode.h"       // VidyaGodFS: RunView, ViewFileBytes (an `open` line's members)
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <sstream>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+using nlohmann::json;
+
+namespace CidCache
+{
+namespace
+{
+
+constexpr int kVersion = 2;
+//a tree comes from a peer (26.3)
+constexpr size_t kMaxLines = 1u << 22, kMaxPieces = 1u << 24, kMaxAddress = 4096;
+constexpr uint64_t kMaxTable = 256ull << 20;
+
+std::string Hex(const std::string &B)
+{
+    static const char *D = "0123456789abcdef";
+    std::string O;
+    for (unsigned char C : B) { O.push_back(D[C >> 4]); O.push_back(D[C & 15]); }
+    return O;
+}
+
+std::shared_ptr<ByteSource> OpenSource(const fs::path &P, std::string &Err)
+{
+    HostIO::Fd Fd = HostIO::Open(P.string(), O_RDONLY);
+    if (Fd < 0) { Err = "cannot open " + P.string(); return nullptr; }
+    HostIO::Stat St;
+    if (HostIO::Fstat(Fd, St) != 0) { HostIO::Close(Fd); Err = "cannot stat " + P.string(); return nullptr; }
+    return std::make_shared<FdByteSource>(Fd, St.size, true);
+}
+
+//The CID of every byte of S ("" when they do not all read: a disk failing mid-file never gives a prefix's CID)
+std::string CidOfSource(ByteSource &S)
+{
+    uint64_t At = 0;
+    bool Bad = false;
+    const std::string C = Cid::OfContent([&](char *B, size_t N) -> size_t {
+        if (At >= S.size()) return 0;
+        const size_t Want = static_cast<size_t>(std::min<uint64_t>(N, S.size() - At));
+        if (!S.preadAll(B, Want, At)) { Bad = true; return 0; }
+        At += Want;
+        return Want;
+    });
+    return Bad || At != S.size() ? std::string() : C;
+}
+
+bool ReadMember(const std::shared_ptr<ZipIndex> &Z, const std::string &Name, std::string &Out, uint64_t Max = 64u << 20)
+{
+    const auto It = Z->byName.find(Name);
+    if (It == Z->byName.end() || !It->second.stored || It->second.size > Max) return false;
+    const uint64_t D = ZipDataOffset(*Z, It->second);
+    if (D == UINT64_MAX) return false;
+    Out.assign(static_cast<size_t>(It->second.size), '\0');
+    return Out.empty() || Z->src->preadAll(Out.data(), Out.size(), D);
+}
+
+std::vector<std::string> Split(const std::string &S, const std::string &By)
+{
+    std::vector<std::string> O;
+    for (size_t A = 0, B; A <= S.size(); A = B + By.size()) { B = S.find(By, A); if (B == std::string::npos) B = S.size(); O.push_back(S.substr(A, B - A)); }
+    return O;
+}
+
+bool U64(const std::string &S, uint64_t &V)
+{
+    if (S.empty() || S.size() > 19) return false;
+    V = 0;
+    for (char C : S) { if (C < '0' || C > '9') return false; V = V * 10 + static_cast<uint64_t>(C - '0'); }
+    return true;
+}
+
+bool Range(const std::string &S, uint64_t &A, uint64_t &B)
+{
+    const size_t D = S.find("..");
+    return D != std::string::npos && U64(S.substr(0, D), A) && U64(S.substr(D + 2), B) && B >= A;
+}
+
+using Opens = std::vector<std::pair<std::string, std::string>>;   // (a plain file's CID, the VIEW description it is read by)
+
+//A VGTREE 2 table (26.2): what each line makes, and how. Name: the tree's file name in its folder. Within 26.3's limits;
+//a line whose recipe does not add up (a range or pieces of another size) refuses the table.
+bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const std::string &Name, std::vector<Produced> &Out, Opens &Op, std::string &Err)
+{
+    std::istringstream In(T);
+    std::string L;
+    if (!std::getline(In, L) || L != "VGTREE 2") { Err = "not a VGTREE 2 table"; return false; }
+    struct Enc { std::string Plugin; uint32_t Version = 0; std::string Desc; };
+    std::map<std::string, Enc> Encs;
+    size_t N = 1, Lines = 0, Pieces = 0;
+    while (std::getline(In, L))
+    {
+        ++N;
+        const auto F = Split(L, "\t");
+        const auto Bad = [&](const std::string &Why) { Err = "line " + std::to_string(N) + ": " + Why; return false; };
+        if (F.empty() || F[0].empty()) return Bad("an empty line");
+        if ((F[0] == "enc" || F[0] == "open") && Lines) return Bad("an " + F[0] + " line after the lines a tree makes");   // (declared first, 26.2)
+        if (F[0] == "enc")
+        {
+            if (F.size() < 4 || F.size() > 5) return Bad("enc <NAME> <plugin> <version> [description member]");
+            uint64_t V = 0; if (!U64(F[3], V) || V > UINT32_MAX) return Bad("a version is a number");
+            Enc E{ F[2], static_cast<uint32_t>(V), F.size() == 5 ? F[4] : std::string() };
+            if (E.Plugin == "vmdesc" && (E.Desc.empty() || !Z->byName.count(E.Desc))) return Bad("a vmdesc encoding's description member is not in the tree");
+            Encs[F[1]] = std::move(E);
+            continue;
+        }
+        if (F[0] == "open")                                              // a plain file read through a plugin (its members: Folder)
+        {
+            if (F.size() != 3 || F[1].empty()) return Bad("open <CID> <ENC>");
+            const auto E = Encs.find(F[2]);
+            if (E == Encs.end()) return Bad("an encoding not declared: " + F[2]);
+            if (E->second.Plugin != "vmdesc" || E->second.Version != 1) { LogWarn("CidCache::Folder", Name + ": an open line by plugin " + E->second.Plugin + " " + std::to_string(E->second.Version) + ", which this build does not have"); continue; }
+            std::string D;
+            if (!ReadMember(Z, E->second.Desc, D)) return Bad("its description does not read");
+            Op.push_back({ F[1], std::move(D) });
+            continue;
+        }
+        if (++Lines > kMaxLines) return Bad("more lines than a tree may hold");
+        if (F.size() < 5) return Bad("<op> <address> <size> <CID> <fields>");
+        if (F[1].empty() || F[1].size() > kMaxAddress) return Bad("an address is 1 to 4096 bytes");
+        for (unsigned char C : F[1]) if (C < 0x20) return Bad("an address with a control byte");
+        uint64_t Size = 0; if (!U64(F[2], Size)) return Bad("a size is a number");
+        const std::string &C = F[3];
+        if (C.empty()) return Bad("a line makes a CID");
+        json R = { {"size", Size} };
+        if (F[0] == "new")
+        {
+            R["kind"] = "new";
+            if (F.size() != 5) return Bad("new <add member or ->");
+            if (F[4] != "-") { R["file"] = Name; R["member"] = F[4]; }
+            else if (Size) return Bad("new bytes of no member");
+        }
+        else if (F[0] == "range")
+        {
+            uint64_t A = 0, B = 0;
+            if (F.size() != 6 || !Range(F[5], A, B)) return Bad("range <src CID> <a>..<b>");
+            if (B - A != Size) return Bad("a range of another size than its line's");
+            R["kind"] = "range"; R["src"] = F[4]; R["a"] = A; R["b"] = B;
+        }
+        else if (F[0] == "pieces")
+        {
+            if (F.size() != 6) return Bad("pieces <add member or -> <pieces>");
+            R["kind"] = "pieces"; R["file"] = Name;
+            if (F[4] != "-") R["add"] = F[4];
+            json Ps = json::array();
+            uint64_t Sum = 0;
+            for (const std::string &P : Split(F[5], ", "))
+            {
+                if (++Pieces > kMaxPieces) return Bad("more pieces than a tree may hold");
+                const size_t Sp = P.find(' ');
+                if (Sp == std::string::npos) return Bad("a malformed piece");
+                const std::string H = P.substr(0, Sp), Rest = P.substr(Sp + 1);
+                uint64_t A = 0, B = 0, K = 0;
+                if ((H == "new" || H == "zero") && U64(Rest, K) && K) { Ps.push_back(json::array({ H, K })); Sum += K; }
+                else if (H != "new" && H != "zero" && Range(Rest, A, B) && B > A) { Ps.push_back(json::array({ H, A, B })); Sum += B - A; }
+                else return Bad("a malformed piece");
+            }
+            if (Sum != Size) return Bad("pieces that do not add up to the line's size");
+            R["pieces"] = std::move(Ps);
+        }
+        else if (F[0] == "patch")
+        {
+            if (F.size() != 6) return Bad("patch <base CID> <patch member>");
+            R["kind"] = "patch"; R["file"] = Name; R["src"] = F[4]; R["member"] = F[5];
+        }
+        else if (F[0] == "coded")
+        {
+            if (F.size() != 7) return Bad("coded <ENC> <rec member> <content CID>[,<side CID>…]");
+            const auto E = Encs.find(F[4]);
+            if (E == Encs.end()) return Bad("an encoding not declared: " + F[4]);
+            const auto Ins = Split(F[6], ",");
+            R["kind"] = "coded"; R["file"] = Name; R["member"] = F[5]; R["src"] = Ins[0];
+            R["plugin"] = E->second.Plugin; R["version"] = E->second.Version; R["desc"] = E->second.Desc;   // (the member: read once per tree)
+            json Sides = json::array(); for (size_t I = 1; I < Ins.size(); ++I) Sides.push_back(Ins[I]);
+            R["sides"] = std::move(Sides);
+        }
+        else return Bad("an unknown op '" + F[0] + "'");
+        Out.push_back({ C, std::move(R), 0 });
+    }
+    return true;
+}
+
+//What one storage file produces: its own CID; a STORE zip's stored members; a tree's lines (all, or none)
+bool Produce(const fs::path &P, std::vector<Produced> &Out, Opens &Op, std::string &Err)
+{
+    auto Src = OpenSource(P, Err);
+    if (!Src) return false;
+    const std::string Name = P.filename().string();
+    const std::string Own = CidOfSource(*Src);
+    if (Own.empty()) { Err = "its bytes do not read"; return false; }
+    Out.push_back({ Own, { {"kind", "plain"}, {"size", Src->size()}, {"file", Name} }, 1 });
+    char Magic[4] = {};
+    if (Src->size() < 22 || !Src->preadAll(Magic, 4, 0) || std::memcmp(Magic, "PK\x03\x04", 4) != 0) return true;
+    auto Z = BuildZipIndex(Src, P.string());
+    if (!Z) return true;                                                  // not a zip after all: a plain file
+    std::string T;
+    if (P.extension() == ".vgtz" && ReadMember(Z, "TREE.txt", T, kMaxTable) && T.rfind("VGTREE 2\n", 0) == 0)
+    {
+        if (TreeLines(T, Z, Name, Out, Op, Err)) return true;
+        Out.resize(1); Op.clear();                                        // a tree that does not read makes nothing
+        Err = "its table: " + Err;
+        return false;
+    }
+    for (const auto &[M, E] : Z->byName)
+    {
+        if (E.isDir || E.symlink || !E.stored) continue;                 // (a deflated member: made a tree first)
+        const uint64_t D = ZipDataOffset(*Z, E);
+        if (D == UINT64_MAX) continue;
+        SliceByteSource S(Z->src, D, E.size);
+        const std::string C = CidOfSource(S);
+        if (!C.empty()) Out.push_back({ C, { {"kind", "zipmember"}, {"size", E.size}, {"src", Own}, {"member", M} }, 1 });
+    }
+    return true;
+}
+
+//A folder's node file (gen 9 or gen 10) is no storage; any other .json is (a loose file kept as it is)
+bool IsNodeFile(const fs::path &P)
+{
+    std::error_code Ec;
+    if (fs::file_size(P, Ec) > (256u << 20) || Ec) return false;
+    std::ifstream In(P, std::ios::binary);
+    const std::string B((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+    for (size_t I = 0, D = 0; I < B.size(); ++I) { if (B[I] == '{' || B[I] == '[') { if (++D > 64) return false; } else if (B[I] == '}' || B[I] == ']') { if (D) --D; } }   // (bounded, as every node read)
+    const json J = json::parse(B, nullptr, false);
+    if (!J.is_object()) return false;
+    if (J.contains("LAYERS")) return true;
+    return Node10::Is(nlohmann::ordered_json(J));
+}
+
+fs::path CacheFile(const fs::path &Package, const fs::path &Dir)
+{
+    std::error_code Ec;
+    const fs::path A = fs::weakly_canonical(Package, Ec);
+    return Dir / (Hex(Cid::Sha256((Ec ? Package : A).string())).substr(0, 32) + ".json");
+}
+
+//What a cached record is kept by: size, change time, inode and status change time (a replaced file whose size and
+//time were kept, `cp -p`, still reads as another file)
+json Stamp(const fs::path &P)
+{
+    struct stat St {};
+    if (::stat(P.c_str(), &St) != 0) return nullptr;
+#if defined(__APPLE__)
+    const int64_t M = int64_t(St.st_mtimespec.tv_sec) * 1000000000 + St.st_mtimespec.tv_nsec, C = int64_t(St.st_ctimespec.tv_sec) * 1000000000 + St.st_ctimespec.tv_nsec;
+#else
+    const int64_t M = int64_t(St.st_mtim.tv_sec) * 1000000000 + St.st_mtim.tv_nsec, C = int64_t(St.st_ctim.tv_sec) * 1000000000 + St.st_ctim.tv_nsec;
+#endif
+    return json::array({ static_cast<uint64_t>(St.st_size), M, static_cast<uint64_t>(St.st_ino), C });
+}
+
+std::mutex &CacheLock() { static std::mutex M; return M; }
+
+void WriteAtomically(const fs::path &F, const std::string &Bytes)
+{
+    static std::atomic<unsigned> N{0};
+    std::error_code Ec;
+    fs::create_directories(F.parent_path(), Ec);
+    const fs::path Tmp = F.string() + "." + std::to_string(::getpid()) + "." + std::to_string(++N) + ".tmp";
+    { std::ofstream O(Tmp, std::ios::binary | std::ios::trunc); O << Bytes; if (!O.good()) { fs::remove(Tmp, Ec); return; } }
+    fs::rename(Tmp, F, Ec);
+    if (Ec) fs::remove(Tmp, Ec);
+}
+
+json Absolute(json R, const fs::path &Package)
+{
+    if (R.contains("file") && R["file"].is_string()) R["file"] = (Package / R["file"].get<std::string>()).string();
+    return R;
+}
+
+std::vector<std::string> Deps(const json &R)
+{
+    std::vector<std::string> O;
+    const std::string K = R.value("kind", std::string());
+    if ((K == "zipmember" || K == "range" || K == "patch" || K == "coded") && R.contains("src") && R["src"].is_string()) O.push_back(R["src"].get<std::string>());
+    if (K == "coded" && R.contains("sides")) for (const auto &S : R["sides"]) if (S.is_string()) O.push_back(S.get<std::string>());
+    if (K == "pieces" && R.contains("pieces"))
+        for (const auto &P : R["pieces"]) if (P.is_array() && P.size() == 3 && P[0].is_string()) O.push_back(P[0].get<std::string>());
+    return O;
+}
+
+int Preference(const json &R)
+{
+    static const std::vector<std::string> K = { "plain", "zipmember", "new", "range", "pieces", "patch", "coded" };
+    const auto It = std::find(K.begin(), K.end(), R.value("kind", std::string()));
+    return static_cast<int>(It - K.begin());
+}
+
+
+//Does recipe R (paths absolute) make the bytes of C, over what St already makes? (St keeps it when it does.) Wrong: it
+//does not, for good (it does not parse, or it makes other bytes); a read that fails is neither, and is tried again later.
+enum class Made { Yes, Wrong, Unread };
+Made Makes(cidstore::Store &St, const std::string &C, const json &R, std::string &Why)
+{
+    cidstore::Recipe X;
+    if (!cidstore::ParseRecipe(R, X, Why)) return Made::Wrong;
+    St.put(C, std::move(X));
+    auto B = St.get(C, Why);
+    const std::string Got = B ? CidOfSource(*B) : std::string();
+    if (Got == C) return Made::Yes;
+    St.drop(C);
+    if (!B || Got.empty()) { if (B) Why = "its bytes do not read"; return Made::Unread; }
+    Why = "it makes other bytes (" + Got + ")";
+    return Made::Wrong;
+}
+
+//What a check of a recipe holds for: the recipe, and the stamp of the tree it reads (inputs are named by CID, which no
+//change can make other bytes; a tree changed in place makes other bytes from the same text)
+std::string RecipeKey(const std::string &C, const json &R)
+{
+    std::string K = R.dump();
+    if (R.contains("file") && R["file"].is_string()) K += "\n" + Stamp(R["file"].get<std::string>()).dump();
+    return C + " " + Hex(Cid::Sha256(K)).substr(0, 24);
+}
+
+//The least fixpoint, round by round: a CID is producible in the first round where one of its recipes' inputs all are
+//(from earlier rounds); that recipe is the one chosen, and one not yet checked is checked then (its bytes made and
+//hashed, over the recipes chosen before it: a recipe that does not make its CID is never handed a mount). What is
+//chosen never goes round in a circle; at most kMaxDepth rounds (deeper chains are not made).
+struct Candidate { const json *R; int *State; };
+std::map<std::string, const json *> Choose(std::map<std::string, std::vector<Candidate>> &By, const std::function<void(const std::string &, const json &, Made, const std::string &)> &Checked)
+{
+    std::map<std::string, const json *> Chosen;
+    cidstore::Store St({});
+    for (int Round = 0; Round < cidstore::Store::kMaxDepth; ++Round)
+    {
+        std::vector<std::pair<std::string, const json *>> Now;
+        for (auto &[C, Rs] : By)
+        {
+            if (Chosen.count(C)) continue;
+            for (Candidate &X : Rs)
+            {
+                if (*X.State < 0) continue;
+                const auto D = Deps(*X.R);
+                if (!std::all_of(D.begin(), D.end(), [&](const std::string &Y) { return Chosen.count(Y) > 0; })) continue;
+                std::string Why;
+                if (*X.State == 1) { cidstore::Recipe Y; if (!cidstore::ParseRecipe(*X.R, Y, Why)) { *X.State = -1; continue; } St.put(C, std::move(Y)); }
+                else
+                {
+                    const Made M = Makes(St, C, *X.R, Why);
+                    if (M == Made::Wrong) *X.State = -1;
+                    if (M == Made::Yes) *X.State = 1;
+                    Checked(C, *X.R, M, Why);
+                    if (M != Made::Yes) continue;
+                }
+                Now.push_back({ C, X.R });
+                break;
+            }
+        }
+        if (Now.empty()) break;
+        for (const auto &[C, R] : Now) Chosen[C] = R;
+        St.forget();                                                     // (its files closed between rounds: a folder of thousands)
+    }
+    return Chosen;
+}
+
+} // namespace
+
+std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::string *Err, bool CheckLines)
+{
+    std::lock_guard<std::mutex> G(CacheLock());
+    const fs::path CF = CacheFile(Package, Dir);
+    json Old = json::object();
+    { std::ifstream In(CF, std::ios::binary); if (In) { Old = json::parse(In, nullptr, false); if (!Old.is_object() || Old.value("version", 0) != kVersion) Old = json::object(); } }
+    const json OldFiles = Old.contains("files") && Old["files"].is_object() ? Old["files"] : json::object();
+    const auto FromRecords = [](const json &Files) {
+        std::vector<Produced> O;
+        for (const auto &[N, Rec] : Files.items())
+            if (Rec.contains("produced")) for (const auto &X : Rec["produced"])
+                if (X.is_array() && X.size() == 3 && X[0].is_string() && X[2].get<int>() >= 0) O.push_back({ X[0].get<std::string>(), X[1], X[2].get<int>() });
+        return O;
+    };
+    std::error_code Ec;
+    std::vector<fs::path> Es;
+    for (fs::directory_iterator It(Package, Ec), End; !Ec && It != End; It.increment(Ec))
+    {
+        std::error_code Fe;
+        if (!It->is_regular_file(Fe)) continue;
+        const std::string N = It->path().filename().string();
+        if (N.empty() || N[0] == '.') continue;                           // hidden scratch
+        Es.push_back(It->path());
+    }
+    if (Ec)                                                               // a folder that does not list: what was known stays
+    {
+        if (Err) *Err = "cannot list " + Package.string() + ": " + Ec.message();
+        return FromRecords(OldFiles);
+    }
+    std::sort(Es.begin(), Es.end());
+    json Files = json::object();
+    bool Changed = !Old.contains("files");
+    for (const fs::path &P : Es)
+    {
+        const std::string N = P.filename().string();
+        const json S = Stamp(P);
+        json Rec;
+        if (OldFiles.contains(N) && OldFiles[N].value("stamp", json()) == S && !S.is_null()) Rec = OldFiles[N];
+        else if (P.extension() == ".json" && IsNodeFile(P)) { Changed = true; Rec = { {"stamp", S}, {"node", true} }; }   // a node file: no storage (kept, so not parsed again)
+        else
+        {
+            Changed = true;
+            std::vector<Produced> Pr; Opens Op; std::string Why;
+            const auto T0 = std::chrono::steady_clock::now();
+            Rec = { {"stamp", S} };
+            if (!Produce(P, Pr, Op, Why)) { Rec["error"] = Why; LogWarn("CidCache::Folder", P.string() + ": " + Why); }
+            json Ps = json::array(); for (auto &X : Pr) Ps.push_back(json::array({ X.Cid, std::move(X.Recipe), X.State }));
+            Rec["produced"] = std::move(Ps);
+            if (!Op.empty()) { json O = json::array(); for (auto &[C, Dsc] : Op) O.push_back(json::array({ C, Dsc })); Rec["opens"] = std::move(O); }
+            const double Sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
+            if (Sec > 5) LogOut("CidCache::Folder", "hashed " + P.string() + " in " + std::to_string(static_cast<int>(Sec)) + " s");
+        }
+        Files[N] = std::move(Rec);
+    }
+    //`open` lines: a plain file of this folder read through a VIEW description; each member it lists is made of ranges
+    //of that file (a range, or pieces) and hashed as it is listed. Kept by the opened file's stamp.
+    {
+        std::map<std::string, std::string> PlainName;                    // CID -> its plain file here
+        for (const auto &[N, Rec] : Files.items()) if (Rec.contains("produced")) for (const auto &X : Rec["produced"])
+            if (X[1].value("kind", std::string()) == "plain") PlainName.emplace(X[0].get<std::string>(), X[1].value("file", std::string()));
+        std::vector<std::pair<std::string, std::string>> Want;
+        for (const auto &[N, Rec] : Files.items()) if (Rec.contains("opens")) for (const auto &O : Rec["opens"]) Want.push_back({ O[0].get<std::string>(), O[1].get<std::string>() });
+        for (const auto &[C, Dsc] : Want)
+        {
+            const std::string Key = "\x01open " + C + " " + Hex(Cid::Sha256(Dsc)).substr(0, 16);
+            const auto Pn = PlainName.find(C);
+            if (Pn == PlainName.end()) { LogWarn("CidCache::Folder", Package.string() + ": an open line names " + C + ", no plain file of this folder"); continue; }
+            const json Of = json::array({ Pn->second, Files[Pn->second].value("stamp", json()) });
+            json Rec;
+            if (OldFiles.contains(Key) && OldFiles[Key].value("of", json()) == Of) Rec = OldFiles[Key];
+            else
+            {
+                Changed = true;
+                Rec = { {"of", Of} };
+                json Ps = json::array();
+                std::string Why;
+                coding::Description D;
+                auto Src = OpenSource(Package / Pn->second, Why);
+                std::vector<coding::ViewEntry> Es2;
+                if (!Src || !coding::Read(Dsc, D, Why) || !D.view || !coding::RunView(D, *Src, Es2, Why))
+                { if (Why.empty()) Why = "its description is no VIEW"; Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + Pn->second + ": " + Why); }
+                else
+                    for (const auto &E : Es2)
+                    {
+                        if (E.dir) continue;
+                        if (std::any_of(E.fromData.begin(), E.fromData.end(), [](bool B) { return B; })) continue;   // written bytes: a tree's to make
+                        auto B = coding::ViewFileBytes(E, Src);
+                        const std::string MC = B ? CidOfSource(*B) : std::string();
+                        if (MC.empty()) continue;
+                        json R = { {"size", E.size()} };
+                        if (E.size() == 0) R["kind"] = "new";
+                        else if (E.extents.size() == 1) { R["kind"] = "range"; R["src"] = C; R["a"] = E.extents[0].first; R["b"] = E.extents[0].first + E.extents[0].second; }
+                        else
+                        {
+                            R["kind"] = "pieces";
+                            json P2 = json::array();
+                            for (const auto &[A, Ln] : E.extents) if (Ln) P2.push_back(json::array({ C, A, A + Ln }));
+                            R["pieces"] = std::move(P2);
+                        }
+                        Ps.push_back(json::array({ MC, std::move(R), 1 }));     // (hashed as made: checked)
+                    }
+                Rec["produced"] = std::move(Ps);
+            }
+            Files[Key] = std::move(Rec);
+        }
+    }
+    //every line not yet checked whose inputs this folder makes: made and hashed now, once (what needs another folder's
+    //storage is checked when a launch first chooses it, Recipes)
+    {
+        std::vector<json> Abs;                                           // (stable addresses for the candidates)
+        std::map<std::string, std::vector<Candidate>> By;
+        std::vector<std::pair<std::string, int *>> Slots;
+        size_t Unchecked = 0;
+        for (auto &[N, Rec] : Files.items()) if (Rec.contains("produced")) for (auto &X : Rec["produced"]) Unchecked += X[2].get<int>() == 0;
+        if (Unchecked && CheckLines)
+        {
+            std::vector<int> States;
+            std::vector<std::pair<json *, size_t>> Where;
+            for (auto &[N, Rec] : Files.items()) if (Rec.contains("produced")) for (auto &X : Rec["produced"]) { Abs.push_back(Absolute(X[1], Package)); States.push_back(X[2].get<int>()); Where.push_back({ &X, Abs.size() - 1 }); }
+            size_t I = 0;
+            for (auto &[N, Rec] : Files.items()) if (Rec.contains("produced")) for (auto &X : Rec["produced"]) { By[X[0].get<std::string>()].push_back({ &Abs[I], &States[I] }); ++I; }
+            for (auto &[C, Rs] : By) std::stable_sort(Rs.begin(), Rs.end(), [](const Candidate &A, const Candidate &B) { return Preference(*A.R) < Preference(*B.R); });
+            Choose(By, [&](const std::string &C, const json &, Made M, const std::string &Why) {
+                if (M != Made::Yes) LogWarn("CidCache::Folder", Package.string() + ": a line that should make " + C + (M == Made::Wrong ? " does not: " : " does not read now: ") + Why); });
+            for (size_t K = 0; K < Where.size(); ++K) if ((*Where[K].first)[2].get<int>() != States[K]) { (*Where[K].first)[2] = States[K]; Changed = true; }
+        }
+    }
+    if (OldFiles.size() != Files.size()) Changed = true;                 // a file gone
+    if (Changed)
+    {
+        WriteAtomically(CF, json({ {"version", kVersion}, {"package", Package.string()}, {"files", Files} }).dump());
+    }
+    return FromRecords(Files);
+}
+
+json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing)
+{
+    std::vector<json> Abs; std::vector<int> States; std::vector<std::string> Cids;
+    std::set<fs::path> Seen;
+    for (const fs::path &P : Packages)
+    {
+        if (!Seen.insert(P).second) continue;
+        for (auto &X : Folder(P, Dir, nullptr, /*CheckLines=*/false)) { Cids.push_back(X.Cid); Abs.push_back(Absolute(std::move(X.Recipe), P)); States.push_back(X.State); }
+    }
+    //what was checked across folders before (a line over another package's storage): kept by CID and recipe
+    const fs::path VF = Dir / "checked.json";
+    json Checked = json::object();
+    { std::lock_guard<std::mutex> G(CacheLock()); std::ifstream In(VF, std::ios::binary); if (In) { Checked = json::parse(In, nullptr, false); if (!Checked.is_object()) Checked = json::object(); } }
+    bool NewChecks = false;
+    for (size_t I = 0; I < Abs.size(); ++I)
+        if (States[I] == 0) if (auto It = Checked.find(RecipeKey(Cids[I], Abs[I])); It != Checked.end()) States[I] = It->get<bool>() ? 1 : -1;
+    std::map<std::string, std::vector<Candidate>> By;
+    for (size_t I = 0; I < Abs.size(); ++I) By[Cids[I]].push_back({ &Abs[I], &States[I] });
+    for (auto &[C, Rs] : By) std::stable_sort(Rs.begin(), Rs.end(), [](const Candidate &A, const Candidate &B) { return Preference(*A.R) < Preference(*B.R); });
+    json Fresh = json::object();
+    const auto Chosen = Choose(By, [&](const std::string &C, const json &R, Made M, const std::string &Why) {
+        if (M != Made::Unread) { Fresh[RecipeKey(C, R)] = M == Made::Yes; NewChecks = true; }   // (a read that failed: tried again)
+        if (M != Made::Yes) LogWarn("CidCache::Recipes", "a recipe that should make " + C + (M == Made::Wrong ? " does not: " : " does not read now: ") + Why); });
+    if (NewChecks)
+    {   //read again under the lock and merged: two launches checking at once keep both
+        std::lock_guard<std::mutex> G(CacheLock());
+        json Now = json::object();
+        { std::ifstream In(VF, std::ios::binary); if (In) { Now = json::parse(In, nullptr, false); if (!Now.is_object()) Now = json::object(); } }
+        for (const auto &[K, V] : Fresh.items()) Now[K] = V;
+        WriteAtomically(VF, Now.dump());
+    }
+    json Out = json::object();
+    std::vector<std::string> Todo(Need.begin(), Need.end());
+    while (!Todo.empty())
+    {
+        const std::string C = Todo.back(); Todo.pop_back();
+        if (Out.contains(C)) continue;
+        const auto It = Chosen.find(C);
+        if (It == Chosen.end()) { Missing.insert(C); continue; }
+        Out[C] = *It->second;
+        for (const std::string &D : Deps(*It->second)) Todo.push_back(D);
+    }
+    return Out;
+}
+
+size_t UseRecipes(nlohmann::ordered_json &Spec, const fs::path &Dir)
+{
+    if (!Spec.contains("layers") || !Spec["layers"].is_array()) return 0;
+    std::set<std::string> Need;
+    std::vector<fs::path> Packages;
+    std::vector<size_t> Layers;
+    for (size_t I = 0; I < Spec["layers"].size(); ++I)
+    {
+        auto &L = Spec["layers"][I];
+        if (!L.is_object() || L.value("type", std::string()) != "cids") continue;
+        Layers.push_back(I);
+        if (L.contains("node") && L["node"].is_string()) Packages.push_back(fs::path(L["node"].get<std::string>()).parent_path());
+        if (L.contains("folders") && L["folders"].is_array()) for (const auto &F : L["folders"]) if (F.is_string()) Packages.push_back(F.get<std::string>());
+        if (L.contains("files") && L["files"].is_array())
+            for (const auto &F : L["files"]) if (F.is_array() && F.size() >= 3 && F[2].is_string()) Need.insert(F[2].get<std::string>());
+    }
+    if (Layers.empty()) return 0;
+    std::set<std::string> Missing;
+    const json R = Recipes(Packages, Need, Dir / "cids", Missing);
+    const std::string Bytes = R.dump();
+    const fs::path File = Dir / "recipes" / (Hex(Cid::Sha256(Bytes)).substr(0, 32) + ".json");
+    std::error_code Ec;
+    if (!fs::exists(File, Ec)) WriteAtomically(File, Bytes);
+    for (size_t I : Layers) Spec["layers"][I]["source"] = File.string();
+    size_t N = 0;
+    for (size_t I : Layers)                                               // a listing that did not read (its node file changed)
+        if (Spec["layers"][I].contains("error")) { ++N; LogErr("CidCache::UseRecipes", "a listing of " + Spec["layers"][I].value("node", std::string()) + " did not read: " + Spec["layers"][I].value("error", std::string())); }
+    for (size_t I : Layers)
+        for (const auto &F : Spec["layers"][I]["files"])
+            if (F.is_array() && F.size() >= 3 && F[2].is_string() && Missing.count(F[2].get<std::string>()))
+            {
+                if (++N <= 20) LogErr("CidCache::UseRecipes", "nothing in its packages makes " + F[0].get<std::string>() + " (" + F[2].get<std::string>() + ")");
+            }
+    if (N > 20) LogErr("CidCache::UseRecipes", std::to_string(N - 20) + " more files nothing makes");
+    return N;
+}
+
+} // namespace CidCache

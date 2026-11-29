@@ -48,6 +48,7 @@ const char *VfsType(const std::string &T)
     if (T == "CODED") return "VFSCodedLayer";
     if (T == "VIEW")  return "VFSViewLayer";
     if (T == "TREE")  return "VFSTreeLayer";
+    if (T == "CIDS")  return "VFSCidsLayer";   // gen 10: files by CID, made from the library's storage (node10.h)
     return nullptr;
 }
 
@@ -169,13 +170,13 @@ std::string CheckLayer(const ordered_json &L)
 {
     if (!L.is_object()) return "is not an object";
     const std::string T = Fold::TypeOf(L);
-    if (T.empty()) return "needs exactly one type key (ZIP FILE DELTA CODED VIEW TREE DIR NODE EDIT REG VARS ENV DLL EXEC KEEP INTO)";
+    if (T.empty()) return "needs exactly one type key (ZIP FILE DELTA CODED VIEW TREE CIDS DIR NODE EDIT REG VARS ENV DLL EXEC KEEP INTO)";
     static const std::map<std::string, std::set<std::string>> Allowed = {
         {"ZIP",   {"SOURCE", "SIZE", "TARGET"}}, {"FILE",  {"SOURCE", "SIZE", "TARGET"}},
         {"DELTA", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"DIR",   {"TARGET"}},
         {"CODED", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "NAME", "SIDES", "DECODED"}},
         {"VIEW",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "SIDES"}},
-        {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}},
+        {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"CIDS", {"TARGET", "ROOT", "BRANCH"}},
         {"NODE",  {"TAKE", "TARGET"}}, {"EDIT", {"TARGET"}}, {"REG", {"ARCH", "KEY"}},
         {"VARS", {}}, {"ENV", {}}, {"DLL", {}}, {"EXEC", {}}, {"KEEP", {}}, {"INTO", {"TAKE", "RECOMMENDED"}},
     };
@@ -280,6 +281,10 @@ std::string CheckLayer(const ordered_json &L)
         if (L["TREE"].is_string()) { const std::string V = L["TREE"].get<std::string>(); if (V.size() < 6 || V.compare(V.size() - 5, 5, ".vgtz") != 0) return "TREE names its file: <name>.vgtz"; }
     }
     const ordered_json &P = L[T];
+    //gen 10's files by CID (Node10::Lower writes it; never on disk): the node's own file, the folder of its listing, and
+    //the WHEN subtree it lists ("" its own FILES)
+    if (T == "CIDS" && ((L.contains("ROOT") && !L["ROOT"].is_string()) || (L.contains("BRANCH") && !L["BRANCH"].is_string())))
+        return "CIDS ROOT and BRANCH are strings";
     if (VfsType(T))
     {
         if (!P.is_string() || P.get<std::string>().empty()) return T + " needs a file name";
@@ -632,7 +637,9 @@ std::string CheckNode(const nlohmann::ordered_json &J, const std::string &NodeId
 {
     const std::string Tag = "node '" + NodeId + "'" + (Label.empty() || Label == NodeId ? std::string() : " (" + Label + ")");
     if (!J.is_object()) return Tag + ": not an object";
-    static const std::set<std::string> Fields = { "CID", "LABEL", "POS", "COMMENT", "VARIANT", "SECTION", "LAYERS" };
+    static const std::set<std::string> Fields = { "CID", "LABEL", "POS", "COMMENT", "VARIANT", "SECTION", "LAYERS", "GEN10" };
+    //a gen 10 node, lowered as it was read (NodeGraph::ReadNodeBytes): why it did not read, when it did not
+    if (J.contains("GEN10") && J["GEN10"].is_object() && J["GEN10"].contains("ERROR")) return Tag + ": " + Str(J["GEN10"]["ERROR"]);
     if (J.contains("RECOMMENDED"))
         return Tag + ": RECOMMENDED is the entry's (\"RECOMMENDED\": true on its EXEC entry) or, for a part, its INTO layer's";
     for (const auto &[K, V] : J.items())
@@ -644,6 +651,8 @@ std::string CheckNode(const nlohmann::ordered_json &J, const std::string &NodeId
     if (J.contains("SECTION") && (!J["SECTION"].is_string() || J["SECTION"].get<std::string>().empty()))
         return Tag + ": SECTION must be a non-empty path";
     if (!J.contains("LAYERS") || !J["LAYERS"].is_array()) return Tag + ": LAYERS must be a list";
+    if (!J.contains("GEN10"))                                              // CIDS: gen 10's, written only by its reader
+        for (const auto &L : J["LAYERS"]) if (L.is_object() && L.contains("CIDS")) return Tag + ": a CIDS layer is gen 10's (a node file never holds one)";
     for (size_t I = 0; I < J["LAYERS"].size(); ++I)
     {
         const std::string Why = CheckLayer(J["LAYERS"][I]);
@@ -675,6 +684,7 @@ nlohmann::ordered_json LowerNode(const nlohmann::ordered_json &J, const std::str
                                     L.value("SIZE", ordered_json()), ordered_json(), L.value("BASE_SOURCES", ordered_json()),
                                     L.value("DESCRIPTION", ordered_json()), Str(L.value("NAME", ordered_json())), ordered_json(),
                                     L.contains("DECODED") && L["DECODED"].is_boolean() && L["DECODED"].get<bool>()));
+            if (T == "CIDS") Ops.back()["CIDS"] = { {"ROOT", L.value("ROOT", ordered_json(""))}, {"BRANCH", L.value("BRANCH", ordered_json(""))}, {"NODE", NodeId} };
         }
         else if (T == "EDIT")
             for (const auto &O : L["EDIT"]) Ops.push_back(EditOp(O, FilesPath(L)));
@@ -958,6 +968,7 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
         }
         ordered_json L = ContentOp(I.Kind, Sh[J].Path, I.Target, I.Source, I.Size, Sh[J].Mounts ? *Sh[J].Mounts : ordered_json(),
                                    I.BaseSources, I.Description, I.Name, I.Sides, I.Decoded);
+        if (I.Kind == "CIDS") { L["CIDS"] = I.Files; L["CIDS"]["NODE"] = I.From; L["CIDS"]["FOLDERS"] = P.Dirs; }   // gen 10: which of the node file's lists; where storage is
         //A re-provided copy (05 §5.4): the places later layers of its composition rewrite stay with the layers below it.
         //Guest paths, like a submount's destination (substituted with it).
         if (!I.Except.empty()) L["HIDE"] = I.Except;

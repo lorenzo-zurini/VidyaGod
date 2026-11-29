@@ -1,5 +1,6 @@
 // NodeFiles — a package's node files are named by their labels (MetaPackageFormat chapter 02 §2.5).
 
+#include <cstring>
 #include "vgtest.h"
 #include "nodefiles.h"
 #include "cid.h"
@@ -131,4 +132,28 @@ TEST(nodefiles_a_half_done_rename_is_finished_next_time)
     CHECK(NodeFiles::Normalize(D, &Moved, &Err));
     CHECK_EQ(Slurp(D / "alpha.json"), Cid::Canonical(A));
     fs::remove_all(D);
+}
+
+// GEN 10 (spec 27.1): the content CID of any bytes, the library's recipe: raw block up to 256 KiB, then 256 KiB raw
+// leaves under balanced dag-pb nodes of at most 174 links (CIDv0). Known answers from proto/tools/cidlib.py, which
+// reproduces the library's own SOURCE CIDs. Teeth: 175 links per node (the 174/175/350-leaf cases move); CIDv1 for the
+// root (Qm… becomes bafy…); a 256 KiB+1 file as one block; the empty file not the empty raw block.
+TEST(the_content_cid_is_the_librarys_recipe_for_every_size)
+{
+    const auto Gen = [](size_t N) { std::string B(N, '\0'); for (size_t I = 0; I < N; ++I) B[I] = static_cast<char>(((I * 131) ^ (I >> 9)) & 0xff); return B; };
+    const std::pair<size_t, const char *> Want[] = {
+        {0, "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"},
+        {1, "bafkreidogqfzz75tpkmjzjke425xqcrmpcib2p5tg44hnbirumdbpl5adu"},
+        {262144, "bafkreictvv4pm7zoaqp5vhuyeswkwbkv346cbchz56fyn2aksi3r5xhbu4"},
+        {262145, "QmbfhzgF5fqS9wy7fHdhXKHdkNxJmMAG6Yx3xBq9UFi8H1"},
+        {174 * 262144, "QmNvMSEf5Vf14MZjtgPytiwaENzrdaVAc6jnCEaHwojQWb"},
+        {174 * 262144 + 5, "QmYpu9fMtTrdV6x9AdgU7Vh1CwTxonTjbBVPvYPucsSuRF"},
+        {175 * 262144 * 2 + 77, "QmW8ypoibEkW4yAZ7NCHHNzHEfSW5nqi2S2Rj5oas63MSA"} };
+    for (const auto &[N, C] : Want)
+    {
+        const std::string B = Gen(N); size_t At = 0; uint64_t Size = 0;
+        const std::string Got = Cid::OfContent([&](char *Dst, size_t M) { const size_t K = std::min(M, B.size() - At); std::memcpy(Dst, B.data() + At, K); At += K; return K; }, &Size);
+        CHECK_EQ(Got, std::string(C));
+        CHECK_EQ(Size, static_cast<uint64_t>(N));
+    }
 }

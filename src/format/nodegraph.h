@@ -59,6 +59,13 @@ bool ReadTreeJsonBounded(const std::filesystem::path &File, nlohmann::ordered_js
 // The same for bytes already in hand (a file read for its text first, a peer's message): depth pre-scanned, then a
 // non-throwing parse. Discarded (is_discarded()) when too deep or not JSON.
 nlohmann::ordered_json ParseBounded(const std::string &Bytes);
+//A node file's bytes as the index holds them: a gen 9 node as it is (any GEN10 field dropped: only this writes one); a
+//gen 10 node (Node10) lowered to gen 9 layers, its CID (of its bytes) as its handle and in "GEN10": {CID, FILE, ERROR?}
+//— ERROR when it is not canonical or does not lower (indexed with the reason, no layers). FileName: its file's name.
+nlohmann::ordered_json ReadNodeBytes(const std::string &Bytes, const std::string &FileName, const std::string &Path = std::string());
+//A gen 10 node's bytes (as the index read it): its file, read again and checked against its CID. False (Err) when it is
+//no gen 10 node, its file is gone, or it changed.
+bool Gen10Bytes(const nlohmann::ordered_json &Node, std::string &Bytes, std::string *Err = nullptr);
 
 // TrustStoredCid: whether a node's stored "CID" field may be used as its handle. TRUE for the user's OWN roots
 // (LIBRARY, externally-added local bundles) — those files are authored/installed under our control. FALSE for the
