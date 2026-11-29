@@ -202,5 +202,6 @@ coding::CodedByteSource::debugHoldWaiter  # a test seam: holds a reader at its w
 coding::CodedByteSource::debugCached  # a test seam: whether a segment is in the cache
 coding::CodedByteSource::debugStreamBudget  # a test seam: the families' stream account, lowered
 coding::CodedByteSource::debugLzxKept  # a test seam: the LZX family's kept frames, lowered
+coding::CodedByteSource::debugLzmaKept  # a test seam: the LZMA family's kept chunks, lowered (and every stream made again)
 coding::CodedByteSource::debugDropOnNextWake  # a test seam: drops the waited-for segment as its reader wakes
 coding::Serialize  # Print's text as bytes, for code holding a description in memory (tests); `coding check` covers Print

@@ -246,12 +246,19 @@ std::string CheckLayer(const ordered_json &L)
             if (!Seen.insert(C).second) return "SIDES names '" + C + "' twice";
         }
     }
-    //A view (04, 22.17): the files its listing (the payload, a .vgview) finds in its one content (BASE_SOURCES), and the
+    //A view (04, 22.17): the files its listing (the payload, a .vgview) finds in its content (BASE_SOURCES, joined), and the
     //VIEW description that lists them (inline: provenance, what `view verify` runs; the mount reads the listing).
     if (T == "VIEW")
     {
-        if (!L.contains("BASE_SOURCES") || !StrArray(L["BASE_SOURCES"]) || L["BASE_SOURCES"].size() != 1 || L["BASE_SOURCES"][0].get<std::string>().empty())
-            return "VIEW needs BASE_SOURCES: exactly one CID, its content";
+        if (!L.contains("BASE_SOURCES") || !StrArray(L["BASE_SOURCES"]) || L["BASE_SOURCES"].empty())
+            return "VIEW needs BASE_SOURCES: its content's CID, or several joined in order (a disc's tracks)";
+        {   std::set<std::string> Seen;
+            for (const auto &E : L["BASE_SOURCES"])
+            {
+                if (E.get<std::string>().empty()) return "BASE_SOURCES has an empty CID";
+                if (!Seen.insert(E.get<std::string>()).second) return "BASE_SOURCES names '" + E.get<std::string>() + "' twice";
+            }
+        }
         if (!L.contains("DESCRIPTION") || !L["DESCRIPTION"].is_object() || L["DESCRIPTION"].empty())
             return "VIEW needs DESCRIPTION: the VIEW description that lists its files (an object, 22.17)";
         {   coding::Description D; std::string Why;

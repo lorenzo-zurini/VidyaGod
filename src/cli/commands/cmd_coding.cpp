@@ -67,6 +67,13 @@ std::vector<coding::Side> SideSpans(const std::vector<std::shared_ptr<ByteSource
     for (const auto &S : F) { const auto M = std::static_pointer_cast<MmapByteSource>(S); O.push_back({ M->p, M->n }); }
     return O;
 }
+// a view's content: --content, and every --more after it, joined in order (a disc's tracks)
+std::shared_ptr<ByteSource> ViewContent(const json &A)
+{
+    std::vector<std::shared_ptr<ByteSource>> Parts{ Map(Command::Str(A, "content")) };
+    for (const auto &P : PathList(A, "more")) Parts.push_back(Map(P));
+    return Parts.size() == 1 ? Parts[0] : std::make_shared<ConcatByteSource>(Parts);
+}
 coding::Description Described(const std::string &P)
 {
     const auto B = Slurp(P);
@@ -123,7 +130,13 @@ TreeBaseFiles LoadTreeBase(const json &B)
     }
     if (Kind == "view")
     {
-        auto C = TreeBytes(B.contains("content") ? B["content"] : json(std::string()));
+        //its content: bytes, or a list of them joined in order (a disc's tracks)
+        std::shared_ptr<ByteSource> C;
+        if (B.contains("content") && B["content"].is_array()) {
+            std::vector<std::shared_ptr<ByteSource>> Parts; for (const auto &X : B["content"]) Parts.push_back(TreeBytes(X));
+            if (Parts.empty()) throw Command::BadArgs("a view base's content list is empty");
+            C = Parts.size() == 1 ? Parts[0] : std::make_shared<ConcatByteSource>(Parts);
+        } else C = TreeBytes(B.contains("content") ? B["content"] : json(std::string()));
         const auto L = Slurp(Path);
         std::vector<coding::ViewEntry> V; std::string Err;
         if (!coding::ReadViewListing(std::string(L.begin(), L.end()), V, Err, C->size())) throw std::runtime_error("the view " + Path + ": " + Err);
@@ -263,7 +276,7 @@ VG_COMMANDS
         "A VIEW (MetaPackageFormat 22.17) is data: run over a content (a disc image, an archive), it lists the folders and "
         "files in it, each file's bytes as ranges of the content. The run is bounded (entries, names, fuel) and refused for "
         "anything a view may not list. --out: the listing to write (its CID is the VIEW layer's identity).",
-        { AsPath(Pos("description", "a VIEW description JSON")), AsPath(Pos("content", "the content it reads")), AsPath(Opt("out", "the .vgview listing to write")), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
+        { AsPath(Pos("description", "a VIEW description JSON")), AsPath(Pos("content", "the content it reads")), AsPath(Opt("out", "the .vgview listing to write")), AsPath(Opt("more", "more content joined after it, in order (again for each: --more track2.bin --more track3.bin)")), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "view ls 'ISO9660 view v1.json' disc.iso --out disc.vgview" },
         { "coding::RunView", "coding::ViewListing", "coding::DecodeViewName", "coding::GoodViewPath", "coding::PrintablePath",
           "coding::ValidUtf8Text", "coding::ViewEntry::size" }, Needs::Config, false,
@@ -271,7 +284,7 @@ VG_COMMANDS
             const auto B = Slurp(Command::Str(A, "description"));
             coding::Description D; std::string Err;
             if (!coding::Read(std::string(B.begin(), B.end()), D, Err)) throw std::runtime_error("the description: " + Err);
-            const auto C = Map(Command::Str(A, "content"));
+            const auto C = ViewContent(A);
             std::vector<coding::ViewEntry> V;
             const double T0 = Now();
             if (!coding::RunView(D, *C, V, Err, 1ull << 32, SideFiles(A))) throw std::runtime_error("the view: " + Err);
@@ -286,14 +299,14 @@ VG_COMMANDS
         "view verify", "check a stored .vgview listing: well formed, and what its description lists over its content",
         "Reads the listing as a mount would (refusing anything a listing may not hold), then runs the description over the "
         "content and compares byte for byte.",
-        { AsPath(Pos("description", "the VIEW description JSON")), AsPath(Pos("content", "the content it reads")), AsPath(Pos("listing", "the .vgview listing")), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
+        { AsPath(Pos("description", "the VIEW description JSON")), AsPath(Pos("content", "the content it reads")), AsPath(Pos("listing", "the .vgview listing")), AsPath(Opt("more", "more content joined after it, in order (again for each: --more track2.bin --more track3.bin)")), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "view verify 'ISO9660 view v1.json' disc.iso disc.vgview" },
         { "coding::ReadViewListing" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const auto B = Slurp(Command::Str(A, "description")), Ls = Slurp(Command::Str(A, "listing"));
             coding::Description D; std::string Err;
             if (!coding::Read(std::string(B.begin(), B.end()), D, Err)) throw std::runtime_error("the description: " + Err);
-            const auto C = Map(Command::Str(A, "content"));
+            const auto C = ViewContent(A);
             std::vector<coding::ViewEntry> Stored, V;
             if (!coding::ReadViewListing(std::string(Ls.begin(), Ls.end()), Stored, Err, C->size())) throw std::runtime_error("the listing: " + Err);
             if (!coding::RunView(D, *C, V, Err, 1ull << 32, SideFiles(A))) throw std::runtime_error("the view: " + Err);
@@ -577,7 +590,7 @@ VG_COMMANDS
           AsPath(Pos("record", "the record to write")), Opt("spacing", "shipped bytes between checkpoints", Type::Int),
           Flag("in-memory", "decode into an ordinary buffer"), Flag("plain", "every decision in the record (no family)"), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "coding mint ~/x/BSA105.json 'Skyrim - Interface.bsa' Interface.content Interface.vgcr" },
-        { "coding::MintInto", "coding::Mint", "coding::UsesPrediction", "coding::SwapPairs", "coding::Lz4hcParser::parse", "coding::ZlibParser::ValidKnob",
+        { "coding::MintInto", "coding::Mint", "coding::UsesPrediction", "coding::SwapPairs", "coding::LzmaKnob", "coding::Lz4hcParser::parse", "coding::ZlibParser::ValidKnob",
           "coding::ZlibParser::ensure", "coding::ZlibParser::at", "coding::ZlibParser::reached", "coding::ZlibParser::lo", "coding::ZlibParser::kept",
           "coding::ZlibParser::tokens" }, Needs::Config, false,
         [](Command::Context &, const json &A) {

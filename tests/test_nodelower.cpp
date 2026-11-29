@@ -531,7 +531,9 @@ TEST(a_view_lowers_over_its_content)
     }
     ordered_json Bad = Disc["LAYERS"][1];
     Bad.erase("BASE_SOURCES"); CHECK(Refused(Bad));
-    Bad = Disc["LAYERS"][1]; Bad["BASE_SOURCES"] = ordered_json::array({"a", "b"}); CHECK(Refused(Bad));
+    Bad = Disc["LAYERS"][1]; Bad["BASE_SOURCES"] = ordered_json::array({"a", "b"}); CHECK(!Refused(Bad));     // several, joined (a disc's tracks)
+    Bad = Disc["LAYERS"][1]; Bad["BASE_SOURCES"] = ordered_json::array({"a", "a"}); CHECK(Refused(Bad));      // one twice
+    Bad = Disc["LAYERS"][1]; Bad["BASE_SOURCES"] = ordered_json::array(); CHECK(Refused(Bad));
     Bad = Disc["LAYERS"][1]; Bad["DESCRIPTION"] = { {"NAME", "c"}, {"ISA", 10}, {"CODER", "BITS"}, {"ENTRY", "@v"}, {"CODE", ordered_json::array({"@v", "end"})} }; CHECK(Refused(Bad));
     Bad = Disc["LAYERS"][1]; Bad["VIEW"] = "disc.txt"; CHECK(Refused(Bad));
     CHECK(!Refused(Disc["LAYERS"][1]));
