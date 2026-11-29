@@ -1,3 +1,4 @@
+#include <thread>
 #include "vgtest.h"
 #include "validate.h"
 #include "manifestmodel.h"
@@ -1979,6 +1980,28 @@ TEST(a_predicted_coded_record_mounts_its_plain_twin)
     ordered_json S4 = SpecOf(false); S4["layers"][0]["source"] = (Dir / "missing").string();
     CHECK_EQ(CodedCache::UsePlainRecords(S4, Dir / "cache3"), 0u);
     CHECK_EQ(S4["layers"][1].value("source", std::string()), (Dir / "a.bsa.vgcq").string());
+    //a LAUNCH never waits for an expansion (GTA San Andreas waited 8 minutes, 2026-11-29): on a fresh cache it reads the
+    //predicted record now, the same bytes, and the twin is made in the background for the next launch. Teeth: wait in
+    //the launch (the twin is there at once); never start the background (no twin later); keep the predicted source when
+    //the twin is ready.
+    {   ordered_json L1 = SpecOf(true);
+        CHECK_EQ(CodedCache::UsePlainRecords(L1, Dir / "cache5", false, /*Wait=*/false), 0u);
+        CHECK_EQ(L1["layers"][1].value("source", std::string()), (Dir / "a.bsa.vgcq").string());
+        ::Spec P1; CHECK(ParseSpecText(L1.dump(), P1, Err));
+        VfsState V1; CHECK(V1.Init(P1, Err));
+        OpenFile *F1 = nullptr;
+        CHECK_EQ(VfsOpen(V1, "g/a.bsa", 0, F1), 0);
+        std::vector<uint8_t> R1(Bsa.size());
+        CHECK_EQ(F1 ? VfsRead(F1, R1.data(), R1.size(), 0) : -1, static_cast<ssize_t>(Bsa.size()));
+        if (F1) VfsRelease(F1);
+        CHECK(R1 == Bsa);
+        for (int I = 0; I < 600 && CodedCache::BackgroundBusy(); ++I) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(!CodedCache::BackgroundBusy());
+        CHECK(fs::exists(Dir / "cache5" / ("QmRecord.QmContent." + DescCid + ".vgcr")));
+        ordered_json L2 = SpecOf(true);
+        CHECK_EQ(CodedCache::UsePlainRecords(L2, Dir / "cache5", false, false), 1u);
+        CHECK_EQ(L2["layers"][1].value("source", std::string()), (Dir / "cache5" / ("QmRecord.QmContent." + DescCid + ".vgcr")).string());
+    }
     fs::remove_all(Dir);
 }
 

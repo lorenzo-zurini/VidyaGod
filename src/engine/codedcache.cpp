@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #ifndef _WIN32
@@ -19,6 +20,10 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace CodedCache
@@ -149,7 +154,64 @@ bool PlainTwin(const std::filesystem::path &Dir, const std::string &Description,
 #endif
 }
 
-size_t UsePlainRecords(nlohmann::ordered_json &Spec, const std::filesystem::path &Dir, bool Retry)
+namespace
+{
+std::mutex BgRun;                                       // one background expansion at a time in this process
+std::mutex BgSet;
+std::set<std::string> BgKeys;                           // twins being made in the background
+std::atomic<int> BgThreads{0};
+
+//The missing twins of one launch's plan, made after the launch went ahead (its own reading of the plan: the launch's
+//byte sources are gone by then). Each key once at a time; a failure about the data is remembered as a foreground one is.
+void Background(const std::string PlanText, const std::filesystem::path Dir, const std::vector<std::pair<size_t, std::string>> Want)
+{
+#ifdef __linux__
+    ::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 19);
+#endif
+    const auto Release = [&](const std::string &K) { std::lock_guard<std::mutex> G(BgSet); BgKeys.erase(K); };
+    std::lock_guard<std::mutex> Run(BgRun);
+    ::Spec S; std::string Err;
+    if (!ParseSpecText(PlanText, S, Err)) { for (const auto &W : Want) Release(W.second); --BgThreads; return; }
+    const TreePlan T = PlanTree(S);
+    LayerBytes Bytes(S, T, std::vector<bool>(S.layers.size(), true));
+    for (const auto &[I, Key] : Want)
+    {
+        if (I >= S.layers.size() || T.bases[I].empty() || Magic(Dir / (Key + ".vgcr"), "VGCR")) { Release(Key); continue; }
+        const LayerSpec &X = S.layers[I];
+        const std::string Name = X.name.empty() ? X.source : X.name;
+        std::string Why; bool Ok = false, Transient = false; std::filesystem::path Out;
+        try {
+            auto Content = Bytes.Get(T.bases[I][0], &Why);
+            std::vector<std::shared_ptr<ByteSource>> Sides; std::vector<std::string> SideCids;
+            bool SidesOk = Content != nullptr;
+            for (size_t K : T.sides[I]) { auto V = Bytes.Get(K, &Why); if (!V) { SidesOk = false; break; } Sides.push_back(std::move(V)); SideCids.push_back(S.layers[K].cid); }
+            std::string DescCid;
+            {   coding::Description D; std::string W2;
+                if (coding::Read(X.description, D, W2)) { const auto B = coding::Serialize(D); DescCid = Cid::OfBytes(std::string(B.begin(), B.end())); } }
+            if (SidesOk && !DescCid.empty())
+                Ok = PlainTwin(Dir, X.description, X.source, X.cid, S.layers[T.bases[I][0]].cid, DescCid, Content, Out, Why, Sides, SideCids);
+            else if (Why.empty()) Why = "its content, a side input or its description does not read";
+        }
+        catch (const std::bad_alloc &) { Why = "the expansion ran out of memory"; Transient = true; }
+        catch (const std::exception &E) { Why = std::string("the expansion failed: ") + E.what(); }
+        if (!Ok && (Why.rfind("not enough free disk", 0) == 0 || Why.rfind("no room", 0) == 0 || Why.rfind("cannot ", 0) == 0
+                    || Why.rfind("side inputs over 1 GiB held", 0) == 0)) Transient = true;
+        if (Ok) LogOut("CodedCache::UsePlainRecords", "made in the background for this machine: " + Name + " (the next launch reads it)");
+        else
+        {
+            LogErr("CodedCache::UsePlainRecords", Name + ": no plain twin (" + Why + "); it reads its predicted record (the same bytes, slower)");
+            std::error_code Ec;
+            if (!Transient && std::filesystem::is_directory(Dir, Ec)) std::ofstream(Dir / (Key + ".failed")) << Why;
+        }
+        Release(Key);
+    }
+    --BgThreads;
+}
+}
+
+bool BackgroundBusy() { return BgThreads.load() > 0; }
+
+size_t UsePlainRecords(nlohmann::ordered_json &Spec, const std::filesystem::path &Dir, bool Retry, bool Wait)
 {
     auto It = Spec.find("layers");
     if (It == Spec.end() || !It->is_array()) return 0;
@@ -220,6 +282,26 @@ size_t UsePlainRecords(nlohmann::ordered_json &Spec, const std::filesystem::path
     }
     size_t Todo = 0;
     for (const Job &J : Jobs) if (!Magic(Dir / (J.Key + ".vgcr"), "VGCR")) ++Todo;
+    if (!Wait && Todo)
+    {   //a launch: the twins at hand now, the rest made after it went ahead (never minutes of waiting at Play)
+        std::vector<std::pair<size_t, std::string>> Later;
+        size_t Twins = 0;
+        for (const Job &J : Jobs)
+        {
+            if (Magic(Dir / (J.Key + ".vgcr"), "VGCR")) { Layers[J.I]["source"] = (Dir / (J.Key + ".vgcr")).string(); ++Twins; continue; }
+            std::lock_guard<std::mutex> G(BgSet);
+            if (BgKeys.insert(J.Key).second) Later.push_back({ J.I, J.Key });
+        }
+        Jobs.clear();                                                     // (their byte sources read this launch's plan only)
+        if (!Later.empty())
+        {
+            LogOut("CodedCache::UsePlainRecords", "Preparing " + std::to_string(Later.size()) + " coded file(s) for this machine in the background (once); "
+                   "until they are ready this launch reads their predicted records (the same bytes, slower)");
+            ++BgThreads;
+            std::thread(Background, Plan.dump(), Dir, std::move(Later)).detach();
+        }
+        return Twins;
+    }
     if (Todo) LogOut("CodedCache::UsePlainRecords", "Preparing " + std::to_string(Todo) + " coded file(s) for this machine (once): expanding their records");
     //two at a time: an expansion holds its plain record in memory (its decisions go to a file in the cache folder)
     std::atomic<size_t> Next{0};

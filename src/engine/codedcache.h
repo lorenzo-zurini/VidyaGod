@@ -31,5 +31,10 @@ bool PlainTwin(const std::filesystem::path &Dir, const std::string &Description,
 //Returns how many layers now read a twin.
 //A twin that could not be made is remembered (<key>.failed, its reason) and not tried again unless Retry; scratch a dead
 //launch left behind is swept; at most two are made at once.
-size_t UsePlainRecords(nlohmann::ordered_json &Spec, const std::filesystem::path &Dir, bool Retry = false);
+//Wait false (a launch): twins already made are used, and the missing ones are made in the BACKGROUND (one at a time in
+//this process, at the lowest CPU priority) while this launch reads their predicted records: a first launch never waits
+//minutes for a once-per-machine expansion (GTA San Andreas: 8 minutes, 2026-11-29). The next launch finds them.
+size_t UsePlainRecords(nlohmann::ordered_json &Spec, const std::filesystem::path &Dir, bool Retry = false, bool Wait = true);
+//(tests) whether a background expansion is still running in this process
+bool BackgroundBusy();
 }

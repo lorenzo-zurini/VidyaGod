@@ -475,7 +475,7 @@ bool VfsMount::MountVFS(struct ContainerParams &ContainerParams)
 
     //A coded layer whose record is PREDICTED (small, the package's form) mounts its plain twin from this machine's cache
     //(made once, here, the first time): reads then never run the encoder family.
-    CodedCache::UsePlainRecords(Spec, AppPaths::DataRoot() / "CACHE" / "coded");
+    CodedCache::UsePlainRecords(Spec, AppPaths::DataRoot() / "CACHE" / "coded", false, /*Wait=*/false);
 
     //Zip layers are served zero-copy, which requires STORE (uncompressed). Block any compressed
     //archive up front with a re-zip dialog (GUI) / log (headless), before mounting.
