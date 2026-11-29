@@ -619,7 +619,7 @@ VG_COMMANDS
           AsPath(Pos("record", "the record to write")), Opt("spacing", "shipped bytes between checkpoints", Type::Int),
           Flag("in-memory", "decode into an ordinary buffer"), Flag("plain", "every decision in the record (no family)"), AsPath(Opt("side", "a side input the description reads (again for each more, in order: --side a --side b)")) },
         { "coding mint ~/x/BSA105.json 'Skyrim - Interface.bsa' Interface.content Interface.vgcr" },
-        { "coding::MintInto", "coding::Mint", "coding::MaxContent", "coding::UsesPrediction", "coding::SwapPairs", "coding::LzmaKnob", "coding::Lz4hcParser::parse", "coding::ZlibParser::ValidKnob",
+        { "coding::MintInto", "coding::Mint", "coding::MaxContent", "coding::UsesPrediction", "coding::SwapPairs", "coding::LzmaKnob", "coding::FlacKnob", "coding::FlacFormat", "coding::UsesFlacFamily", "coding::FlacFamilyHere", "coding::Lz4hcParser::parse", "coding::ZlibParser::ValidKnob",
           "coding::ZlibParser::ensure", "coding::ZlibParser::at", "coding::ZlibParser::reached", "coding::ZlibParser::lo", "coding::ZlibParser::kept",
           "coding::ZlibParser::tokens" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
@@ -680,7 +680,8 @@ VG_COMMANDS
             Spit(Command::Str(A, "record"), Rec.data(), Rec.size());
             return json{{"description", D.name}, {"shipped", S.n}, {"content", Len}, {"record", Rec.size()},
                         {"record_kind", Rec.size() > 3 && Rec[3] == 'Q' ? "predicted" : "plain"}, {"spacing", Spacing},
-                        {"seconds", Now() - T0}, {"codes_back", "bit-exact"}};
+                        {"seconds", Now() - T0}, {"codes_back", "bit-exact"},
+                        {"warning", coding::UsesFlacFamily(D) && !coding::FlacFamilyHere() ? "this machine cannot make the FLAC family's frames (it needs FMA and the reference build): its FLAC streams were minted plain" : ""}};
         }, {} });
 
     Command::Register({
