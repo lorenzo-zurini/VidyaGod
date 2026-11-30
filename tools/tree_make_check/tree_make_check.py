@@ -211,6 +211,27 @@ if shutil.which("genisoimage"):
     expect("tree pieces: a base file one byte off is no match", pl2.get("matched"), 1)
     run("--json", "tree", "pieces", P("x.plan.json"), "--bases", bi, ok=False)                     # no target
 
+# ---- 5e. files over the in-memory matcher's limit (512 MiB; 1 MiB here, VIDYAGOD_TREE_BIG_MIB) go through the streaming
+# matcher: a changed bulk file over its base at the same path is pieces, not new. Twice: the target a mapped zip member
+# (flat where it lies), and the target bytes a delta's rebuild (spilled once to the work folder)
+bigb = bytes((i * 31 + i // 4093) & 0xFF for i in range(3_000_000))
+bigt = bigb[:1_000_000] + bytes(range(256)) * 40 + bigb[1_010_240:]
+zip_store(P("bigbase.zip"), [("Content/bulk.blk", bigb)])
+zip_store(P("bigtarget.zip"), [("Content/bulk.blk", bigt)])
+bb = jsonfile("bbig.json", [{"cid": "bafybig", "kind": "zip", "path": P("bigbase.zip")}])
+env = dict(os.environ, VIDYAGOD_TREE_BIG_MIB="1")
+def runenv(*args, ok=True):
+    r = subprocess.run([a.binary, *args], capture_output=True, text=True, cwd=W, env=env)
+    if ok and r.returncode != 0: FAIL.append(f"{' '.join(args[:3])}: exit {r.returncode}: {(r.stderr or r.stdout).strip()[-300:]}")
+    return r
+runenv("--json", "tree", "make", P("tbig.vgtz"), "--target", P("bigtarget.zip"), "--bases", bb, "--work", W)
+expect("a bulk file over the limit, mapped: pieces over its base", ops(P("tbig.vgtz")).get("Content/bulk.blk"), "pieces")
+runenv("vfs", "delta", P("big.vgdelta"), "--make", "--base", P("bigbase.zip"), "--target", P("bigtarget.zip"))
+tbj = jsonfile("tbig.json", {"kind": "delta", "path": P("big.vgdelta"), "bases": [P("bigbase.zip")]})
+runenv("--json", "tree", "make", P("tbig2.vgtz"), "--target-bytes", tbj, "--bases", bb, "--work", W)
+expect("a bulk file over the limit, a delta's rebuild: pieces over its base", ops(P("tbig2.vgtz")).get("Content/bulk.blk"), "pieces")
+expect("the spill is gone", [n for n in os.listdir(W) if n.startswith(".spill-") or n == ".big.vgdelta"], [])
+
 # ---- 6. refusals
 jsonfile("notlist.json", {"kind": "zip"})
 run("--json", "tree", "make", P("x.vgtz"), "--target", T, "--bases", P("notlist.json"), "--work", W, ok=False)
@@ -233,4 +254,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (9 groups)")
+print("tree_make_check: OK (10 groups)")

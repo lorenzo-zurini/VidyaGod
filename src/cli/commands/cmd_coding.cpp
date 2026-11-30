@@ -259,6 +259,35 @@ std::vector<uint8_t> AllOf(ByteSource &S)
     if (!S.preadAll(B.data(), B.size(), 0)) throw std::runtime_error("a file does not read");
     return B;
 }
+// A byte source as flat memory for the streaming delta matcher, without loading it: a mapped file (or a slice of one,
+// a zip's stored member) where it lies, else spilled once to a scratch file in the work folder (the SSD) and mapped.
+// The scratch file is unlinked as soon as it is mapped; Keep holds what keeps the memory valid.
+struct Flat { const uint8_t *P = nullptr; size_t N = 0; std::shared_ptr<void> Keep; };
+Flat FlatOf(const std::shared_ptr<ByteSource> &S, const std::string &Work, const std::string &Tag)
+{
+    Flat F; F.N = (size_t)S->size();
+    if (auto M = std::dynamic_pointer_cast<MmapByteSource>(S); M && M->p && M->n == S->size()) { F.P = M->p; F.Keep = M; return F; }
+    if (auto Sl = std::dynamic_pointer_cast<SliceByteSource>(S))
+        if (auto M = std::dynamic_pointer_cast<MmapByteSource>(Sl->src); M && M->p && Sl->off + Sl->len <= M->n) { F.P = M->p + Sl->off; F.Keep = M; return F; }
+    const std::string Path = Work + "/.spill-" + Tag;
+    {
+        std::FILE *O = std::fopen(Path.c_str(), "wb");
+        if (!O) throw std::runtime_error("cannot write " + Path);
+        std::vector<uint8_t> B(8u << 20);
+        for (uint64_t At = 0; At < S->size(); At += B.size())
+        {
+            const size_t K = (size_t)std::min<uint64_t>(B.size(), S->size() - At);
+            if (!S->preadAll(B.data(), K, At) || std::fwrite(B.data(), 1, K, O) != K) { std::fclose(O); std::remove(Path.c_str()); throw std::runtime_error("cannot spill a file to " + Path); }
+        }
+        if (std::fclose(O) != 0) { std::remove(Path.c_str()); throw std::runtime_error("cannot write " + Path); }
+    }
+    auto M = std::make_shared<MmapByteSource>();
+    const bool Ok = M->Map(Path);
+    std::remove(Path.c_str());                                         // (mapped: its bytes stay until unmapped)
+    if (!Ok) throw std::runtime_error("cannot map " + Path);
+    F.P = M->p; F.Keep = M;
+    return F;
+}
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // n zero bytes, held as none.
@@ -424,7 +453,7 @@ VG_COMMANDS
         "--bases: a JSON list, in BASE_SOURCES order: {\"cid\", \"kind\": \"view\"|\"zip\"|\"file\"|\"tree\", \"path\", \"content\" (a view's), \"bases\" (a tree's own, as these)}; a zip's or file's "
         "\"bytes\", and a view's \"content\", may be {\"kind\": \"delta\", \"path\": a .vgdelta, \"bases\": [bytes…]}: read through the delta, never rebuilt; "
         "or {\"kind\": \"coded\", \"plugin\": an encoding (or \"vmdesc\" with \"description\": its file, and \"size\"), \"version\", \"record\", \"content\": bytes, \"sides\": [bytes…]}: made again by its plugin as read. "
-        "Each target file is matched whole against every base file (BASE); else against the base file of its own path, of its path below its first folder, or of its name "
+        "Each target file is matched whole against every base file (BASE); else against the base file of its own path, of its path below its first folder, or of its name (files over 512 MiB by the streaming matcher, never loaded whole) "
         "(DELTA: the copy runs the delta matcher finds, the rest added); else ADD. --target: the install, a folder or a STORE zip; or --target-bytes: a JSON file of its bytes (a delta chain, as above). "
         "The tree is verified file by file against the target before it is named. --work: scratch (the SSD).",
         { AsPath(Pos("tree", "the .vgtz to write")), AsPath(Opt("target", "the install: a folder or a STORE zip")), AsPath(Opt("target-bytes", "the install zip's bytes as JSON (a delta over its bases)")), AsPath(Opt("bases", "the bases JSON")),
@@ -540,7 +569,7 @@ VG_COMMANDS
                     if (const auto It = ByHash.find({ E.size, HashOf(*X.bytes) }); It != ByHash.end())
                         for (const auto &[i, k] : It->second)
                             if (SameBytes(*X.bytes, *Bases[i].files[k].second)) { E.op = vgtree::Entry::Same; E.base = i; E.basePath = Bases[i].files[k].first; Done = true; ++NSame; BytesBase += E.size; break; }
-                if (!Done && E.size && E.size <= (512ull << 20))
+                if (!Done && E.size)
                 {   //its counterpart: the base file of its path, else of its path below its first folder (one such), else
                     //of its name (case aside, one such)
                     std::string N = X.path.substr(X.path.rfind('/') == std::string::npos ? 0 : X.path.rfind('/') + 1);
@@ -553,8 +582,51 @@ VG_COMMANDS
                     if (C && !C->empty())
                     {
                         const auto [i, k] = C->front();
-                        auto &Bf = *Bases[i].files[k].second;
-                        if (Bf.size() && Bf.size() <= (512ull << 20))
+                        const auto &BfS = Bases[i].files[k].second;
+                        auto &Bf = *BfS;
+                        //the delta matcher's copy runs kept, its literals new, zero runs zero (Bp, Tp: the base's and
+                        //the target's bytes, flat): true when it is worth it, a tenth or more of the file from its base
+                        const auto FromRuns = [&](const uint8_t *Bp, const uint8_t *Tp, const vgdelta::DeltaByteSource &Ds) {
+                            uint64_t Copied = 0;
+                            for (const auto &R : Ds.flatRuns()) if (R.kind == vgdelta::KIND_COPY) Copied += R.len;
+                            if (Copied * 10 < E.size) return false;
+                            //its pieces first (touching ones of a kind joined), then its new bytes added
+                            struct Run { vgtree::Piece pc; uint64_t at; };
+                            std::vector<Run> Runs;
+                            for (const auto &R : Ds.flatRuns())
+                            {
+                                vgtree::Piece Pc; Pc.len = R.len;
+                                const uint8_t *Src = R.kind == vgdelta::KIND_COPY ? Bp + R.srcOff : Tp + R.targetOff;
+                                if (Zero(Src, (size_t)R.len)) Pc.kind = vgtree::Piece::Zero;
+                                else if (R.kind == vgdelta::KIND_COPY) { Pc.kind = vgtree::Piece::Keep; Pc.off = R.srcOff; }
+                                else Pc.kind = vgtree::Piece::New;
+                                if (!Runs.empty() && Runs.back().pc.kind == Pc.kind && (Pc.kind != vgtree::Piece::Keep || Runs.back().pc.off + Runs.back().pc.len == Pc.off)) Runs.back().pc.len += Pc.len;
+                                else Runs.push_back({ Pc, R.targetOff });
+                            }
+                            const size_t Kept = (size_t)std::count_if(Runs.begin(), Runs.end(), [](const Run &R) { return R.pc.kind == vgtree::Piece::Keep; });
+                            if (!Kept) return false;                       // (its copies all zeros: new)
+                            E.base = i; E.basePath = Bases[i].files[k].first;
+                            if (Runs.size() == 1)
+                            {   //one run of its base file: a range of it
+                                E.op = vgtree::Entry::Range; E.off = Runs[0].pc.off; E.len = Runs[0].pc.len;
+                                BytesBase += E.len; ++NPieces;
+                                return true;
+                            }
+                            E.op = vgtree::Entry::Pieces;
+                            uint64_t Mine = 0, Off0 = 0; bool Started = false;
+                            for (const Run &R : Runs)
+                            {
+                                if (R.pc.kind == vgtree::Piece::Keep) BytesBase += R.pc.len;
+                                if (R.pc.kind == vgtree::Piece::New) { const uint64_t At = Append(*X.bytes, R.at, R.pc.len); if (!Started) { Off0 = At; Started = true; } Mine += R.pc.len; }
+                                E.pieces.push_back(R.pc);
+                            }
+                            if (Mine) AddsAt[X.path] = { Off0, Mine, false };
+                            ++NPieces;
+                            return true;
+                        };
+                        //(the in-memory matcher's limit: VIDYAGOD_TREE_BIG_MIB, for tests that cannot make 512 MiB files)
+                        static const uint64_t Cap = [] { const char *V = std::getenv("VIDYAGOD_TREE_BIG_MIB"); const long M = V ? std::atol(V) : 0; return (uint64_t)(M > 0 ? M : 512) << 20; }();
+                        if (Bf.size() && Bf.size() <= Cap && E.size <= Cap)
                         {
                             const auto Bb = AllOf(Bf), Tb = AllOf(*X.bytes);
                             //a text file: a real patch, when one rebuilds it exactly
@@ -565,49 +637,29 @@ VG_COMMANDS
                                 Patches[X.path] = std::move(Pt); Done = true; ++NPatch;
                             }
                             else
-                            {   //binary: the delta matcher's copy runs kept, its literals new, zero runs zero
+                            {
                                 const auto Dl = vgdelta::GenerateDelta(Bb.data(), Bb.size(), Tb.data(), Tb.size(), vgdelta::DEFAULT_BLOCK, Work);
                                 std::string W;
                                 auto Ds = Dl.empty() ? nullptr : vgdelta::DeltaByteSource::Create(std::make_shared<MemByteSource>(Dl), std::make_shared<MemByteSource>(Bb), W, false);
-                                uint64_t Copied = 0;
-                                if (Ds) for (const auto &R : Ds->flatRuns()) if (R.kind == vgdelta::KIND_COPY) Copied += R.len;
-                                if (Ds && Copied * 10 >= E.size)          // worth it: a tenth or more of it from the base
-                                {
-                                    //its pieces first (touching ones of a kind joined), then its new bytes added
-                                    struct Run { vgtree::Piece pc; uint64_t at; };
-                                    std::vector<Run> Runs;
-                                    for (const auto &R : Ds->flatRuns())
-                                    {
-                                        vgtree::Piece Pc; Pc.len = R.len;
-                                        const uint8_t *Src = R.kind == vgdelta::KIND_COPY ? Bb.data() + R.srcOff : Tb.data() + R.targetOff;
-                                        if (Zero(Src, (size_t)R.len)) Pc.kind = vgtree::Piece::Zero;
-                                        else if (R.kind == vgdelta::KIND_COPY) { Pc.kind = vgtree::Piece::Keep; Pc.off = R.srcOff; }
-                                        else Pc.kind = vgtree::Piece::New;
-                                        if (!Runs.empty() && Runs.back().pc.kind == Pc.kind && (Pc.kind != vgtree::Piece::Keep || Runs.back().pc.off + Runs.back().pc.len == Pc.off)) Runs.back().pc.len += Pc.len;
-                                        else Runs.push_back({ Pc, R.targetOff });
-                                    }
-                                    const size_t Kept = (size_t)std::count_if(Runs.begin(), Runs.end(), [](const Run &R) { return R.pc.kind == vgtree::Piece::Keep; });
-                                    E.base = i; E.basePath = Bases[i].files[k].first;
-                                    if (Runs.size() == 1 && Kept == 1)
-                                    {   //one run of its base file: a range of it
-                                        E.op = vgtree::Entry::Range; E.off = Runs[0].pc.off; E.len = Runs[0].pc.len;
-                                        BytesBase += E.len; Done = true; ++NPieces;
-                                    }
-                                    else if (Kept)
-                                    {
-                                        E.op = vgtree::Entry::Pieces;
-                                        uint64_t Mine = 0, Off0 = 0; bool Started = false;
-                                        for (const Run &R : Runs)
-                                        {
-                                            if (R.pc.kind == vgtree::Piece::Keep) BytesBase += R.pc.len;
-                                            if (R.pc.kind == vgtree::Piece::New) { const uint64_t At = Append(*X.bytes, R.at, R.pc.len); if (!Started) { Off0 = At; Started = true; } Mine += R.pc.len; }
-                                            E.pieces.push_back(R.pc);
-                                        }
-                                        if (Mine) AddsAt[X.path] = { Off0, Mine, false };
-                                        Done = true; ++NPieces;
-                                    }   //nothing kept (its copies all zeros): new
-                                }
+                                if (Ds) Done = FromRuns(Bb.data(), Tb.data(), *Ds);
                             }
+                        }
+                        else if (Bf.size())
+                        {   //over 512 MiB (a game's bulk archive: BioShock 2's 1.8 GB texture files): the streaming matcher, the
+                            //base indexed and the target read once, both flat where they lie or spilled once to the work folder,
+                            //the delta written to a scratch file; never either of them whole in memory
+                            const Flat BF = FlatOf(BfS, Work, "base"), TF = FlatOf(X.bytes, Work, "target");
+                            const std::string DP = Work + "/.big.vgdelta";
+                            std::string W;
+                            if (vgdelta::GenerateDeltaToFile(BF.P, BF.N, TF.P, TF.N, DP, W, vgdelta::DEFAULT_BLOCK, Work))
+                            {
+                                auto DM = std::make_shared<MmapByteSource>();
+                                const bool Mapped = DM->Map(DP);
+                                std::remove(DP.c_str());
+                                auto Ds = Mapped ? vgdelta::DeltaByteSource::Create(DM, BfS, W, false) : nullptr;
+                                if (Ds) Done = FromRuns(BF.P, TF.P, *Ds);
+                            }
+                            else std::fprintf(stderr, "tree make: %s over %s: no delta (%s): stored new\n", X.path.c_str(), Bases[i].files[k].first.c_str(), W.c_str());
                         }
                     }
                 }
