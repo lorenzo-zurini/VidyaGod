@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <array>
+#include <unordered_map>
 #include <set>
 #include <cstdio>
 #include <cstdlib>
@@ -258,6 +260,29 @@ std::vector<uint8_t> AllOf(ByteSource &S)
     std::vector<uint8_t> B((size_t)S.size());
     if (!S.preadAll(B.data(), B.size(), 0)) throw std::runtime_error("a file does not read");
     return B;
+}
+// Content-defined chunks of a file (a gear rolling hash: cut where the hash's low 12 bits are zero, every chunk 1 to
+// 16 KiB, about 4 KiB on average), each as (64-bit hash of its bytes, its length): data moved inside or between files
+// cuts at the same places, so a chunk found in two files is the same bytes, wherever they sit.
+std::vector<std::pair<uint64_t, uint32_t>> ChunksOf(ByteSource &S)
+{
+    static const auto Gear = [] { std::array<uint64_t, 256> G{}; uint64_t X = 0x9E3779B97F4A7C15ull; for (auto &g : G) { X ^= X << 13; X ^= X >> 7; X ^= X << 17; g = X; } return G; }();
+    std::vector<std::pair<uint64_t, uint32_t>> Out;
+    std::vector<uint8_t> B(8u << 20);
+    uint64_t H = 0, Fh = 1469598103934665603ull; uint32_t Len = 0;
+    for (uint64_t At = 0; At < S.size(); At += B.size())
+    {
+        const size_t N = (size_t)std::min<uint64_t>(B.size(), S.size() - At);
+        if (!S.preadAll(B.data(), N, At)) throw std::runtime_error("a file does not read");
+        for (size_t i = 0; i < N; ++i)
+        {
+            const uint8_t c = B[i];
+            H = (H << 1) + Gear[c]; Fh = (Fh ^ c) * 1099511628211ull; ++Len;
+            if ((Len >= 1024 && (H & 0xFFF) == 0) || Len >= 16384) { Out.push_back({ Fh ^ Len, Len }); H = 0; Fh = 1469598103934665603ull; Len = 0; }
+        }
+    }
+    if (Len) Out.push_back({ Fh ^ Len, Len });
+    return Out;
 }
 // A byte source as flat memory for the streaming delta matcher, without loading it: a mapped file (or a slice of one,
 // a zip's stored member) where it lies, else spilled once to a scratch file in the work folder (the SSD) and mapped.
@@ -714,6 +739,93 @@ VG_COMMANDS
                         {"bytes_from_bases", BytesBase}, {"bytes_added", BytesAdded}, {"tree_bytes", std::filesystem::file_size(Out)},
                         {"base_bytes_scanned", BaseBytes}, {"seconds", Now() - T0}, {"verified", true}};
         }, {} });
+    Command::Register({
+        "tree similar", "for each target file, the base files whose content it is made of (renamed, split, merged): what to zpatch it over",
+        "Every base file (--bases, as tree make's) and every target file (--target: a folder or a STORE zip) is cut into "
+        "content-defined chunks (about 4 KiB); a target file's chunks found in base files say which old files its bytes came "
+        "from, whatever their names. For each target file of at most 64 MiB (a zpatch's limit) that is not a base file's "
+        "bytes already: the base files covering most of it, chosen greedily (the best, then the one covering most of what "
+        "is left), at most --max (4) and 256 MiB together, each adding at least 4 KiB; their CIDs, in the order to join them "
+        "(A+B: a zpatch over several bases), and how much of the file they cover. Writes the plan as JSON.",
+        { AsPath(Pos("plan", "the plan to write (JSON)")), AsPath(Opt("target", "the target: a folder or a STORE zip")), AsPath(Opt("bases", "the bases JSON (as tree make's)")),
+          Opt("max", "at most this many bases per file (default 4)", Type::Int) },
+        { "tree similar mc.plan.json --target 1.20.2.jar --bases prev.json" },
+        { "Cid::OfContent" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const double T0 = Now();
+            const size_t MaxBases = (size_t)std::max<long long>(1, Command::Int(A, "max", 4));
+            const auto BJ = json::parse(Slurp(Command::Str(A, "bases")));
+            if (!BJ.is_array()) throw Command::BadArgs("--bases is a JSON list");
+            //the bases: every file, its chunks indexed (chunk -> the base files holding it)
+            struct Bf { std::string name; std::shared_ptr<ByteSource> bytes; std::string cid; };
+            std::vector<Bf> Bs;
+            std::unordered_map<uint64_t, std::vector<uint32_t>> Index;
+            std::set<std::pair<uint64_t, uint64_t>> Whole;                  // (size, chunk-list hash) of every base file
+            const auto ListHash = [](const std::vector<std::pair<uint64_t, uint32_t>> &C) { uint64_t H = 1469598103934665603ull; for (const auto &[h, n] : C) H = (H ^ h) * 1099511628211ull; return H; };
+            for (const auto &B : BJ)
+                for (auto &[P, F] : LoadTreeBase(B).files)
+                {
+                    if (!F->size()) continue;
+                    const uint32_t I = (uint32_t)Bs.size();
+                    Bs.push_back({ B.value("cid", std::string()) + (P.empty() ? "" : "/" + P), F, std::string() });
+                    const auto C = ChunksOf(*F);
+                    Whole.insert({ F->size(), ListHash(C) });
+                    for (const auto &[h, n] : C) { auto &V = Index[h]; if (V.empty() || V.back() != I) V.push_back(I); }
+                    if (Index.size() > (64u << 20)) throw std::runtime_error("over 64 million distinct chunks in the bases: name fewer bases");
+                }
+            //the targets: a folder's files, or a STORE zip's stored members
+            std::vector<std::pair<std::string, std::shared_ptr<ByteSource>>> Ts;
+            const std::string Tp = Command::Str(A, "target");
+            if (std::filesystem::is_directory(Tp))
+            {
+                for (const auto &E : std::filesystem::recursive_directory_iterator(Tp))
+                    if (E.is_regular_file()) Ts.push_back({ std::filesystem::relative(E.path(), Tp).generic_string(), Map(E.path().string()) });
+            }
+            else
+            {
+                auto Z = Map(Tp);
+                zipscan::WalkCentralDirFull(*Z, [&](const zipscan::CdEntry &E) {
+                    const std::string Pn = CleanMemberName(E.utf8Name);
+                    const uint64_t D = zipscan::LocalDataOffset(*Z, E.lhOffset);
+                    if (!Pn.empty() && E.method == 0 && D != UINT64_MAX && !(E.utf8Name.size() && E.utf8Name.back() == '/') && E.uncompSize)
+                        Ts.push_back({ Pn, std::make_shared<SliceByteSource>(Z, D, E.uncompSize) });
+                    return true; });
+            }
+            std::sort(Ts.begin(), Ts.end(), [](const auto &X, const auto &Y) { return X.first < Y.first; });
+            json Files = json::array();
+            size_t NSame = 0, NBig = 0, NNone = 0;
+            for (const auto &[Path, T] : Ts)
+            {
+                if (T->size() > (64ull << 20)) { ++NBig; continue; }
+                const auto C = ChunksOf(*T);
+                if (Whole.count({ T->size(), ListHash(C) })) { ++NSame; continue; }   // (a base file's bytes already: same)
+                //greedy cover: the base file holding most of what is left, again and again
+                std::vector<bool> Covered(C.size(), false);
+                json Picked = json::array();
+                uint64_t CoveredBytes = 0, Prefix = 0;
+                while (Picked.size() < MaxBases)
+                {
+                    std::unordered_map<uint32_t, uint64_t> Gain;
+                    for (size_t k = 0; k < C.size(); ++k) if (!Covered[k]) if (auto It = Index.find(C[k].first); It != Index.end()) for (uint32_t b : It->second) Gain[b] += C[k].second;
+                    uint32_t Best = 0; uint64_t G = 0;
+                    for (const auto &[b, g] : Gain) if (g > G || (g == G && b < Best)) { Best = b; G = g; }
+                    if (G < 4096 || Prefix + Bs[Best].bytes->size() > (256ull << 20)) break;
+                    for (size_t k = 0; k < C.size(); ++k)
+                        if (!Covered[k]) if (auto It = Index.find(C[k].first); It != Index.end() && std::find(It->second.begin(), It->second.end(), Best) != It->second.end()) Covered[k] = true;
+                    if (Bs[Best].cid.empty()) Bs[Best].cid = CidOfBytes(*Bs[Best].bytes);
+                    Picked.push_back({ {"base", Bs[Best].name}, {"cid", Bs[Best].cid}, {"size", Bs[Best].bytes->size()}, {"covers", G} });
+                    CoveredBytes += G; Prefix += Bs[Best].bytes->size();
+                }
+                if (Picked.empty()) { ++NNone; continue; }
+                Files.push_back({ {"path", Path}, {"size", T->size()}, {"covered", (double)CoveredBytes / (double)T->size()}, {"bases", std::move(Picked)} });
+            }
+            json Out = { {"targets", Ts.size()}, {"same", NSame}, {"over_64_mib", NBig}, {"no_base", NNone}, {"files", Files} };
+            std::ofstream P2(Command::Str(A, "plan"), std::ios::binary | std::ios::trunc);
+            P2 << Out.dump(1);
+            if (!P2) throw std::runtime_error("cannot write " + Command::Str(A, "plan"));
+            return json{ {"targets", Ts.size()}, {"same", NSame}, {"with_bases", Files.size()}, {"no_base", NNone}, {"over_64_mib", NBig}, {"seconds", Now() - T0} };
+        }, {} });
+
     Command::Register({
         "tree pieces", "one file (a disc image) as runs of its bases' files and new bytes: what a gen 10 tree's pieces line holds",
         "For a target that is ONE file (a disc image a delta made, a track of another pressing): its members, listed by the "

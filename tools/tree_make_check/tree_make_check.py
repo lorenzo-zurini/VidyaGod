@@ -232,6 +232,27 @@ runenv("--json", "tree", "make", P("tbig2.vgtz"), "--target-bytes", tbj, "--base
 expect("a bulk file over the limit, a delta's rebuild: pieces over its base", ops(P("tbig2.vgtz")).get("Content/bulk.blk"), "pieces")
 expect("the spill is gone", [n for n in os.listdir(W) if n.startswith(".spill-") or n == ".big.vgdelta"], [])
 
+# ---- 5f. tree similar: which old files a new file's bytes came from, whatever the names (Minecraft's obfuscated
+# classes renamed between versions; a file split, renamed, merged): a renamed, edited file maps to its old file; a
+# file merged from two maps to both, the bigger part first; a renamed but identical file is "same"; a new file to none
+import random as _r
+_g = _r.Random(11)
+ca = bytes(_g.getrandbits(8) for _ in range(120000)); cb = bytes(_g.getrandbits(8) for _ in range(90000)); cc = bytes(_g.getrandbits(8) for _ in range(50000))
+zip_store(P("simbase.zip"), [("a/Foo.class", ca), ("b/Bar.class", cb), ("c/Same.class", cc)])
+zip_store(P("simtarget.zip"), [
+    ("x/q.class", ca[:60000] + b"edited" * 50 + ca[60300:]),        # Foo, renamed and edited
+    ("y/m.class", cb[10000:80000] + ca[20000:50000]),                # merged: most of Bar, then part of Foo
+    ("z/r.class", cc),                                              # Same, renamed only
+    ("n/new.class", bytes(_g.getrandbits(8) for _ in range(40000))), # new
+])
+run("--json", "tree", "similar", P("sim.plan.json"), "--target", P("simtarget.zip"), "--bases", jsonfile("bsim.json", [{"cid": "bafysim", "kind": "zip", "path": P("simbase.zip")}]))
+sp = json.load(open(P("sim.plan.json"))) if os.path.exists(P("sim.plan.json")) else {}
+bypath = {f["path"]: [b["base"].split("/", 1)[1] for b in f["bases"]] for f in sp.get("files", [])}
+expect("tree similar: a renamed, edited file over its old file", bypath.get("x/q.class"), ["a/Foo.class"])
+expect("tree similar: a file merged from two over both, the bigger part first", bypath.get("y/m.class"), ["b/Bar.class", "a/Foo.class"])
+expect("tree similar: a renamed identical file is the same", (sp.get("same"), "z/r.class" in bypath), (1, False))
+expect("tree similar: a new file over nothing", (sp.get("no_base"), "n/new.class" in bypath), (1, False))
+
 # ---- 6. refusals
 jsonfile("notlist.json", {"kind": "zip"})
 run("--json", "tree", "make", P("x.vgtz"), "--target", T, "--bases", P("notlist.json"), "--work", W, ok=False)
@@ -254,4 +275,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (10 groups)")
+print("tree_make_check: OK (11 groups)")

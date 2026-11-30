@@ -328,6 +328,26 @@ TEST(cidcache_a_zpatch_line_makes_its_file_over_its_base)
                   {"files", json::array({ json::array({ "new.bin", Target.size(), CT }) })} } })} };
       std::string Err; Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
       CHECK(ReadAll(S, "G/new.bin") == Target); }
+    //a file merged from two others (and renamed): a zpatch over both joined in order (A+B), its bases with it (Deps)
+    { const std::string A = Base.substr(0, 30000), Bb = Base.substr(30000);
+      Put(D / "a.bin", A); Put(D / "b.bin", Bb);
+      const std::string Merged = Bb.substr(0, 9000) + "glue" + A.substr(1000, 15000);
+      const std::string AB = A + Bb;
+      ZSTD_CCtx *C2 = ZSTD_createCCtx();
+      ZSTD_CCtx_setParameter(C2, ZSTD_c_compressionLevel, 19);
+      ZSTD_CCtx_refPrefix(C2, AB.data(), AB.size());
+      std::string P2(ZSTD_compressBound(Merged.size()), '\0');
+      P2.resize(ZSTD_compress2(C2, P2.data(), P2.size(), Merged.data(), Merged.size()));
+      ZSTD_freeCCtx(C2);
+      const std::string CA = CidOf(A), CBb = CidOf(Bb), CM = CidOf(Merged);
+      StoreZip(D / "m.vgtz", { {"TREE.txt", "VGTREE 2\nzpatch\tmerged.bin\t" + std::to_string(Merged.size()) + "\t" + CM + "\t" + CA + "+" + CBb + "\tpatch/m.zst\n"}, {"patch/m.zst", P2} });
+      const auto FM = CidCache::Folder(D, Cache);
+      const auto Im = std::find_if(FM.begin(), FM.end(), [&](const CidCache::Produced &X) { return X.Cid == CM; });
+      CHECK(Im != FM.end() && Im->Recipe["srcs"] == json::array({ CA, CBb }) && !Im->Recipe.contains("src") && Im->State == 1);
+      std::set<std::string> M2;
+      const nlohmann::json R2 = CidCache::Recipes({ D }, { CM }, Cache, M2);
+      CHECK(M2.empty()); CHECK(R2.contains(CA)); CHECK(R2.contains(CBb));
+      fs::remove(D / "m.vgtz"); }
     //a zpatch line over 64 MiB refuses its tree
     StoreZip(D / "z.vgtz", { {"TREE.txt", "VGTREE 2\nzpatch\tnew.bin\t67108865\t" + CT + "\t" + CB + "\tpatch/n.zst\n"}, {"patch/n.zst", P} });
     const auto F2 = CidCache::Folder(D, Cache);

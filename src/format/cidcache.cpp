@@ -210,9 +210,13 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
         }
         else if (F[0] == "zpatch")                                       // one zstd frame over its base as prefix (--patch-from)
         {
-            if (F.size() != 6) return Bad("zpatch <base CID> <patch member>");
+            if (F.size() != 6) return Bad("zpatch <base CID>[+<base CID>…] <patch member>");
             if (Size > (64ull << 20)) return Bad("a zpatch file is at most 64 MiB");
-            R["kind"] = "zpatch"; R["file"] = Name; R["src"] = F[4]; R["member"] = F[5];
+            R["kind"] = "zpatch"; R["file"] = Name; R["member"] = F[5];
+            //its base: one file, or several joined in order (a file merged from parts of others, renamed)
+            const auto Bs = Split(F[4], "+");
+            for (const auto &X : Bs) if (X.empty()) return Bad("an empty base among what a zpatch joins");
+            if (Bs.size() == 1) R["src"] = F[4]; else R["srcs"] = Bs;
         }
         else if (F[0] == "coded")
         {
@@ -323,7 +327,7 @@ std::vector<std::string> Deps(const json &R)
     std::vector<std::string> O;
     const std::string K = R.value("kind", std::string());
     if ((K == "zipmember" || K == "range" || K == "patch" || K == "zpatch" || K == "coded" || K == "view") && R.contains("src") && R["src"].is_string()) O.push_back(R["src"].get<std::string>());
-    if (K == "view" && R.contains("srcs")) for (const auto &S : R["srcs"]) if (S.is_string()) O.push_back(S.get<std::string>());
+    if ((K == "view" || K == "zpatch") && R.contains("srcs")) for (const auto &S : R["srcs"]) if (S.is_string()) O.push_back(S.get<std::string>());
     if ((K == "coded" || K == "view") && R.contains("sides")) for (const auto &S : R["sides"]) if (S.is_string()) O.push_back(S.get<std::string>());
     if (K == "pieces" && R.contains("pieces"))
         for (const auto &P : R["pieces"]) if (P.is_array() && P.size() == 3 && P[0].is_string()) O.push_back(P[0].get<std::string>());
