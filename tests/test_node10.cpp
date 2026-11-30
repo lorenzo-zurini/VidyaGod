@@ -64,6 +64,28 @@ TEST(node10_a_node_is_refused_what_25_does_not_allow)
     CHECK(!Node10::Unescape("50%", U));
 }
 
+//A node taken at several places (F.E.A.R.'s SecuROMLoader into FEARXP and FEARXP2; dgVoodoo's Glide.dll into two
+//folders): a TAKE value may be a list of places, each lowered to its own NODE layer in the list's order. A TAKE is
+//keyed by CID, so before this the second place silently overwrote the first. Teeth: lower only the first place; merge
+//the two places into one layer; accept a list of one or the same place twice.
+TEST(node10_a_take_placed_at_several_places_lowers_once_per_place)
+{
+    CHECK(Node10::Check(json::parse(R"J({"TAKE":{"bafyX":["FILES/%GameDir%/A","FILES/%GameDir%/B"]}})J")).empty());
+    CHECK(Node10::Check(json::parse(R"J({"TAKE":{"bafyX/FILES/d.dll":["FILES/%GameDir%/d.dll",{"WHEN":"%n%==1","AT":"FILES/%GameDir%/N/d.dll"}]}})J")).empty());
+    CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":["FILES/%GameDir%/A"]}})J")).empty());                          // one: written as itself
+    CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":["FILES/%GameDir%/A","FILES/%GameDir%/A"]}})J")).empty());     // the same place twice
+    CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":["FILES/%GameDir%/A",3]}})J")).empty());
+    std::string Err;
+    const json W = Node10::Lower(json::parse(R"J({"LABEL":"w","TAKE":{"bafyX":["FILES/%GameDir%/A","FILES/%GameDir%/B"]}})J"), "w.json", Err);
+    CHECK(Err.empty());
+    CHECK_EQ(W["LAYERS"][0], json::parse(R"J({"NODE":"bafyX","TARGET":"FILES/%GameDir%/A"})J"));
+    CHECK_EQ(W["LAYERS"][1], json::parse(R"J({"NODE":"bafyX","TARGET":"FILES/%GameDir%/B"})J"));
+    const json F = Node10::Lower(json::parse(R"J({"LABEL":"f","TAKE":{"bafyD/FILES/Glide.dll":["FILES/%GameDir%/Glide.dll","FILES/%GameDir%/Nitro Pack/Glide.dll"],"bafyD/FILES/dgVoodoo.conf":"FILES/%GameDir%/dgVoodoo.conf"}})J"), "f.json", Err);
+    CHECK(Err.empty());
+    CHECK_EQ(F["LAYERS"][0], json::parse(R"J({"NODE":"bafyD","TAKE":[["FILES/Glide.dll","FILES/%GameDir%/Glide.dll"]]})J"));
+    CHECK_EQ(F["LAYERS"][1], json::parse(R"J({"NODE":"bafyD","TAKE":[["FILES/Glide.dll","FILES/%GameDir%/Nitro Pack/Glide.dll"],["FILES/dgVoodoo.conf","FILES/%GameDir%/dgVoodoo.conf"]]})J"));
+}
+
 //A node lowers to gen 9 layers in 25.1's order of application: its INTO, its TAKE runs (as NODE layers, a taken file
 //kept at its path or placed), its removals (of what its parents gave), its files by folder (CIDS naming the node's own
 //file), its edits in written order (a file written whole by its edits is not removed first), its facts, then each WHEN

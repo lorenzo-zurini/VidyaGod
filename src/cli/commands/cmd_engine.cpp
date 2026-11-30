@@ -39,9 +39,16 @@ std::map<std::string, std::string> Pairs(const json &A, const char *Key)
 {
     std::map<std::string, std::string> Out;
     if (!A.contains(Key)) return Out;
-    if (A[Key].is_object())
+    json Obj = A[Key];
+    //a JSON object written on the command line ({"name": value, …}): a value may then hold commas (VCMI's resolutions)
+    if (Obj.is_string() && !Obj.get<std::string>().empty() && Obj.get<std::string>().front() == '{')
     {
-        for (const auto &[K, V] : A[Key].items()) Out[K] = V.is_string() ? V.get<std::string>() : V.dump();
+        Obj = json::parse(Obj.get<std::string>(), nullptr, false);
+        if (!Obj.is_object()) throw Command::BadArgs(std::string("--") + Key + " starting with '{' is a JSON object of names to values");
+    }
+    if (Obj.is_object())
+    {
+        for (const auto &[K, V] : Obj.items()) Out[K] = V.is_string() ? V.get<std::string>() : V.dump();
         return Out;
     }
     for (const std::string &KV : List(A, Key))

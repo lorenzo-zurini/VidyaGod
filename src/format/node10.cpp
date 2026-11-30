@@ -152,6 +152,19 @@ std::string CheckTake(const ordered_json &T, const std::string &Where)
             }
         }
         if (V.is_boolean()) { if (!V.get<bool>()) return Where + "TAKE '" + K + "': leaving out under a broader take (false) is not built yet"; continue; }
+        if (V.is_array())                                                  // placed at several places: each a place, or {WHEN, AT}
+        {
+            if (V.size() < 2) return Where + "TAKE '" + K + "': a list of places has two or more (one is written as itself)";
+            for (const auto &E : V)
+            {
+                if (!E.is_string() && !E.is_object()) return Where + "TAKE '" + K + "': a list holds places or {WHEN, AT}";
+                ordered_json One = ordered_json::object(); One[K] = E;
+                if (const std::string Why = CheckTake(One, Where); !Why.empty()) return Why;
+            }
+            for (size_t I = 0; I < V.size(); ++I) for (size_t J = I + 1; J < V.size(); ++J)
+                if (V[I] == V[J]) return Where + "TAKE '" + K + "': the same place twice";
+            continue;
+        }
         if (V.is_string())
         {
             const std::string A = V.get<std::string>();
@@ -169,7 +182,7 @@ std::string CheckTake(const ordered_json &T, const std::string &Where)
             if (!V.contains("WHEN")) return Where + "TAKE '" + K + "': an entry object takes it WHEN a condition holds";
             continue;
         }
-        return Where + "TAKE '" + K + "': true, an address, or {WHEN, AT}";
+        return Where + "TAKE '" + K + "': true, a place, {WHEN, AT}, or a list of places";
     }
     return std::string();
 }
@@ -237,9 +250,18 @@ bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, cons
             Out.push_back(std::move(L));
             Open = false; CurTake = ordered_json::array(); Whole = false; Target.clear(); CurWhen.clear();
         };
+        //a list of places: the same take once per place, each its own NODE layer (in the list's order)
+        std::vector<std::pair<std::string, const ordered_json *>> Entries; std::vector<bool> Fresh;
         for (const auto &[K, V] : Take->items())
         {
+            if (V.is_array()) { bool First = true; for (const auto &E : V) { Entries.push_back({ K, &E }); Fresh.push_back(!First); First = false; } }
+            else { Entries.push_back({ K, &V }); Fresh.push_back(false); }
+        }
+        for (size_t Ei = 0; Ei < Entries.size(); ++Ei)
+        {
+            const std::string &K = Entries[Ei].first; const ordered_json &V = *Entries[Ei].second;
             if (K == ".") continue;
+            if (Fresh[Ei]) Flush();
             const size_t S = K.find('/');
             const std::string C = K.substr(0, S);
             const std::string Addr = S == std::string::npos ? std::string() : K.substr(S + 1);
