@@ -250,16 +250,22 @@ TEST(cidcache_a_member_that_is_its_whole_opened_file_is_no_recipe_of_it)
     const auto F2 = CidCache::Folder(D, Cache);
     CHECK(Has(F2, CA, "range"));
     //an older build's records: the view's self range kept, and the open that failed over it. Both mended by this build
-    fs::path CF; for (const auto &E : fs::directory_iterator(Cache)) if (E.path().extension() == ".json") CF = E.path();
+    fs::path CF; json C;                                                     // (the folder's record, not checked.json)
+    for (const auto &E : fs::recursive_directory_iterator(Cache))
+        if (E.is_regular_file() && E.path().extension() == ".json")
+        { json J = json::parse(std::ifstream(E.path(), std::ios::binary), nullptr, false); if (J.is_object() && J.contains("files")) { CF = E.path(); C = std::move(J); } }
     CHECK(!CF.empty());
-    json C = json::parse(std::ifstream(CF, std::ios::binary), nullptr, false);
-    CHECK(C.is_object() && C.contains("files"));
+    size_t Edited = 0;
     C["judge"] = "an older build";
     for (auto &[K, Rec] : C["files"].items())
     {
-        if (K.find(" W ") != std::string::npos) Rec["produced"].push_back(json::array({ CDisc, { {"kind", "range"}, {"size", Disc.size()}, {"src", CDisc}, {"a", 0}, {"b", Disc.size()} }, 1 }));
-        if (K.find(" TOY ") != std::string::npos) { Rec["produced"] = json::array(); Rec["error"] = "the recipes of " + CDisc + " go round in a ring"; Rec["judge"] = "an older build"; }
+        if (K.rfind("\x01open ", 0) != 0) continue;
+        //(both opens are vmdesc 1: the toy view's record is the one that makes the toy's files)
+        const bool Toy = Rec.contains("produced") && std::any_of(Rec["produced"].begin(), Rec["produced"].end(), [&](const json &X) { return X[0] == CA; });
+        if (!Toy) { Rec["produced"].push_back(json::array({ CDisc, { {"kind", "range"}, {"size", Disc.size()}, {"src", CDisc}, {"a", 0}, {"b", Disc.size()} }, 1 })); ++Edited; }
+        else { Rec["produced"] = json::array(); Rec["error"] = "the recipes of " + CDisc + " go round in a ring"; Rec["judge"] = "an older build"; ++Edited; }
     }
+    CHECK_EQ(Edited, size_t(2));
     Put(CF, C.dump());
     const auto F3 = CidCache::Folder(D, Cache);
     CHECK(Has(F3, CA, "range"));
