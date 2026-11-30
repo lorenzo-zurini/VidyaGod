@@ -34,6 +34,27 @@ std::string ReadText(const std::string &P)
     if (!F) throw Command::BadArgs("cannot read " + P);
     return std::string((std::istreambuf_iterator<char>(F)), std::istreambuf_iterator<char>());
 }
+
+//--sides a,b: the files a plugin reads beside its container, in its order
+std::vector<std::shared_ptr<ByteSource>> SideFiles(const json &A)
+{
+    std::vector<std::shared_ptr<ByteSource>> Sides;
+    if (!A.contains("sides")) return Sides;
+    for (std::string Rest = Command::Str(A, "sides"); !Rest.empty();)
+    {
+        const size_t C = Rest.find(',');
+        const std::string S = Rest.substr(0, C);
+        Rest = C == std::string::npos ? std::string() : Rest.substr(C + 1);
+        if (S.empty()) continue;
+        HostIO::Fd Sd = HostIO::Open(S, O_RDONLY);
+        if (Sd < 0) throw Command::BadArgs("cannot read " + S);
+        HostIO::Stat Ss; HostIO::Fstat(Sd, Ss);
+        Sides.push_back(std::make_shared<FdByteSource>(Sd, Ss.size, true));
+    }
+    return Sides;
+}
+
+int ReadSide(void *C, uint64_t At, void *B, size_t N) { return static_cast<ByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; }
 }
 
 VG_COMMANDS
@@ -138,19 +159,7 @@ VG_COMMANDS
                     FdByteSource F(Fd, St.size, true);
                     vg_reader R{ &F, F.size(), [](void *C, uint64_t At, void *B, size_t N) { return static_cast<ByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; } };
                     X["recognises"] = (*P)->recognise(&R) == 1;
-                    std::vector<std::shared_ptr<ByteSource>> Sides;
-                    if (A.contains("sides"))
-                        for (std::string Rest = Command::Str(A, "sides"); !Rest.empty();)
-                        {
-                            const size_t C = Rest.find(',');
-                            const std::string S = Rest.substr(0, C);
-                            Rest = C == std::string::npos ? std::string() : Rest.substr(C + 1);
-                            if (S.empty()) continue;
-                            HostIO::Fd Sd = HostIO::Open(S, O_RDONLY);
-                            if (Sd < 0) throw Command::BadArgs("cannot read " + S);
-                            HostIO::Stat Ss; HostIO::Fstat(Sd, Ss);
-                            Sides.push_back(std::make_shared<FdByteSource>(Sd, Ss.size, true));
-                        }
+                    const std::vector<std::shared_ptr<ByteSource>> Sides = SideFiles(A);
                     if (X["recognises"].get<bool>() && Sides.size() != (*P)->nsides)
                         X["error"] = std::string((*P)->name) + " reads " + std::to_string((*P)->nsides) + " side input(s); --sides gave " + std::to_string(Sides.size());
                     else if (X["recognises"].get<bool>())
@@ -179,13 +188,14 @@ VG_COMMANDS
         "CID>`; the content is stored as other files are (plain, or a line of the tree). Prints the three CIDs and sizes.",
         { Pos("encoding", "the plugin's encoding (CAB, CDSECTOR, ZIP, …)"), AsPath(Pos("container", "the container file")),
           AsPath(Pos("content", "the content to write")), AsPath(Pos("record", "the record to write")),
-          Opt("version", "the plugin version (default 1)", Type::Int) },
-        { "cids code ZIP mod.zip mod.content mod.rec", "cids code CDSECTOR 'Track 1.bin' track1.content track1.rec" },
+          Opt("version", "the plugin version (default 1)", Type::Int), Opt("sides", "its side inputs, comma-separated paths, in the plugin's order") },
+        { "cids code ZIP mod.zip mod.content mod.rec", "cids code CDSECTOR 'Track 1.bin' track1.content track1.rec",
+          "cids code INNO setup-1.bin setup-1.content setup-1.rec --sides setup.exe" },
         { "Cid::OfFile" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const vg_plugin *P = plugins::Find(Command::Str(A, "encoding"), static_cast<uint32_t>(Command::Int(A, "version", 1)));
             if (!P) throw Command::BadArgs("this build has no plugin " + Command::Str(A, "encoding") + " " + std::to_string(Command::Int(A, "version", 1)) + " (`cids plugins` lists them)");
-            if (!P->decode) throw Command::BadArgs(std::string(P->name) + " lists only: its members are ranges of the container, nothing to code");
+            if (!(P->nsides ? P->decode_sides != nullptr : P->decode != nullptr)) throw Command::BadArgs(std::string(P->name) + " lists only: its members are ranges of the container, nothing to code");
             HostIO::Fd Fd = HostIO::Open(Command::Str(A, "container"), O_RDONLY);
             if (Fd < 0) throw Command::BadArgs("cannot read " + Command::Str(A, "container"));
             HostIO::Stat St; HostIO::Fstat(Fd, St);
@@ -198,7 +208,12 @@ VG_COMMANDS
             vg_writer Wc{ &Oc, &Out::W }, Wr{ &Or, &Out::W };
             char E[512] = {};
             const double T0 = Now();
-            const int Rc = P->decode(&R, &Wc, &Wr, E, sizeof E);
+            const std::vector<std::shared_ptr<ByteSource>> Sides = SideFiles(A);
+            if (Sides.size() != P->nsides)
+                throw Command::BadArgs(std::string(P->name) + " reads " + std::to_string(P->nsides) + " side input(s); --sides gave " + std::to_string(Sides.size()));
+            std::vector<vg_reader> Sr;
+            for (const auto &X : Sides) Sr.push_back({ X.get(), X->size(), &ReadSide });
+            const int Rc = P->nsides ? P->decode_sides(&R, Sr.data(), &Wc, &Wr, E, sizeof E) : P->decode(&R, &Wc, &Wr, E, sizeof E);
             Oc.F.close(); Or.F.close();
             std::error_code Ec;
             if (Rc != VG_OK) { fs::remove(CP + ".part", Ec); fs::remove(RP + ".part", Ec); throw std::runtime_error(std::string(P->name) + " refused it: " + E); }   // (a writer's partial output goes)
