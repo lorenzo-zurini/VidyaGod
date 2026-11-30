@@ -828,9 +828,9 @@ VG_COMMANDS
                                 if (In && In.tellg() > 0 && In.tellg() % 12 == 0)
                                 {
                                     std::vector<char> Raw((size_t)In.tellg()); In.seekg(0); In.read(Raw.data(), (std::streamsize)Raw.size());
-                                    std::vector<std::pair<uint64_t, uint32_t>> C(Raw.size() / 12); uint64_t Sum = 0;
-                                    for (size_t k = 0; k < C.size(); ++k) { std::memcpy(&C[k].first, Raw.data() + 12 * k, 8); std::memcpy(&C[k].second, Raw.data() + 12 * k + 8, 4); Sum += C[k].second; }
-                                    if (In && Sum == Bs[I].bytes->size()) { BC[I] = std::move(C); continue; }
+                                    std::vector<std::pair<uint64_t, uint32_t>> C(Raw.size() / 12); uint64_t Sum = 0; bool Empty = false;
+                                    for (size_t k = 0; k < C.size(); ++k) { std::memcpy(&C[k].first, Raw.data() + 12 * k, 8); std::memcpy(&C[k].second, Raw.data() + 12 * k + 8, 4); Sum += C[k].second; Empty |= !C[k].second; }
+                                    if (In && !Empty && Sum == Bs[I].bytes->size()) { BC[I] = std::move(C); continue; }   // (no chunk is empty)
                                 }
                             }
                             BC[I] = ChunksOf(*Bs[I].bytes);
