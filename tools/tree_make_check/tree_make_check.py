@@ -174,6 +174,20 @@ expect("a renamed root: the GAC's file over its own", o.get("wine-mono-8.1.0/gac
 pl = {l.split("\t")[1]: l for l in table(P("tm.vgtz"))}
 expect("a renamed root: matched below the root", "wine-mono-7.4.0/lib/a.dll" in pl.get("wine-mono-8.1.0/lib/a.dll", "") and "gac" not in pl.get("wine-mono-8.1.0/lib/a.dll", ""), True)
 
+# ---- 5c. a coded base (a container made again from its plugin's content and record, as gen 9's disc tracks and
+# cabinets are): a deflated zip coded by ZIP, the target holding that zip, found the same file
+with zipfile.ZipFile(P("coded.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr(zipfile.ZipInfo("a.txt", (1980, 1, 1, 0, 0, 0)), text * 20, zipfile.ZIP_DEFLATED)
+    z.writestr(zipfile.ZipInfo("b.bin", (1980, 1, 1, 0, 0, 0)), big[:60000], zipfile.ZIP_DEFLATED)
+r = run("--json", "cids", "code", "ZIP", P("coded.zip"), P("coded.content"), P("coded.rec"), "--version", "2")
+TC = P("tcoded"); shutil.rmtree(TC, ignore_errors=True); os.makedirs(TC); shutil.copy(P("coded.zip"), os.path.join(TC, "coded.zip"))
+cb = jsonfile("bc.json", [{"cid": "bafycoded", "kind": "file", "bytes": {"kind": "coded", "plugin": "ZIP", "version": 2, "record": P("coded.rec"), "content": P("coded.content")}}])
+run("--json", "tree", "make", P("tc.vgtz"), "--target", TC, "--bases", cb, "--work", W)
+expect("a coded base: its container made again, the same file", ops(P("tc.vgtz")).get("coded.zip"), "same")
+cbad = jsonfile("bcbad.json", [{"cid": "bafycoded", "kind": "file", "bytes": {"kind": "coded", "plugin": "ZIP", "version": 2, "record": P("coded.rec"), "content": P("coded.zip")}}])
+rb = subprocess.run([a.binary, "--json", "tree", "make", P("tcbad.vgtz"), "--target", TC, "--bases", cbad, "--work", W], capture_output=True, text=True, cwd=W)
+if rb.returncode == 0: expect("a record over other content: never the same file", ops(P("tcbad.vgtz")).get("coded.zip") != "same", True)
+
 # ---- 6. refusals
 jsonfile("notlist.json", {"kind": "zip"})
 run("--json", "tree", "make", P("x.vgtz"), "--target", T, "--bases", P("notlist.json"), "--work", W, ok=False)
@@ -196,4 +210,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (7 groups)")
+print("tree_make_check: OK (8 groups)")

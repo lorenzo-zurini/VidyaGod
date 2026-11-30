@@ -17,6 +17,7 @@
 #include "codedcache.h"
 #include "apppaths.h"
 #include "deflatelayer.h"
+#include "pluginsource.h"
 
 #include <chrono>
 #include <cstdio>
@@ -96,7 +97,39 @@ std::shared_ptr<ByteSource> TreeBytes(const json &S)
     if (!S.is_object()) throw Command::BadArgs("bytes are a path or {kind: file|delta, …}");
     const std::string Kind = S.value("kind", std::string()), Path = S.value("path", std::string());
     if (Kind == "file") return Map(Path);
-    if (Kind != "delta") throw Command::BadArgs("bytes of kind '" + Kind + "' (file or delta)");
+    if (Kind == "coded")
+    {   //a container made again from its content and record: by a native plugin, or by a gen 9 description (vmdesc), its
+        //content and side inputs bytes as these (a coded base over a delta, a delta over a coded base)
+        const std::string Plugin = S.value("plugin", std::string("vmdesc")), Rec = S.value("record", std::string());
+        if (Rec.empty() || !S.contains("content")) throw Command::BadArgs("coded bytes name their record and content");
+        auto Content = TreeBytes(S["content"]);
+        std::vector<std::shared_ptr<ByteSource>> Sides;
+        for (const auto &X : S.value("sides", json::array())) Sides.push_back(TreeBytes(X));
+        std::string Err;
+        std::shared_ptr<ByteSource> Out;
+        if (Plugin == "vmdesc")
+        {
+            const std::string DescPath = S.value("description", std::string());
+            if (DescPath.empty()) throw Command::BadArgs("vmdesc coded bytes name their description file");
+            std::ifstream In(DescPath, std::ios::binary);
+            if (!In) throw Command::BadArgs("cannot read " + DescPath);
+            const std::string Text((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+            coding::Description D;
+            if (!coding::Read(Text, D, Err)) throw std::runtime_error("the description " + DescPath + " does not read: " + Err);
+            Out = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), Map(Rec), Content,
+                                                  S.value("size", uint64_t(0)), Err, Sides);
+        }
+        else
+        {
+            const vg_plugin *P = plugins::Find(Plugin, S.value("version", 1u));
+            if (!P) throw Command::BadArgs("this build has no plugin " + Plugin + " " + std::to_string(S.value("version", 1u)));
+            if (Sides.size() != P->nsides) throw Command::BadArgs(Plugin + " reads " + std::to_string(P->nsides) + " side input(s); the bytes name " + std::to_string(Sides.size()));
+            Out = plugins::CodedSource(*P, Content, Map(Rec), Err, Sides);
+        }
+        if (!Out) throw std::runtime_error("the coded bytes over " + Rec + " do not read: " + Err);
+        return Out;
+    }
+    if (Kind != "delta") throw Command::BadArgs("bytes of kind '" + Kind + "' (file, delta or coded)");
     std::vector<std::shared_ptr<ByteSource>> Parts;
     for (const auto &B : S.value("bases", json::array())) Parts.push_back(TreeBytes(B));
     std::shared_ptr<ByteSource> Base = Parts.size() == 1 ? Parts.front() : std::make_shared<ConcatByteSource>(Parts);
@@ -351,7 +384,8 @@ VG_COMMANDS
     Command::Register({
         "tree make", "make a .vgtz: the target install's files read from its bases where they are found, the rest added",
         "--bases: a JSON list, in BASE_SOURCES order: {\"cid\", \"kind\": \"view\"|\"zip\"|\"file\"|\"tree\", \"path\", \"content\" (a view's), \"bases\" (a tree's own, as these)}; a zip's or file's "
-        "\"bytes\", and a view's \"content\", may be {\"kind\": \"delta\", \"path\": a .vgdelta, \"bases\": [bytes…]}: read through the delta, never rebuilt. "
+        "\"bytes\", and a view's \"content\", may be {\"kind\": \"delta\", \"path\": a .vgdelta, \"bases\": [bytes…]}: read through the delta, never rebuilt; "
+        "or {\"kind\": \"coded\", \"plugin\": an encoding (or \"vmdesc\" with \"description\": its file, and \"size\"), \"version\", \"record\", \"content\": bytes, \"sides\": [bytes…]}: made again by its plugin as read. "
         "Each target file is matched whole against every base file (BASE); else against the base file of its own path, of its path below its first folder, or of its name "
         "(DELTA: the copy runs the delta matcher finds, the rest added); else ADD. --target: the install, a folder or a STORE zip; or --target-bytes: a JSON file of its bytes (a delta chain, as above). "
         "The tree is verified file by file against the target before it is named. --work: scratch (the SSD).",
