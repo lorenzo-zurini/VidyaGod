@@ -254,13 +254,14 @@ expect("tree similar: a renamed identical file is the same", (sp.get("same"), "z
 expect("tree similar: a new file over nothing", (sp.get("no_base"), "n/new.class" in bypath), (1, False))
 
 # ---- 5g. tree similar --pieces: a file over 64 MiB (no zpatch can hold it) made of parts of two old files and new
-# bytes is skipped without --pieces, listed with it (not zpatchable), and its pieces over the bases (each run of ONE base,
+# bytes (the tail of one running straight into the head of the other) is skipped without --pieces, listed with it (not zpatchable), and its pieces over the bases (each run of ONE base,
 # split where the joined bases meet) with its new bytes rebuild it exactly, checked here independently of the binary
 _h = _r.Random(23)
-ba = _h.randbytes(40 << 20); bb = _h.randbytes(30 << 20); fresh = _h.randbytes(1 << 20)
+ba = _h.randbytes(50 << 20); bb = _h.randbytes(40 << 20); fresh = _h.randbytes(1 << 20)
 zip_store(P("bigbase.zip"), [("old/A.pak", ba), ("old/B.pak", bb)])
 os.makedirs(P("bigtarget/new"), exist_ok=True)
-bigt = bb[5 << 20:] + ba + fresh + bytes(1 << 20)
+bigt = ba[10 << 20:] + bb[:24 << 20] + fresh + bytes(1 << 20)     # (A's tail runs straight into B's head: one copy run
+                                                                   # of the joined bases crosses from A into B)
 write(P("bigtarget/new/joined.pak"), bigt)
 bbj = jsonfile("bbig.json", [{"cid": "bafybig", "kind": "zip", "path": P("bigbase.zip")}])
 run("--json", "tree", "similar", P("big0.plan.json"), "--target", P("bigtarget"), "--bases", bbj)
