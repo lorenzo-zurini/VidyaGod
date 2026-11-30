@@ -31,7 +31,7 @@ namespace CidCache
 namespace
 {
 
-constexpr int kVersion = 2;
+constexpr int kVersion = 3;   // (3: open lines keep their plugin, version and side inputs)
 //a tree comes from a peer (26.3)
 constexpr size_t kMaxLines = 1u << 22, kMaxPieces = 1u << 24, kMaxAddress = 4096;
 constexpr uint64_t kMaxTable = 256ull << 20;
@@ -100,7 +100,7 @@ bool Range(const std::string &S, uint64_t &A, uint64_t &B)
 }
 
 //an `open` line: a file's CID and what reads it, a VIEW description (vmdesc 1) or a native plugin
-struct Open { std::string Cid, Plugin; uint32_t Version = 0; std::string Desc; };
+struct Open { std::string Cid, Plugin; uint32_t Version = 0; std::string Desc; std::vector<std::string> Sides; };
 using Opens = std::vector<Open>;
 
 //A VGTREE 2 table (26.2): what each line makes, and how. Name: the tree's file name in its folder. Within 26.3's limits;
@@ -129,9 +129,13 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
             Encs[F[1]] = std::move(E);
             continue;
         }
-        if (F[0] == "open")                                              // a plain file read through a plugin (its members: Folder)
+        if (F[0] == "open")                                              // a file read through a plugin (its members: Folder)
         {
-            if (F.size() != 3 || F[1].empty()) return Bad("open <CID> <ENC>");
+            if (F.size() != 3 || F[1].empty()) return Bad("open <CID>[,<side CID>…] <ENC>");
+            auto Ins = Split(F[1], ",");
+            const std::string Opened = Ins[0];
+            std::vector<std::string> SideCids(Ins.begin() + 1, Ins.end());
+            for (const auto &X : SideCids) if (X.empty()) return Bad("an empty side input");
             const auto E = Encs.find(F[2]);
             if (E == Encs.end()) return Bad("an encoding not declared: " + F[2]);
             if (E->second.Plugin == "vmdesc")
@@ -139,9 +143,14 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
                 if (E->second.Version != 1) { LogWarn("CidCache::Folder", Name + ": an open line by vmdesc " + std::to_string(E->second.Version) + ", which this build does not have"); continue; }
                 std::string D;
                 if (!ReadMember(Z, E->second.Desc, D)) return Bad("its description does not read");
-                Op.push_back({ F[1], "vmdesc", 1, std::move(D) });
+                if (!SideCids.empty()) return Bad("a VIEW description's open line names no side inputs");
+                Op.push_back({ Opened, "vmdesc", 1, std::move(D), {} });
             }
-            else if (plugins::Find(E->second.Plugin, E->second.Version)) Op.push_back({ F[1], E->second.Plugin, E->second.Version, std::string() });
+            else if (const vg_plugin *Pl = plugins::Find(E->second.Plugin, E->second.Version))
+            {
+                if (SideCids.size() != Pl->nsides) return Bad(E->second.Plugin + " reads " + std::to_string(Pl->nsides) + " side input(s), the line names " + std::to_string(SideCids.size()));
+                Op.push_back({ Opened, E->second.Plugin, E->second.Version, std::string(), SideCids });
+            }
             else LogWarn("CidCache::Folder", Name + ": an open line by plugin " + E->second.Plugin + " " + std::to_string(E->second.Version) + ", which this build does not have");
             continue;
         }
@@ -404,7 +413,7 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
         std::vector<Produced> O;
         for (const auto &[N, Rec] : Files.items())
             if (Rec.contains("produced")) for (const auto &X : Rec["produced"])
-                if (X.is_array() && X.size() == 3 && X[0].is_string() && X[2].get<int>() >= 0) O.push_back({ X[0].get<std::string>(), X[1], X[2].get<int>() });
+                if (X.is_array() && X.size() == 3 && X[0].is_string() && X[1].is_object() && X[2].is_number_integer() && X[2].get<int>() >= 0) O.push_back({ X[0].get<std::string>(), X[1], X[2].get<int>() });
         return O;
     };
     std::error_code Ec;
@@ -441,7 +450,7 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
             if (!Produce(P, Pr, Op, Why)) { Rec["error"] = Why; LogWarn("CidCache::Folder", P.string() + ": " + Why); }
             json Ps = json::array(); for (auto &X : Pr) Ps.push_back(json::array({ X.Cid, std::move(X.Recipe), X.State }));
             Rec["produced"] = std::move(Ps);
-            if (!Op.empty()) { json O = json::array(); for (auto &X : Op) O.push_back(json::array({ X.Cid, X.Plugin, X.Version, X.Desc })); Rec["opens"] = std::move(O); }
+            if (!Op.empty()) { json O = json::array(); for (auto &X : Op) O.push_back(json::array({ X.Cid, X.Plugin, X.Version, X.Desc, X.Sides })); Rec["opens"] = std::move(O); }
             const double Sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
             if (Sec > 5) LogOut("CidCache::Folder", "hashed " + P.string() + " in " + std::to_string(static_cast<int>(Sec)) + " s");
         }
@@ -456,13 +465,15 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
         for (const auto &[N, Rec] : Files.items()) if (Rec.contains("produced")) for (const auto &X : Rec["produced"])
             if (X[1].value("kind", std::string()) == "plain") PlainName.emplace(X[0].get<std::string>(), X[1].value("file", std::string()));
         Opens Want;
-        for (const auto &[N, Rec] : Files.items()) if (Rec.contains("opens")) for (const auto &O : Rec["opens"])
-            Want.push_back({ O[0].get<std::string>(), O[1].get<std::string>(), O[2].get<uint32_t>(), O[3].get<std::string>() });
+        for (const auto &[N, Rec] : Files.items()) if (Rec.contains("opens") && Rec["opens"].is_array()) for (const auto &O : Rec["opens"])
+            if (O.is_array() && O.size() == 5 && O[0].is_string() && O[1].is_string() && O[2].is_number_unsigned() && O[3].is_string() && O[4].is_array())
+                Want.push_back({ O[0].get<std::string>(), O[1].get<std::string>(), O[2].get<uint32_t>(), O[3].get<std::string>(), O[4].get<std::vector<std::string>>() });
         std::unique_ptr<cidstore::Store> Made;                           // the folder's recipes, for an opened file no plain file holds
         for (const Open &Op : Want)
         {
             const std::string &C = Op.Cid;
-            const std::string Key = "\x01open " + C + " " + Op.Plugin + " " + std::to_string(Op.Version) + " " + Hex(Cid::Sha256(Op.Desc)).substr(0, 16);
+            std::string SideKey; for (const auto &X : Op.Sides) SideKey += "," + X;
+            const std::string Key = "\x01open " + C + SideKey + " " + Op.Plugin + " " + std::to_string(Op.Version) + " " + Hex(Cid::Sha256(Op.Desc)).substr(0, 16);
             const auto Pn = PlainName.find(C);
             const json Of = Pn != PlainName.end() ? json::array({ Pn->second, Files[Pn->second].value("stamp", json()) }) : json(C);
             json Rec;
@@ -470,20 +481,23 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
             Changed = true;
             Rec = { {"of", Of} };
             std::string Why;
-            std::shared_ptr<ByteSource> Src;
-            if (Pn != PlainName.end()) Src = OpenSource(Package / Pn->second, Why);
-            else
-            {
+            //a file the folder holds: its plain file, else made from the folder's recipes (and checked to be its bytes)
+            const auto Bytes = [&](const std::string &Want2, std::string &W) -> std::shared_ptr<ByteSource> {
+                if (const auto It = PlainName.find(Want2); It != PlainName.end()) return OpenSource(Package / It->second, W);
                 if (!Made)
                 {
                     std::map<std::string, cidstore::Recipe> Rs;
-                    for (const auto &[N, R0] : Files.items()) if (R0.contains("produced")) for (const auto &X : R0["produced"])
-                        if (X[2].get<int>() >= 0) { cidstore::Recipe Y; std::string W; if (cidstore::ParseRecipe(Absolute(X[1], Package), Y, W)) Rs.emplace(X[0].get<std::string>(), std::move(Y)); }
+                    for (const auto &[N, R0] : Files.items()) if (R0.contains("produced") && R0["produced"].is_array()) for (const auto &X : R0["produced"])
+                        if (X.is_array() && X.size() == 3 && X[2].is_number_integer() && X[2].get<int>() >= 0) { cidstore::Recipe Y; std::string W2; if (cidstore::ParseRecipe(Absolute(X[1], Package), Y, W2)) Rs.emplace(X[0].get<std::string>(), std::move(Y)); }
                     Made = std::make_unique<cidstore::Store>(std::move(Rs));
                 }
-                Src = Made->get(C, Why);
-                if (Src && CidOfSource(*Src) != C) { Src = nullptr; Why = "what the folder makes of it is not its bytes"; }
-            }
+                auto B = Made->get(Want2, W);
+                if (B && CidOfSource(*B) != Want2) { B = nullptr; W = "what the folder makes of it is not its bytes"; }
+                return B;
+            };
+            std::shared_ptr<ByteSource> Src = Bytes(C, Why);
+            std::vector<std::shared_ptr<ByteSource>> SideBytes;
+            for (const auto &X : Op.Sides) { if (!Src) break; auto B = Bytes(X, Why); if (!B) { Src = nullptr; Why = "its side input " + X + ": " + Why; break; } SideBytes.push_back(std::move(B)); }
             json Ps = json::array();
             //a member, by ranges of the opened file: hashed, and kept as a range or pieces of it
             const auto Keep = [&](const std::vector<std::pair<uint64_t, uint64_t>> &Ext, uint64_t Size, const std::shared_ptr<ByteSource> &Bytes) {
@@ -515,7 +529,7 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
                 const vg_plugin *P = plugins::Find(Op.Plugin, Op.Version);
                 std::vector<plugins::Member> Ms;
                 size_t Coded = 0;
-                if (!P || !plugins::List(*P, *Src, Ms, Why))
+                if (!P || !plugins::List(*P, *Src, Ms, Why, SideBytes))
                 { if (Why.empty()) Why = "no plugin " + Op.Plugin; Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": " + Why); }
                 else
                     for (const auto &M : Ms)
