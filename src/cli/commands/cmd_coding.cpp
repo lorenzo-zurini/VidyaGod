@@ -18,8 +18,12 @@
 #include "apppaths.h"
 #include "deflatelayer.h"
 #include "pluginsource.h"
+#include "cid.h"
 
+#include <algorithm>
 #include <chrono>
+#include <map>
+#include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -256,6 +260,40 @@ std::vector<uint8_t> AllOf(ByteSource &S)
     return B;
 }
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// n zero bytes, held as none.
+struct ZerosSource : ByteSource {
+    uint64_t n;
+    explicit ZerosSource(uint64_t N) : n(N) {}
+    ssize_t pread(void *B, size_t N, uint64_t Off) override { if (Off >= n) return 0; const size_t K = (size_t)std::min<uint64_t>(N, n - Off); std::memset(B, 0, K); return (ssize_t)K; }
+    uint64_t size() const override { return n; }
+};
+// The CID of a file's bytes, read front to back.
+std::string CidOfBytes(ByteSource &S)
+{
+    uint64_t At = 0;
+    const std::string C = Cid::OfContent([&](char *B, size_t N) {
+        const size_t K = (size_t)std::min<uint64_t>(N, S.size() - At);
+        if (K && !S.preadAll(B, K, At)) throw std::runtime_error("a file does not read");
+        At += K; return K; });
+    return C;
+}
+// A file's members by the listing plugin that recognises it (one whose members are ranges of the file: ISO 9660,
+// XDVDFS), its newest version that lists it; none when no such plugin does. Each member: its ranges of the file.
+std::vector<std::vector<vg_extent>> ListedMembers(ByteSource &F, std::string *Which = nullptr)
+{
+    vg_reader R{ &F, F.size(), [](void *C, uint64_t At, void *B, size_t N) { return static_cast<ByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; } };
+    const vg_plugin *Best = nullptr;
+    for (const vg_plugin *const *P = vg_plugins; *P; ++P)
+        if (!(*P)->decode && !(*P)->nsides && (*P)->recognise(&R) == 1 && (!Best || (std::strcmp(Best->name, (*P)->name) == 0 && (*P)->version > Best->version) || !Best)) Best = *P;
+    std::vector<std::vector<vg_extent>> Out;
+    if (!Best) return Out;
+    std::vector<plugins::Member> Ms; std::string Err;
+    if (!plugins::List(*Best, F, Ms, Err)) return Out;
+    if (Which) *Which = std::string(Best->name) + " " + std::to_string(Best->version);
+    for (auto &M : Ms) if (M.kind == VG_FILE && M.where == VG_IN_CONTAINER && M.size) Out.push_back(std::move(M.extents));
+    return Out;
+}
 
 // Read Src front to back in 8 MiB pieces (asking ahead first, as a layer above would), comparing with Want or writing to
 // Out; the read path the mount uses. Returns the seconds it took.
@@ -624,6 +662,134 @@ VG_COMMANDS
                         {"bytes_from_bases", BytesBase}, {"bytes_added", BytesAdded}, {"tree_bytes", std::filesystem::file_size(Out)},
                         {"base_bytes_scanned", BaseBytes}, {"seconds", Now() - T0}, {"verified", true}};
         }, {} });
+    Command::Register({
+        "tree pieces", "one file (a disc image) as runs of its bases' files and new bytes: what a gen 10 tree's pieces line holds",
+        "For a target that is ONE file (a disc image a delta made, a track of another pressing): its members, listed by the "
+        "plugin that recognises it (ISO 9660, XDVDFS), are each matched whole against every base file and every member of a "
+        "base file a listing plugin reads; a match becomes runs of that base file at the member's ranges. Everything else "
+        "is new bytes (zero runs kept as zeros), written in order to --add as seekable zstd. Writes the plan: the file's "
+        "size and CID, its pieces ([base file CID, a, b] | [\"new\", n] | [\"zero\", n]) and each base file's CID, checked "
+        "by rebuilding the file from it and hashing that to the target's CID. --bases as `tree make`'s; --target-bytes "
+        "as `tree make`'s, or --target a file.",
+        { AsPath(Pos("plan", "the plan to write (JSON)")), AsPath(Opt("target", "the file")), AsPath(Opt("target-bytes", "the file's bytes as JSON (as tree make's)")),
+          AsPath(Opt("bases", "the bases JSON (as tree make's)")), AsPath(Opt("add", "the new bytes, seekable zstd (default: <plan>.add.zst)")) },
+        { "tree pieces gold.plan.json --target-bytes gold.json --bases bases.json" },
+        { "plugins::List", "Cid::OfContent", "vgtree::SeekableZstdTo" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const double T0 = Now();
+            const std::string Plan = Command::Str(A, "plan"), AddPath = A.contains("add") ? Command::Str(A, "add") : Plan + ".add.zst";
+            if (!A.contains("target") && !A.contains("target-bytes")) throw Command::BadArgs("--target or --target-bytes");
+            std::shared_ptr<ByteSource> Tg = A.contains("target") ? Map(Command::Str(A, "target")) : TreeBytes(json::parse(Slurp(Command::Str(A, "target-bytes"))));
+            const auto BJ = json::parse(Slurp(Command::Str(A, "bases")));
+            if (!BJ.is_array()) throw Command::BadArgs("--bases is a JSON list");
+            //every base file, and every member of one a listing plugin reads: (its bytes, its base file, its ranges of it)
+            struct Cand { size_t file; std::vector<vg_extent> ext; std::shared_ptr<ByteSource> bytes; };
+            std::vector<std::shared_ptr<ByteSource>> Files; std::vector<std::string> FileNames;
+            std::vector<Cand> Cands;
+            for (const auto &B : BJ)
+                for (auto &[P, F] : LoadTreeBase(B).files)
+                {
+                    const size_t I = Files.size(); Files.push_back(F); FileNames.push_back(B.value("cid", std::string()) + (P.empty() ? "" : "/" + P));
+                    if (!F->size()) continue;
+                    Cands.push_back({ I, { { 0, F->size() } }, F });
+                    for (auto &E : ListedMembers(*F))
+                    {
+                        std::vector<std::shared_ptr<ByteSource>> Parts;
+                        for (const auto &X : E) Parts.push_back(std::make_shared<SliceByteSource>(F, X.at, X.n));
+                        Cands.push_back({ I, E, Parts.size() == 1 ? Parts[0] : std::make_shared<ConcatByteSource>(Parts) });
+                    }
+                }
+            std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> ByHash;
+            for (size_t K = 0; K < Cands.size(); ++K) ByHash[{ Cands[K].bytes->size(), HashOf(*Cands[K].bytes) }].push_back(K);
+            //the target's members, each matched whole; a match: runs (at in the target, base file, off in it, len)
+            struct Run { uint64_t at, len; size_t file; uint64_t off; };
+            std::vector<Run> Runs;
+            std::string Lister;
+            const auto Members = ListedMembers(*Tg, &Lister);
+            size_t Matched = 0;
+            for (const auto &E : Members)
+            {
+                std::vector<std::shared_ptr<ByteSource>> Parts;
+                for (const auto &X : E) Parts.push_back(std::make_shared<SliceByteSource>(Tg, X.at, X.n));
+                auto Mb = Parts.size() == 1 ? Parts[0] : std::make_shared<ConcatByteSource>(Parts);
+                const auto It = ByHash.find({ Mb->size(), HashOf(*Mb) });
+                if (It == ByHash.end()) continue;
+                for (size_t K : It->second)
+                {
+                    if (!SameBytes(*Mb, *Cands[K].bytes)) continue;
+                    //walk both range lists together: each stretch where neither breaks is one run
+                    size_t Ti = 0, Ci = 0; uint64_t To = 0, Co = 0;
+                    while (Ti < E.size() && Ci < Cands[K].ext.size())
+                    {
+                        const uint64_t N = std::min(E[Ti].n - To, Cands[K].ext[Ci].n - Co);
+                        Runs.push_back({ E[Ti].at + To, N, Cands[K].file, Cands[K].ext[Ci].at + Co });
+                        To += N; Co += N;
+                        if (To == E[Ti].n) { ++Ti; To = 0; }
+                        if (Co == Cands[K].ext[Ci].n) { ++Ci; Co = 0; }
+                    }
+                    ++Matched;
+                    break;
+                }
+            }
+            std::sort(Runs.begin(), Runs.end(), [](const Run &X, const Run &Y) { return X.at < Y.at; });
+            //the pieces, front to back: runs (overlapping ones dropped), and between them new bytes or zeros
+            json Pieces = json::array();
+            std::vector<uint8_t> Add;
+            std::set<size_t> Used;
+            std::vector<std::shared_ptr<ByteSource>> Rebuilt;                // (the file again, from the plan: the check)
+            uint64_t At = 0, Kept = 0, Zeros = 0;
+            const auto Gap = [&](uint64_t To2) {
+                std::vector<uint8_t> B(1u << 20);
+                while (At < To2)
+                {
+                    const size_t N = (size_t)std::min<uint64_t>(B.size(), To2 - At);
+                    if (!Tg->preadAll(B.data(), N, At)) throw std::runtime_error("the target does not read");
+                    const bool Z = std::all_of(B.begin(), B.begin() + (long)N, [](uint8_t C) { return C == 0; });
+                    if (Z) { Zeros += N; if (!Pieces.empty() && Pieces.back()[0] == "zero") Pieces.back()[1] = Pieces.back()[1].get<uint64_t>() + N; else Pieces.push_back(json::array({ "zero", N })); Rebuilt.push_back(std::make_shared<ZerosSource>(N)); }
+                    else
+                    {
+                        if (Add.size() + N > (1ull << 30)) throw std::runtime_error("over 1 GiB of the target is new: not a file its bases make");
+                        Rebuilt.push_back(std::make_shared<MemByteSource>(std::vector<uint8_t>(B.begin(), B.begin() + (long)N)));
+                        Add.insert(Add.end(), B.begin(), B.begin() + (long)N);
+                        if (!Pieces.empty() && Pieces.back()[0] == "new") Pieces.back()[1] = Pieces.back()[1].get<uint64_t>() + N; else Pieces.push_back(json::array({ "new", N }));
+                    }
+                    At += N;
+                }
+            };
+            std::vector<std::string> FileCids(Files.size());
+            for (const Run &R : Runs)
+            {
+                if (R.at < At) continue;                                     // (overlaps one kept already)
+                Gap(R.at);
+                if (FileCids[R.file].empty()) FileCids[R.file] = CidOfBytes(*Files[R.file]);
+                Used.insert(R.file);
+                json &Last = Pieces.empty() ? Pieces : Pieces.back();
+                if (!Pieces.empty() && Last.size() == 3 && Last[0] == FileCids[R.file] && Last[2].get<uint64_t>() == R.off) Last[2] = R.off + R.len;
+                else Pieces.push_back(json::array({ FileCids[R.file], R.off, R.off + R.len }));
+                Rebuilt.push_back(std::make_shared<SliceByteSource>(Files[R.file], R.off, R.len));
+                At += R.len; Kept += R.len;
+            }
+            Gap(Tg->size());
+            //the check: the file from the plan is the target
+            const std::string TC = CidOfBytes(*Tg);
+            ConcatByteSource Again(Rebuilt);
+            if (Again.size() != Tg->size() || CidOfBytes(Again) != TC) throw std::runtime_error("the plan does not rebuild the target");
+            std::string Err;
+            std::ofstream O(AddPath, std::ios::binary | std::ios::trunc);
+            if (!O || !vgtree::SeekableZstdTo(Add.data(), Add.size(), [&](const void *P, size_t N) { O.write(static_cast<const char *>(P), (std::streamsize)N); return O.good(); }, Err))
+                throw std::runtime_error("cannot write " + AddPath + (Err.empty() ? "" : ": " + Err));
+            O.close();
+            json Bases = json::object();
+            for (size_t I : Used) Bases[FileCids[I]] = FileNames[I];
+            json Out = { {"size", Tg->size()}, {"cid", TC}, {"listed_by", Lister}, {"members", Members.size()}, {"matched", Matched},
+                         {"bytes_from_bases", Kept}, {"bytes_zero", Zeros}, {"bytes_new", Add.size()}, {"add", AddPath}, {"bases", Bases}, {"pieces", Pieces} };
+            std::ofstream P2(Plan, std::ios::binary | std::ios::trunc);
+            P2 << Out.dump(1);
+            if (!P2) throw std::runtime_error("cannot write " + Plan);
+            json Brief = Out; Brief.erase("pieces"); Brief["pieces"] = Pieces.size(); Brief["seconds"] = Now() - T0;
+            return Brief;
+        }, {} });
+
     Command::Register({
         "tree ls", "a .vgtz's table: its bases and every entry, with the op that makes it",
         "", { AsPath(Pos("tree", "the .vgtz")) }, { "tree ls install.vgtz" },

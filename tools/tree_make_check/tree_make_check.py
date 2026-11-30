@@ -188,6 +188,29 @@ cbad = jsonfile("bcbad.json", [{"cid": "bafycoded", "kind": "file", "bytes": {"k
 rb = subprocess.run([a.binary, "--json", "tree", "make", P("tcbad.vgtz"), "--target", TC, "--bases", cbad, "--work", W], capture_output=True, text=True, cwd=W)
 if rb.returncode == 0: expect("a record over other content: never the same file", ops(P("tcbad.vgtz")).get("coded.zip") != "same", True)
 
+# ---- 5d. tree pieces: ONE file (a disc image) as runs of its bases' files and new bytes. Its members, listed by the
+# ISO 9660 plugin, found whole in the bases: DATA1.CAB and DATA1.HDR one run each, the rest new; one changed byte in a
+# base and that member is new instead (skipped without genisoimage)
+if shutil.which("genisoimage"):
+    import random
+    rnd = random.Random(7)
+    cab = bytes(rnd.getrandbits(8) for _ in range(600000)); hdr = bytes(rnd.getrandbits(8) for _ in range(40000))
+    for n, d in (("DATA1.CAB", cab), ("DATA1.HDR", hdr), ("SETUP.INI", "[Startup]\nAppName=Test\n" * 50)): write(P("isotree", n), d)
+    subprocess.run(["genisoimage", "-quiet", "-o", P("gold.iso"), "-J", "-r", P("isotree")], check=True)
+    zip_store(P("isobases.zip"), [("DATA1.CAB", cab), ("DATA1.HDR", hdr)])
+    bi = jsonfile("bi.json", [{"cid": "bafyisob", "kind": "zip", "path": P("isobases.zip")}])
+    r = run("--json", "tree", "pieces", P("gold.plan.json"), "--target", P("gold.iso"), "--bases", bi)
+    pl = json.load(open(P("gold.plan.json"))) if os.path.exists(P("gold.plan.json")) else {}
+    expect("tree pieces: both base files found whole", pl.get("matched"), 2)
+    expect("tree pieces: their bytes from the bases", pl.get("bytes_from_bases"), len(cab) + len(hdr))
+    expect("tree pieces: a run of each base file, whole", sorted(p[2] - p[1] for p in pl.get("pieces", []) if p[0] not in ("new", "zero")), [len(hdr), len(cab)])
+    expect("tree pieces: the plan's size is the image's", pl.get("size"), os.path.getsize(P("gold.iso")))
+    zip_store(P("isobases2.zip"), [("DATA1.CAB", cab[:1000] + b"X" + cab[1001:]), ("DATA1.HDR", hdr)])
+    run("--json", "tree", "pieces", P("gold2.plan.json"), "--target", P("gold.iso"), "--bases", jsonfile("bi2.json", [{"cid": "bafyisob", "kind": "zip", "path": P("isobases2.zip")}]))
+    pl2 = json.load(open(P("gold2.plan.json"))) if os.path.exists(P("gold2.plan.json")) else {}
+    expect("tree pieces: a base file one byte off is no match", pl2.get("matched"), 1)
+    run("--json", "tree", "pieces", P("x.plan.json"), "--bases", bi, ok=False)                     # no target
+
 # ---- 6. refusals
 jsonfile("notlist.json", {"kind": "zip"})
 run("--json", "tree", "make", P("x.vgtz"), "--target", T, "--bases", P("notlist.json"), "--work", W, ok=False)
@@ -210,4 +233,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (8 groups)")
+print("tree_make_check: OK (9 groups)")
