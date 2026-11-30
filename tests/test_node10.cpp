@@ -102,6 +102,23 @@ TEST(node10_a_fact_namespace_is_taken_whole)
     CHECK_EQ(L["LAYERS"][0], json::parse(R"({"NODE":"bafyX","TAKE":["VARS",["FILES/a.dll","FILES/a.dll"]]})"));
 }
 
+//INTO may be a list of lists: the part goes into one node of each list (gen 9's INTO layers, one per list: HD Mod's
+//Horn of the Abyss mode into the game and into HotA), each lowered to its own INTO layer, RECOMMENDED on the first.
+//Teeth: refuse the lists; merge them into one list of alternatives; accept a mix or an empty list.
+TEST(node10_into_may_be_a_list_of_lists_one_of_each)
+{
+    CHECK(Node10::Check(json::parse(R"({"INTO":["bafyA","bafyB"]})")).empty());
+    CHECK(Node10::Check(json::parse(R"({"INTO":[["bafyA"],["bafyB","bafyC"]]})")).empty());
+    CHECK(!Node10::Check(json::parse(R"({"INTO":[["bafyA"],"bafyB"]})")).empty());
+    CHECK(!Node10::Check(json::parse(R"({"INTO":[["bafyA"],[]]})")).empty());
+    CHECK(!Node10::Check(json::parse(R"({"INTO":[[""]]})")).empty());
+    std::string Err;
+    const json L = Node10::Lower(json::parse(R"({"LABEL":"h","INTO":[["bafyA"],["bafyB","bafyC"]],"RECOMMENDED":true})"), "h.json", Err);
+    CHECK(Err.empty());
+    CHECK_EQ(L["LAYERS"][0], json::parse(R"({"INTO":["bafyA"],"RECOMMENDED":true})"));
+    CHECK_EQ(L["LAYERS"][1], json::parse(R"({"INTO":["bafyB","bafyC"]})"));
+}
+
 //A node lowers to gen 9 layers in 25.1's order of application: its INTO, its TAKE runs (as NODE layers, a taken file
 //kept at its path or placed), its removals (of what its parents gave), its files by folder (CIDS naming the node's own
 //file), its edits in written order (a file written whole by its edits is not removed first), its facts, then each WHEN

@@ -385,8 +385,18 @@ std::string Check(const ordered_json &J)
     for (const char *F : { "VARIANT", "SECTION" }) if (J.contains(F) && (!J[F].is_string() || J[F].get<std::string>().empty())) return std::string(F) + " is a non-empty string";
     if (J.contains("INTO"))
     {
-        if (!J["INTO"].is_array() || J["INTO"].empty()) return "INTO is a list of the node CIDs it goes into";
-        for (const auto &C : J["INTO"]) if (!C.is_string() || C.get<std::string>().empty()) return "INTO is a list of the node CIDs it goes into";
+        //a list of the nodes it may go into (alternatives), or a list of such lists: it goes into one of each (gen 9's
+        //INTO layers, one per list: HD Mod's Horn of the Abyss mode into the game AND into HotA)
+        static const std::string Bad = "INTO is a list of the node CIDs it goes into, or a list of such lists (one of each)";
+        if (!J["INTO"].is_array() || J["INTO"].empty()) return Bad;
+        const bool Groups = J["INTO"][0].is_array();
+        for (const auto &G : J["INTO"])
+        {
+            if (Groups != G.is_array()) return Bad;
+            for (const auto &C : Groups ? G : ordered_json::array({ G }))
+                if (!C.is_string() || C.get<std::string>().empty()) return Bad;
+            if (Groups && G.empty()) return Bad;
+        }
     }
     if (J.contains("RECOMMENDED") && (!J["RECOMMENDED"].is_boolean() || !J.contains("INTO"))) return "RECOMMENDED is true or false, on a graft (a node with INTO)";
     if (std::string W = CheckBranches(J, std::string()); !W.empty()) return W;
@@ -437,9 +447,15 @@ ordered_json Lower(const ordered_json &J, const std::string &File, std::string &
     ordered_json Ls = ordered_json::array();
     if (J.contains("INTO"))
     {
-        ordered_json In = { {"INTO", J["INTO"]} };
-        if (J.contains("RECOMMENDED")) In["RECOMMENDED"] = J["RECOMMENDED"];
-        Ls.push_back(std::move(In));
+        //one INTO layer per list of alternatives (gen 9: the part goes into all of its INTO layers, any one node of each)
+        const bool Groups = J["INTO"].is_array() && !J["INTO"].empty() && J["INTO"][0].is_array();
+        bool First = true;
+        for (const auto &G : Groups ? J["INTO"] : ordered_json::array({ J["INTO"] }))
+        {
+            ordered_json In = { {"INTO", G} };
+            if (First && J.contains("RECOMMENDED")) In["RECOMMENDED"] = J["RECOMMENDED"];
+            Ls.push_back(std::move(In)); First = false;
+        }
     }
     //the node's own state (its branches, then its WHEN subtrees) goes where its TAKE's "." is: what is taken before it
     //is composed first, what after it last; no "." puts every TAKE entry first (25.2)
