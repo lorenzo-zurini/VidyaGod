@@ -13,6 +13,7 @@
 #include "overlay.h"
 #include "vfsops.h"
 #include "treelayer.h"
+#include "plugins/vgplugin.h"
 
 #include <filesystem>
 #include <fstream>
@@ -319,4 +320,60 @@ TEST(cidcache_a_check_is_kept_by_the_tree_it_read_and_never_for_a_read_that_fail
     fs::permissions(Base / "disc.bin", fs::perms::owner_read | fs::perms::owner_write);
     { std::set<std::string> M; const nlohmann::json R = CidCache::Recipes({ Patch, Base }, { CWant }, Cache, M); CHECK(M.empty()); CHECK(R.contains(CWant)); }
     fs::remove_all(Base); fs::remove_all(Patch); fs::remove_all(Cache);
+}
+
+//Native plugins (VidyaGodFS src/plugins) through the cache: an `open` line by ISO9660 lists an image's files as ranges
+//of it; a `coded` line by ZIP rebuilds a deflated archive from its content and record (made by the plugin's decode).
+//Both mount and read back exactly. Teeth: open by the wrong extents; hand the coded line's container to the mount
+//unchecked; let a record of another archive pass.
+TEST(cidcache_native_plugins_open_and_code_through_the_cache)
+{
+    const fs::path D = Fresh("native"), Src = Fresh("nativesrc"), Cache = Fresh("nativecache");
+    std::string Err;
+    fs::create_directories(Src / "dir");
+    std::string A(70000, '\0'); for (size_t I = 0; I < A.size(); ++I) A[I] = static_cast<char>("plugins made in C "[I % 18]);
+    Put(Src / "a.txt", A); Put(Src / "dir" / "b.bin", "small file");
+    CHECK(std::system(("mkisofs -quiet -J -R -o '" + (D / "disc.iso").string() + "' '" + Src.string() + "' 2>/dev/null").c_str()) == 0);
+    CHECK(std::system(("cd '" + Src.string() + "' && zip -q -9 -r '" + (Fresh("ziptmp") / "z.zip").string() + "' a.txt dir").c_str()) == 0);
+    const fs::path Zip = fs::temp_directory_path() / "vg_cidcache_ziptmp" / "z.zip";
+    size_t ZipN = 0; std::string ZipB;
+    { std::ifstream In(Zip, std::ios::binary); ZipB.assign((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>()); ZipN = ZipB.size(); }
+    CHECK(ZipN > 0);
+    //the plugin's decode: content + record
+    const vg_plugin *ZP = vg_plugin_find("ZIP", 1);
+    CHECK(ZP != nullptr);
+    if (!ZP) return;
+    struct Buf { std::string B; static int W(void *C, const void *P, size_t N) { static_cast<Buf *>(C)->B.append(static_cast<const char *>(P), N); return VG_OK; } };
+    struct Mem { const std::string *B; static int R(void *C, uint64_t At, void *P, size_t N) { std::memcpy(P, static_cast<Mem *>(C)->B->data() + At, N); return VG_OK; } };
+    Mem M{ &ZipB }; vg_reader Rd{ &M, ZipB.size(), &Mem::R };
+    Buf Content, Record; vg_writer Wc{ &Content, &Buf::W }, Wr{ &Record, &Buf::W };
+    char E[256] = {};
+    CHECK(ZP->decode(&Rd, &Wc, &Wr, E, sizeof E) == VG_OK);
+    Put(D / "z.content", Content.B);
+    const std::string CDisc = CidOf(std::string((std::istreambuf_iterator<char>(*std::make_unique<std::ifstream>(D / "disc.iso", std::ios::binary))), std::istreambuf_iterator<char>()));
+    StoreZip(D / "t.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tISO\tISO9660\t1\nenc\tZIP\tZIP\t1\nopen\t" + CDisc + "\tISO\n"
+                              "coded\tz.zip\t" + std::to_string(ZipN) + "\t" + CidOf(ZipB) + "\tZIP\trec/z\t" + CidOf(Content.B) + "\n"}, {"rec/z", Record.B} });
+    const auto F = CidCache::Folder(D, Cache);
+    const auto Has = [&](const std::string &C, const char *Kind) { return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == C && X.Recipe["kind"] == Kind && X.State == 1; }); };
+    CHECK(Has(CidOf(A), "range"));                                          // a.txt, as a range of the image, hashed
+    CHECK(Has(CidOf("small file"), "range"));
+    CHECK(Has(CidOf(ZipB), "coded"));                                       // the zip, rebuilt and checked
+    std::set<std::string> Missing;
+    const nlohmann::json R = CidCache::Recipes({ D }, { CidOf(A), CidOf(ZipB) }, Cache, Missing);
+    CHECK(Missing.empty());
+    const fs::path RF = D / "r.json"; Put(RF, R.dump());
+    json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ { {"type", "cids"}, {"source", RF.string()}, {"target", "G"},
+                {"files", json::array({ json::array({ "a.txt", A.size(), CidOf(A) }), json::array({ "z.zip", ZipN, CidOf(ZipB) }) })} } })} };
+    Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+    CHECK(ReadAll(S, "G/a.txt") == A);
+    CHECK(ReadAll(S, "G/z.zip") == ZipB);
+    //a record of another archive does not make this one: never chosen
+    { Buf C2, R2; vg_writer a{ &C2, &Buf::W }, b{ &R2, &Buf::W };
+      std::string Other = ZipB; (void)Other;
+      StoreZip(D / "t.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tZIP\tZIP\t1\ncoded\tz.zip\t" + std::to_string(ZipN) + "\t" + CidOf(ZipB) + "\tZIP\trec/z\t" + CidOf(Content.B) + "\n"},
+                               {"rec/z", Record.B.substr(0, Record.B.size() / 2) + std::string(Record.B.size() - Record.B.size() / 2, '\x55')} });
+      fs::last_write_time(D / "t.vgtz", fs::last_write_time(D / "t.vgtz") + std::chrono::seconds(5));
+      const auto F2 = CidCache::Folder(D, Cache);
+      CHECK(!std::any_of(F2.begin(), F2.end(), [&](const CidCache::Produced &X) { return X.Cid == CidOf(ZipB) && X.Recipe["kind"] == "coded"; })); }
+    fs::remove_all(D); fs::remove_all(Src); fs::remove_all(Cache); fs::remove_all(Zip.parent_path());
 }

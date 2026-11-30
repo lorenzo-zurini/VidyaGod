@@ -11,6 +11,9 @@
 #include "cidstore.h"
 #include "node10.h"
 #include "nodegraph.h"
+#include "pluginsource.h"
+#include <fcntl.h>
+#include "hostio.h"
 
 #include <chrono>
 #include <filesystem>
@@ -62,7 +65,7 @@ VG_COMMANDS
             if (!Node10::Is(J)) return json{{"node", false}, {"problem", Node10::Check(J)}};   // (why it is none)
             const json L = NodeGraph::ReadNodeBytes(Bytes, fs::path(P).filename().string(), fs::absolute(P).string());
             std::string Again, AgainWhy;
-            json Out = { {"cid", L.value("CID", std::string())}, {"canonical", Node10::Canonical(J) == Bytes},
+            json Out = { {"cid", L.contains("GEN10") ? L["GEN10"].value("CID", std::string()) : std::string()}, {"canonical", Node10::Canonical(J) == Bytes},
                          {"problem", Node10::Check(J)}, {"lowered", L} };
             if (L.contains("GEN10") && L["GEN10"].contains("ERROR")) Out["problem"] = L["GEN10"]["ERROR"];
             Out["file_checked"] = NodeGraph::Gen10Bytes(L, Again, &AgainWhy) ? json(true) : json(AgainWhy);   // what a publish stores
@@ -96,6 +99,82 @@ VG_COMMANDS
             if (!Err.empty()) Out["error"] = Err;
             if (Command::Bool(A, "list", false)) Out["list"] = std::move(List);
             return Out;
+        }, {} });
+
+    Command::Register({
+        "cids plugins", "the format plugins built into this build (src/plugins): each encoding, its version, what it does",
+        "Generation 10 storage reads containers through format plugins (MetaPackageFormat 26.4): plain C, built in, named by "
+        "their encoding and versioned. A tree names one in its enc lines; one this build lacks makes nothing here. "
+        "--file: whether a file is one of a plugin's, and its members (name, size, where).",
+        { Opt("name", "only this encoding"), AsPath(Opt("file", "a container to list with the plugin that recognises it")) },
+        { "cids plugins", "cids plugins --file disc.iso" },
+        { "vg_plugin_find", "plugins::Find", "plugins::List", "plugins::CodedSource" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            json Out = json::array();
+            for (const vg_plugin *const *P = vg_plugins; *P; ++P)
+            {
+                if (A.contains("name") && Command::Str(A, "name") != (*P)->name) continue;
+                json X = { {"name", (*P)->name}, {"version", (*P)->version}, {"summary", (*P)->summary ? (*P)->summary : ""},
+                           {"codes", (*P)->decode != nullptr}, {"found", plugins::Find((*P)->name, (*P)->version) == *P} };
+                if (A.contains("file"))
+                {
+                    std::string Err;
+                    HostIO::Fd Fd = HostIO::Open(Command::Str(A, "file"), O_RDONLY);
+                    if (Fd < 0) throw Command::BadArgs("cannot read " + Command::Str(A, "file"));
+                    HostIO::Stat St; HostIO::Fstat(Fd, St);
+                    FdByteSource F(Fd, St.size, true);
+                    vg_reader R{ &F, F.size(), [](void *C, uint64_t At, void *B, size_t N) { return static_cast<ByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; } };
+                    X["recognises"] = (*P)->recognise(&R) == 1;
+                    if (X["recognises"].get<bool>())
+                    {
+                        std::vector<plugins::Member> Ms;
+                        if (!plugins::List(**P, F, Ms, Err)) X["error"] = Err;
+                        json L = json::array();
+                        for (const auto &M : Ms) L.push_back({ {"path", M.path}, {"size", M.size}, {"kind", M.kind}, {"in", M.where == VG_IN_CONTAINER ? "container" : "content"} });
+                        X["members"] = std::move(L);
+                    }
+                }
+                Out.push_back(std::move(X));
+            }
+            return Out;
+        }, {} });
+
+    Command::Register({
+        "cids code", "a container as its plugin's content and record (what a tree's coded line rebuilds it from)",
+        "The plugin of the encoding decodes the container into its CONTENT (the decoded bytes its members are ranges of) and "
+        "its RECORD (what encoding needs beyond them), refused unless encoding gives the container back bit for bit (the "
+        "plugin checks it). A tree then makes the container with `coded <addr> <size> <CID> <ENC> <record member> <content "
+        "CID>`; the content is stored as other files are (plain, or a line of the tree). Prints the three CIDs and sizes.",
+        { Pos("encoding", "the plugin's encoding (CAB, CDSECTOR, ZIP, …)"), AsPath(Pos("container", "the container file")),
+          AsPath(Pos("content", "the content to write")), AsPath(Pos("record", "the record to write")),
+          Opt("version", "the plugin version (default 1)", Type::Int) },
+        { "cids code ZIP mod.zip mod.content mod.rec", "cids code CDSECTOR 'Track 1.bin' track1.content track1.rec" },
+        { "Cid::OfFile" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const vg_plugin *P = plugins::Find(Command::Str(A, "encoding"), static_cast<uint32_t>(Command::Int(A, "version", 1)));
+            if (!P) throw Command::BadArgs("this build has no plugin " + Command::Str(A, "encoding") + " " + std::to_string(Command::Int(A, "version", 1)) + " (`cids plugins` lists them)");
+            if (!P->decode) throw Command::BadArgs(std::string(P->name) + " lists only: its members are ranges of the container, nothing to code");
+            HostIO::Fd Fd = HostIO::Open(Command::Str(A, "container"), O_RDONLY);
+            if (Fd < 0) throw Command::BadArgs("cannot read " + Command::Str(A, "container"));
+            HostIO::Stat St; HostIO::Fstat(Fd, St);
+            FdByteSource F(Fd, St.size, true);
+            vg_reader R{ &F, F.size(), [](void *C, uint64_t At, void *B, size_t N) { return static_cast<ByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; } };
+            if (P->recognise(&R) != 1) throw Command::BadArgs(Command::Str(A, "container") + " is not " + P->name);
+            struct Out { std::ofstream F; static int W(void *C, const void *B, size_t N) { auto *O = static_cast<Out *>(C); O->F.write(static_cast<const char *>(B), static_cast<std::streamsize>(N)); return O->F.good() ? VG_OK : VG_ERR; } };
+            const std::string CP = Command::Str(A, "content"), RP = Command::Str(A, "record");
+            Out Oc{ std::ofstream(CP + ".part", std::ios::binary | std::ios::trunc) }, Or{ std::ofstream(RP + ".part", std::ios::binary | std::ios::trunc) };
+            vg_writer Wc{ &Oc, &Out::W }, Wr{ &Or, &Out::W };
+            char E[512] = {};
+            const double T0 = Now();
+            const int Rc = P->decode(&R, &Wc, &Wr, E, sizeof E);
+            Oc.F.close(); Or.F.close();
+            std::error_code Ec;
+            if (Rc != VG_OK) { fs::remove(CP + ".part", Ec); fs::remove(RP + ".part", Ec); throw std::runtime_error(std::string(P->name) + " refused it: " + E); }   // (a writer's partial output goes)
+            fs::rename(CP + ".part", CP, Ec); fs::rename(RP + ".part", RP, Ec);
+            uint64_t Nc = 0, Nr = 0, Nk = 0;
+            const std::string Cc = Cid::OfFile(CP, &Nc), Cr = Cid::OfFile(RP, &Nr), Ck = Cid::OfFile(Command::Str(A, "container"), &Nk);
+            return json{{"container", {{"cid", Ck}, {"size", Nk}}}, {"content", {{"cid", Cc}, {"size", Nc}}}, {"record", {{"cid", Cr}, {"size", Nr}}},
+                        {"plugin", P->name}, {"version", P->version}, {"seconds", Now() - T0}};
         }, {} });
 
     Command::Register({
