@@ -437,6 +437,9 @@ size_t VfsMount::ReportMissingSources(const nlohmann::ordered_json &Spec, bool S
         //assembly layer under %RunnerMount%), and an RW passthrough source is created BY the mount. Neither is
         //missing before a mount — a caller that is not mounting says so rather than reporting both as broken.
         if (SkipRuntimeSourced && (ReadBool(L, "rw") || ReadBool(L, "runtimeSourced"))) continue;
+        //A gen 10 listing of files by CID gets its source (the launch's recipes) from the CID cache, after this: what of
+        //it nothing makes is the cache's to say (CidCache::UseRecipes, which refuses the launch then)
+        if (ReadStr(L, "type") == "cids" && S.empty()) continue;
         const bool Exists   = !S.empty() && std::filesystem::exists(S);
         if (!Exists) ++MissingSources;
         LogOut("VfsMount::ReportMissingSources", "  [" + std::to_string(i) + "] " + (ReadStr(L, "type").empty() ? std::string("?") : ReadStr(L, "type"))
