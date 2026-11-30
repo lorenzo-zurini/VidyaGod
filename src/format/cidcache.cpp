@@ -31,6 +31,12 @@ namespace CidCache
 namespace
 {
 
+#ifndef VIDYAGOD_VERSION
+#define VIDYAGOD_VERSION "dev"
+#endif
+//A recipe found WRONG is wrong for the build that judged it: an engine fixed since (a recipe kind it did not know, a
+//decoder it got wrong) must judge it again, so a wrong verdict carries its build and counts for that build only.
+const char *const kJudge = VIDYAGOD_VERSION;
 constexpr int kVersion = 4;   // (3: open lines keep their plugin, version and side inputs; 4: and the files their views write)
 //a tree comes from a peer (26.3)
 constexpr size_t kMaxLines = 1u << 22, kMaxPieces = 1u << 24, kMaxAddress = 4096;
@@ -414,7 +420,10 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
     const fs::path CF = CacheFile(Package, Dir);
     json Old = json::object();
     { std::ifstream In(CF, std::ios::binary); if (In) { Old = json::parse(In, nullptr, false); if (!Old.is_object() || Old.value("version", 0) != kVersion) Old = json::object(); } }
-    const json OldFiles = Old.contains("files") && Old["files"].is_object() ? Old["files"] : json::object();
+    json OldFiles = Old.contains("files") && Old["files"].is_object() ? Old["files"] : json::object();
+    if (Old.value("judge", std::string()) != kJudge)                  // another build's wrong verdicts: judged again
+        for (auto &[N, Rec] : OldFiles.items()) if (Rec.contains("produced") && Rec["produced"].is_array())
+            for (auto &X : Rec["produced"]) if (X.is_array() && X.size() == 3 && X[2].is_number_integer() && X[2].get<int>() < 0) X[2] = 0;
     const auto FromRecords = [](const json &Files) {
         std::vector<Produced> O;
         for (const auto &[N, Rec] : Files.items())
@@ -638,7 +647,7 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
     if (OldFiles.size() != Files.size()) Changed = true;                 // a file gone
     if (Changed)
     {
-        WriteAtomically(CF, json({ {"version", kVersion}, {"package", Package.string()}, {"files", Files} }).dump());
+        WriteAtomically(CF, json({ {"version", kVersion}, {"judge", kJudge}, {"package", Package.string()}, {"files", Files} }).dump());
     }
     return FromRecords(Files);
 }
@@ -658,13 +667,17 @@ json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> 
     { std::lock_guard<std::mutex> G(CacheLock()); std::ifstream In(VF, std::ios::binary); if (In) { Checked = json::parse(In, nullptr, false); if (!Checked.is_object()) Checked = json::object(); } }
     bool NewChecks = false;
     for (size_t I = 0; I < Abs.size(); ++I)
-        if (States[I] == 0) if (auto It = Checked.find(RecipeKey(Cids[I], Abs[I])); It != Checked.end()) States[I] = It->get<bool>() ? 1 : -1;
+        if (States[I] == 0) if (auto It = Checked.find(RecipeKey(Cids[I], Abs[I])); It != Checked.end())
+        {   //true: made; {"wrong": build}: wrong for that build only (another build judges it again); anything else: unchecked
+            if (It->is_boolean() && It->get<bool>()) States[I] = 1;
+            else if (It->is_object() && It->value("wrong", std::string()) == kJudge) States[I] = -1;
+        }
     std::map<std::string, std::vector<Candidate>> By;
     for (size_t I = 0; I < Abs.size(); ++I) By[Cids[I]].push_back({ &Abs[I], &States[I] });
     for (auto &[C, Rs] : By) std::stable_sort(Rs.begin(), Rs.end(), [](const Candidate &A, const Candidate &B) { return Preference(*A.R) < Preference(*B.R); });
     json Fresh = json::object();
     const auto Chosen = Choose(By, [&](const std::string &C, const json &R, Made M, const std::string &Why) {
-        if (M != Made::Unread) { Fresh[RecipeKey(C, R)] = M == Made::Yes; NewChecks = true; }   // (a read that failed: tried again)
+        if (M != Made::Unread) { Fresh[RecipeKey(C, R)] = M == Made::Yes ? json(true) : json({ {"wrong", kJudge} }); NewChecks = true; }   // (a read that failed: tried again)
         if (M != Made::Yes) LogWarn("CidCache::Recipes", "a recipe that should make " + C + (M == Made::Wrong ? " does not: " : " does not read now: ") + Why); });
     if (NewChecks)
     {   //read again under the lock and merged: two launches checking at once keep both

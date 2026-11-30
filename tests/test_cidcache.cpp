@@ -364,6 +364,34 @@ TEST(cidcache_a_packages_folders_and_linked_folders_are_its_storage)
     fs::remove_all(D); fs::remove_all(Out); fs::remove_all(Cache);
 }
 
+//A line found wrong is wrong for the build that judged it: a cache written by another build (one that did not know a
+//recipe kind, or got a decoder wrong) has its wrong verdicts judged again. Teeth: keep another build's -1 forever.
+TEST(cidcache_a_wrong_verdict_holds_only_for_the_build_that_made_it)
+{
+    const fs::path D = Fresh("judge"), Cache = Fresh("judgecache");
+    const std::string Disc = std::string(100, 'x') + "PAYLOAD" + std::string(20, 'y');
+    Put(D / "disc.bin", Disc);
+    const std::string CP = CidOf("PAYLOAD");
+    StoreZip(D / "t.vgtz", { {"TREE.txt", "VGTREE 2\nrange\tp.bin\t7\t" + CP + "\t" + CidOf(Disc) + "\t100..107\n"} });
+    const auto Has = [&](const std::vector<CidCache::Produced> &F) { return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == CP && X.State == 1; }); };
+    CHECK(Has(CidCache::Folder(D, Cache)));
+    //the cache as an older build left it: the same line judged wrong
+    fs::path CF;
+    for (const auto &E : fs::directory_iterator(Cache)) if (E.path().extension() == ".json" && E.path().filename() != "checked.json") CF = E.path();
+    CHECK(!CF.empty());
+    json J = json::parse(std::ifstream(CF));
+    for (auto &[N, Rec] : J["files"].items()) if (Rec.contains("produced")) for (auto &X : Rec["produced"]) if (X[0] == CP) X[2] = -1;
+    J["judge"] = "an older build";
+    Put(CF, J.dump());
+    CHECK(Has(CidCache::Folder(D, Cache)));                                  // judged again by this build: made
+    //this build's own wrong verdict stands (not judged again on every read)
+    json K = json::parse(std::ifstream(CF));
+    for (auto &[N, Rec] : K["files"].items()) if (Rec.contains("produced")) for (auto &X : Rec["produced"]) if (X[0] == CP) X[2] = -1;
+    Put(CF, K.dump());
+    CHECK(!Has(CidCache::Folder(D, Cache)));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
 //Completeness (27.3): a package's files are made by its own storage or by the packages of what it takes from; a file
 //nothing makes is an error naming it, and one made only by a package it does not take from is one too. Teeth: count
 //only the package's own folder; follow the packages of nodes it does not take from; report a file that is made.
