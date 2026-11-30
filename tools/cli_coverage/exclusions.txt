@@ -213,3 +213,8 @@ cidstore::Store::put  # the CID cache's checking step: CidCache::Recipes / Folde
 cidstore::Store::drop  # the same checking step: a recipe that does not make its CID is taken back (`cids recipes`, `cids folder`)
 coding::QuiesceForFork  # the FUSE helper's own step just before fuse_main forks (mountsession_fuse.cpp): every mount runs it
 cidstore::Store::forget  # the same checking step: the files a round opened are closed before the next (`cids recipes`, `cids folder`)
+
+# ---- the zlib family's old-zlib port (VidyaGodFS/src/plugins/zold: zlib's deflate, two marked changes): its internals ----
+_tr_*                        # zlib's trees.c, inside the port: reached by `cids code`/`cids plugins` through a plugin that searches with the old-zlib mode (ISCAB)
+zcalloc                      # zlib's allocator hook, inside the port: as _tr_*
+zcfree                       # zlib's allocator hook, inside the port: as _tr_*
