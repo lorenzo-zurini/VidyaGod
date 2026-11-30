@@ -3,6 +3,7 @@
 #include <cstring>
 #include "vgtest.h"
 #include "cidcache.h"
+#include <zstd.h>
 #include "validate.h"
 #include "cid.h"
 #include "fold.h"
@@ -221,9 +222,100 @@ TEST(cidcache_an_open_line_makes_the_files_a_plain_file_holds)
     fs::remove_all(D); fs::remove_all(Cache);
 }
 
+//An `open` line's VIEW that WRITES bytes of its own into a file (a cue sheet from a disc's table of contents, never
+//stored): the cache keeps it as a member of the view (made by the view each time), and the mount reads it. Teeth: skip
+//written files (as before); write the view's own bytes after the viewed ones; name the view's source wrong; leave its
+//side inputs out of its recipes; name its tree instead of carrying its description.
+TEST(cidcache_an_open_lines_view_makes_the_files_it_writes)
+{
+    const fs::path D = Fresh("openw"), Cache = Fresh("openwcache");
+    const std::string Disc = std::string(200, '\0') + "HELLOWORLD";
+    Put(D / "disc.img", Disc);
+    const std::string Desc = R"J({"NAME": "w", "ISA": 10, "MODE": "VIEW", "NAMES": "utf-8", "TABLES": {"hdr": [67, 85, 69, 58]}, "ENTRY": "@v",
+        "CODE": ["@v", "echar 120", "wtab hdr", "epart 200 5", "efin", "echar 121", "efinish 205 5", "end"]})J";
+    const std::string CDisc = CidOf(Disc), CX = CidOf("CUE:HELLO"), CY = CidOf("WORLD");
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tW\tvmdesc\t1\tdesc/W.json\nopen\t" + CDisc + "\tW\n"}, {"desc/W.json", Desc} });
+    const auto F = CidCache::Folder(D, Cache);
+    const auto Find = [&](const std::string &C) -> const CidCache::Produced * { for (const auto &X : F) if (X.Cid == C) return &X; return nullptr; };
+    CHECK(Find(CY) && Find(CY)->Recipe["kind"] == "range");
+    CHECK(Find(CX) && Find(CX)->Recipe["kind"] == "view" && Find(CX)->Recipe["path"] == "x" && Find(CX)->Recipe["src"] == CDisc && Find(CX)->State == 1);
+    std::set<std::string> Missing;
+    const nlohmann::json R = CidCache::Recipes({ D }, { CX, CY }, Cache, Missing);
+    CHECK(Missing.empty());
+    CHECK(R.contains(CDisc));                                                 // what the view reads comes too
+    { const fs::path RF = D / "r.json"; Put(RF, R.dump());
+      json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ { {"type", "cids"}, {"source", RF.string()}, {"target", "G"},
+                  {"files", json::array({ json::array({ "x.cue", 9, CX }), json::array({ "y", 5, CY }) })} } })} };
+      std::string Err; Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+      CHECK_EQ(ReadAll(S, "G/x.cue"), std::string("CUE:HELLO"));
+      CHECK_EQ(ReadAll(S, "G/y"), std::string("WORLD")); }
+    //a view reading a side input: the side comes with its recipes (Deps), and the view is given it
+    const std::string Sided = R"J({"NAME": "s", "ISA": 10, "MODE": "VIEW", "NAMES": "utf-8", "SIDES": 2, "REGISTERS": {"x": 1}, "ENTRY": "@v",
+        "CODE": ["@v", "echar 115", "set x (sbyte 1 0)", "wbyte x", "epart 200 2", "efin", "end"]})J";
+    Put(D / "side.bin", "!");
+    const std::string CSide = CidOf("!"), CS = CidOf("!HE");
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CDisc + "," + CSide + "\tS\n"}, {"desc/S.json", Sided} });
+    const auto F2 = CidCache::Folder(D, Cache);
+    CHECK(std::any_of(F2.begin(), F2.end(), [&](const CidCache::Produced &X) { return X.Cid == CS && X.Recipe["kind"] == "view" && X.Recipe["sides"] == json::array({ CSide }); }));
+    { std::set<std::string> M2;
+      const nlohmann::json R2 = CidCache::Recipes({ D }, { CS }, Cache, M2);
+      CHECK(M2.empty()); CHECK(R2.contains(CSide)); CHECK(R2.contains(CDisc));
+      const fs::path RF = D / "r2.json"; Put(RF, R2.dump());
+      json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ { {"type", "cids"}, {"source", RF.string()}, {"target", "G"},
+                  {"files", json::array({ json::array({ "s", 3, CS }) })} } })} };
+      std::string Err; Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+      CHECK_EQ(ReadAll(S, "G/s"), std::string("!HE")); }
+    //the tree goes: what the view writes stands (its description inline, the text the cache ran), as long as what it
+    //views is here
+    fs::remove(D / "disc.vgtz");
+    StoreZip(D / "other.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CDisc + "," + CSide + "\tS\n"}, {"desc/S.json", Sided} });
+    { const auto F3 = CidCache::Folder(D, Cache);
+      const auto It = std::find_if(F3.begin(), F3.end(), [&](const CidCache::Produced &X) { return X.Cid == CS; });
+      CHECK(It != F3.end() && !It->Recipe.contains("file") && It->Recipe.contains("description")); }
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A tree's zpatch line (one zstd frame over its base's whole bytes as prefix, what `zstd --patch-from` writes): the
+//cache keeps it as a zpatch recipe over the base, its base comes with it, and the mount reads it. Teeth: leave the base
+//out of its recipes; accept a zpatch line over 64 MiB.
+TEST(cidcache_a_zpatch_line_makes_its_file_over_its_base)
+{
+    const fs::path D = Fresh("zp"), Cache = Fresh("zpcache");
+    std::string Base, Target;
+    for (int I = 0; I < 2000; ++I) Base += "assembly " + std::to_string(I) + " of wine-mono 7.4.0\n";
+    Target = Base; Target.replace(500, 5, "8.1.0"); Target += "one more line\n";
+    Put(D / "old.bin", Base);
+    ZSTD_CCtx *C = ZSTD_createCCtx();
+    ZSTD_CCtx_setParameter(C, ZSTD_c_compressionLevel, 19);
+    ZSTD_CCtx_refPrefix(C, Base.data(), Base.size());
+    std::string P(ZSTD_compressBound(Target.size()), '\0');
+    P.resize(ZSTD_compress2(C, P.data(), P.size(), Target.data(), Target.size()));
+    ZSTD_freeCCtx(C);
+    const std::string CB = CidOf(Base), CT = CidOf(Target);
+    StoreZip(D / "z.vgtz", { {"TREE.txt", "VGTREE 2\nzpatch\tnew.bin\t" + std::to_string(Target.size()) + "\t" + CT + "\t" + CB + "\tpatch/n.zst\n"}, {"patch/n.zst", P} });
+    const auto F = CidCache::Folder(D, Cache);
+    const auto It = std::find_if(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == CT; });
+    CHECK(It != F.end() && It->Recipe["kind"] == "zpatch" && It->Recipe["src"] == CB && It->State == 1);
+    std::set<std::string> Missing;
+    const nlohmann::json R = CidCache::Recipes({ D }, { CT }, Cache, Missing);
+    CHECK(Missing.empty()); CHECK(R.contains(CB));
+    { const fs::path RF = D / "r.json"; Put(RF, R.dump());
+      json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ { {"type", "cids"}, {"source", RF.string()}, {"target", "G"},
+                  {"files", json::array({ json::array({ "new.bin", Target.size(), CT }) })} } })} };
+      std::string Err; Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+      CHECK(ReadAll(S, "G/new.bin") == Target); }
+    //a zpatch line over 64 MiB refuses its tree
+    StoreZip(D / "z.vgtz", { {"TREE.txt", "VGTREE 2\nzpatch\tnew.bin\t67108865\t" + CT + "\t" + CB + "\tpatch/n.zst\n"}, {"patch/n.zst", P} });
+    const auto F2 = CidCache::Folder(D, Cache);
+    CHECK(std::none_of(F2.begin(), F2.end(), [&](const CidCache::Produced &X) { return X.Cid == CT; }));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
 //Completeness (27.3): a package's files are made by its own storage or by the packages of what it takes from; a file
 //nothing makes is an error naming it, and one made only by a package it does not take from is one too. Teeth: count
 //only the package's own folder; follow the packages of nodes it does not take from; report a file that is made.
+//Read the node by its File (the catalog's index keeps none for a gen 10 node: its GEN10 marker names the path); read a
+//node file that changed since the library was read.
 TEST(cidcache_completeness_names_each_file_nothing_makes)
 {
     const fs::path Root = Fresh("complete"), Cache = Fresh("completecache");
@@ -241,11 +333,16 @@ TEST(cidcache_completeness_names_each_file_nothing_makes)
     NodeIndex Idx;
     ManifestModel::ScanBundleNodes(A, Idx); ManifestModel::ScanBundleNodes(B, Idx); ManifestModel::ScanBundleNodes(C, Idx);
     CHECK_EQ(Idx.Nodes.size(), (size_t)3);
+    for (auto &[K, N] : Idx.Nodes) N.File.clear();                           // (as the catalog's index holds them: no File)
     std::vector<std::string> Errors;
     Validate::Completeness(Idx, Cache, Errors);
     CHECK_EQ(Errors.size(), (size_t)2);
     const auto Has = [&](const std::string &S) { return std::any_of(Errors.begin(), Errors.end(), [&](const std::string &E) { return E.find(S) != std::string::npos; }); };
     CHECK(Has("B.json: c.bin")); CHECK(Has("B.json: gone.bin")); CHECK(!Has("again.bin")); CHECK(!Has("A.json"));
+    //a node file changed since the library was read: told, never read as the node it was
+    Put(B / "B.json", json({ {"LABEL", "B"}, {"FILES", json::object()} }).dump());
+    Errors.clear(); Validate::Completeness(Idx, Cache, Errors);
+    CHECK(Has("changed since the library was read")); CHECK(!Has("B.json: gone.bin"));
     fs::remove_all(Root); fs::remove_all(Cache);
 }
 

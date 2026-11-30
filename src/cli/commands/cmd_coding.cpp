@@ -352,7 +352,7 @@ VG_COMMANDS
         "tree make", "make a .vgtz: the target install's files read from its bases where they are found, the rest added",
         "--bases: a JSON list, in BASE_SOURCES order: {\"cid\", \"kind\": \"view\"|\"zip\"|\"file\"|\"tree\", \"path\", \"content\" (a view's), \"bases\" (a tree's own, as these)}; a zip's or file's "
         "\"bytes\", and a view's \"content\", may be {\"kind\": \"delta\", \"path\": a .vgdelta, \"bases\": [bytes…]}: read through the delta, never rebuilt. "
-        "Each target file is matched whole against every base file (BASE); else against the base file of its own path or name "
+        "Each target file is matched whole against every base file (BASE); else against the base file of its own path, of its path below its first folder, or of its name "
         "(DELTA: the copy runs the delta matcher finds, the rest added); else ADD. --target: the install, a folder or a STORE zip; or --target-bytes: a JSON file of its bytes (a delta chain, as above). "
         "The tree is verified file by file against the target before it is named. --work: scratch (the SSD).",
         { AsPath(Pos("tree", "the .vgtz to write")), AsPath(Opt("target", "the install: a folder or a STORE zip")), AsPath(Opt("target-bytes", "the install zip's bytes as JSON (a delta over its bases)")), AsPath(Opt("bases", "the bases JSON")),
@@ -370,7 +370,10 @@ VG_COMMANDS
             for (const auto &B : BJ) { T.bases.push_back(B.value("cid", std::string())); Bases.push_back(LoadTreeBase(B)); }
             //every base file by (size, hash); by path; by name
             std::map<std::pair<uint64_t, uint64_t>, std::vector<std::pair<uint32_t, size_t>>> ByHash;
-            std::map<std::string, std::vector<std::pair<uint32_t, size_t>>> ByPath, ByName;
+            std::map<std::string, std::vector<std::pair<uint32_t, size_t>>> ByPath, ByTail, ByName;
+            //a path with its first folder dropped (a release that renames its root folder, wine-mono-7.4.0/… then
+            //wine-mono-8.1.0/…: every file at a new path, the same one below it)
+            const auto Tail = [](const std::string &P) { const size_t S = P.find('/'); return S == std::string::npos ? std::string() : P.substr(S + 1); };
             uint64_t BaseBytes = 0;
             for (uint32_t i = 0; i < Bases.size(); ++i)
                 for (size_t k = 0; k < Bases[i].files.size(); ++k)
@@ -379,6 +382,7 @@ VG_COMMANDS
                     BaseBytes += F.second->size();
                     ByHash[{ F.second->size(), HashOf(*F.second) }].push_back({ i, k });
                     ByPath[F.first].push_back({ i, k });
+                    if (const std::string Tl = Tail(F.first); !Tl.empty()) ByTail[Tl].push_back({ i, k });
                     std::string N = F.first.substr(F.first.rfind('/') == std::string::npos ? 0 : F.first.rfind('/') + 1);
                     for (char &c : N) c = (char)std::tolower((unsigned char)c);
                     ByName[N].push_back({ i, k });
@@ -465,11 +469,14 @@ VG_COMMANDS
                         for (const auto &[i, k] : It->second)
                             if (SameBytes(*X.bytes, *Bases[i].files[k].second)) { E.op = vgtree::Entry::Same; E.base = i; E.basePath = Bases[i].files[k].first; Done = true; ++NSame; BytesBase += E.size; break; }
                 if (!Done && E.size && E.size <= (512ull << 20))
-                {   //its counterpart: the base file of its path, else of its name (case aside, one such)
+                {   //its counterpart: the base file of its path, else of its path below its first folder (one such), else
+                    //of its name (case aside, one such)
                     std::string N = X.path.substr(X.path.rfind('/') == std::string::npos ? 0 : X.path.rfind('/') + 1);
                     for (char &c : N) c = (char)std::tolower((unsigned char)c);
                     const std::vector<std::pair<uint32_t, size_t>> *C = nullptr;
+                    const std::string Tl = Tail(X.path);
                     if (const auto P = ByPath.find(X.path); P != ByPath.end()) C = &P->second;
+                    else if (const auto Tq = Tl.empty() ? ByTail.end() : ByTail.find(Tl); Tq != ByTail.end() && Tq->second.size() == 1) C = &Tq->second;
                     else if (const auto Q = ByName.find(N); Q != ByName.end() && Q->second.size() == 1) C = &Q->second;
                     if (C && !C->empty())
                     {

@@ -1341,13 +1341,17 @@ void Completeness(const NodeIndex &Idx, const std::filesystem::path &CacheDir, s
         for (const Node *N : Ns)
         {
             for (const std::string &R : N->Refs) Todo.push_back(R);
-            std::ifstream In(N->File, std::ios::binary);
-            const nlohmann::ordered_json J = nlohmann::ordered_json::parse(In, nullptr, false);
+            //its file's bytes, as its reader found them (the catalog's index keeps no File for a node: its GEN10 marker
+            //names the path and the CID the bytes must still have)
+            const std::string Name = (*N->Json)["GEN10"].value("FILE", N->Cid);
+            std::string Bytes, Why;
+            if (!NodeGraph::Gen10Bytes(*N->Json, Bytes, &Why)) { Errors.push_back(Dir.filename().string() + ": " + Name + ": " + Why); continue; }
+            const nlohmann::ordered_json J = NodeGraph::ParseBounded(Bytes);
             const auto Collect = [&](const nlohmann::ordered_json &F) {
                 if (!F.is_object()) return;
                 for (const auto &[P, V] : F.items())
                     if (P.find('#') == std::string::npos && V.is_array() && V.size() >= 2 && V[1].is_string())
-                        Need.emplace(V[1].get<std::string>(), N->File.filename().string() + ": " + P);
+                        Need.emplace(V[1].get<std::string>(), Name + ": " + P);
             };
             if (J.is_object() && J.contains("FILES")) Collect(J["FILES"]);
             if (J.is_object() && J.contains("WHEN") && J["WHEN"].is_object()) for (const auto &[C, T] : J["WHEN"].items()) if (T.contains("FILES")) Collect(T["FILES"]);

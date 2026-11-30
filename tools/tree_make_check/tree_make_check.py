@@ -160,6 +160,20 @@ run("--json", "tree", "make", P("t5.vgtz"), "--target", T5, "--bases", b5, "--wo
 o = ops(P("t5.vgtz")); expect("over its predecessor: the patched file same", o.get("Game/config.ini"), "same")
 expect("a deleted file is absent", "Game/new.txt" in o, False)
 
+# ---- 5b. a release that renames its root folder (wine-mono-7.4.0/ then wine-mono-8.1.0/): each file matched with the
+# base file of its path below its first folder, the name alone being in two places
+lib = bytes((i * 13 + i // 97) & 0xFF for i in range(200000)); gac = bytes((i * 29 + 5) & 0xFF for i in range(200000))
+zip_store(P("mono.zip"), [("wine-mono-7.4.0/lib/a.dll", lib), ("wine-mono-7.4.0/gac/a.dll", gac)])
+TM = P("tmono"); shutil.rmtree(TM, ignore_errors=True)
+write(os.path.join(TM, "wine-mono-8.1.0/lib/a.dll"), lib[:90000] + b"8.1.0 changed this" + lib[90000:])
+write(os.path.join(TM, "wine-mono-8.1.0/gac/a.dll"), gac[:150000] + bytes(500) + gac[150000:])
+run("--json", "tree", "make", P("tm.vgtz"), "--target", TM, "--bases", jsonfile("bm.json", [{"cid": "bafymono", "kind": "zip", "path": P("mono.zip")}]), "--work", W)
+o = ops(P("tm.vgtz"))
+expect("a renamed root: lib's file over its own", o.get("wine-mono-8.1.0/lib/a.dll"), "pieces")
+expect("a renamed root: the GAC's file over its own", o.get("wine-mono-8.1.0/gac/a.dll"), "pieces")
+pl = {l.split("\t")[1]: l for l in table(P("tm.vgtz"))}
+expect("a renamed root: matched below the root", "wine-mono-7.4.0/lib/a.dll" in pl.get("wine-mono-8.1.0/lib/a.dll", "") and "gac" not in pl.get("wine-mono-8.1.0/lib/a.dll", ""), True)
+
 # ---- 6. refusals
 jsonfile("notlist.json", {"kind": "zip"})
 run("--json", "tree", "make", P("x.vgtz"), "--target", T, "--bases", P("notlist.json"), "--work", W, ok=False)
@@ -182,4 +196,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (6 groups)")
+print("tree_make_check: OK (7 groups)")

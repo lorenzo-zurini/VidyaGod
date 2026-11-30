@@ -116,9 +116,11 @@ VG_COMMANDS
         "cids plugins", "the format plugins built into this build (src/plugins): each encoding, its version, what it does",
         "Generation 10 storage reads containers through format plugins (MetaPackageFormat 26.4): plain C, built in, named by "
         "their encoding and versioned. A tree names one in its enc lines; one this build lacks makes nothing here. "
-        "--file: whether a file is one of a plugin's, and its members (name, size, where).",
-        { Opt("name", "only this encoding"), AsPath(Opt("file", "a container to list with the plugin that recognises it")) },
-        { "cids plugins", "cids plugins --file disc.iso" },
+        "--file: whether a file is one of a plugin's, and its members (name, size, where, and its extents: [at, n] ranges of the "
+        "container or of the decoded content); --sides: the files a plugin reads beside it, in its order (Inno Setup's setup program).",
+        { Opt("name", "only this encoding"), AsPath(Opt("file", "a container to list with the plugin that recognises it")),
+          Opt("sides", "its side inputs, comma-separated paths, in the plugin's order") },
+        { "cids plugins", "cids plugins --file disc.iso", "cids plugins --name INNO --file setup-1.bin --sides setup.exe" },
         { "vg_plugin_find", "plugins::Find", "plugins::List", "plugins::CodedSource" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             json Out = json::array();
@@ -136,12 +138,31 @@ VG_COMMANDS
                     FdByteSource F(Fd, St.size, true);
                     vg_reader R{ &F, F.size(), [](void *C, uint64_t At, void *B, size_t N) { return static_cast<ByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; } };
                     X["recognises"] = (*P)->recognise(&R) == 1;
-                    if (X["recognises"].get<bool>())
+                    std::vector<std::shared_ptr<ByteSource>> Sides;
+                    if (A.contains("sides"))
+                        for (std::string Rest = Command::Str(A, "sides"); !Rest.empty();)
+                        {
+                            const size_t C = Rest.find(',');
+                            const std::string S = Rest.substr(0, C);
+                            Rest = C == std::string::npos ? std::string() : Rest.substr(C + 1);
+                            if (S.empty()) continue;
+                            HostIO::Fd Sd = HostIO::Open(S, O_RDONLY);
+                            if (Sd < 0) throw Command::BadArgs("cannot read " + S);
+                            HostIO::Stat Ss; HostIO::Fstat(Sd, Ss);
+                            Sides.push_back(std::make_shared<FdByteSource>(Sd, Ss.size, true));
+                        }
+                    if (X["recognises"].get<bool>() && Sides.size() != (*P)->nsides)
+                        X["error"] = std::string((*P)->name) + " reads " + std::to_string((*P)->nsides) + " side input(s); --sides gave " + std::to_string(Sides.size());
+                    else if (X["recognises"].get<bool>())
                     {
                         std::vector<plugins::Member> Ms;
-                        if (!plugins::List(**P, F, Ms, Err)) X["error"] = Err;
+                        if (!plugins::List(**P, F, Ms, Err, Sides)) X["error"] = Err;
                         json L = json::array();
-                        for (const auto &M : Ms) L.push_back({ {"path", M.path}, {"size", M.size}, {"kind", M.kind}, {"in", M.where == VG_IN_CONTAINER ? "container" : "content"} });
+                        for (const auto &M : Ms)
+                        {
+                            json E = json::array(); for (const auto &Ex : M.extents) E.push_back(json::array({ Ex.at, Ex.n }));
+                            L.push_back({ {"path", M.path}, {"size", M.size}, {"kind", M.kind}, {"in", M.where == VG_IN_CONTAINER ? "container" : "content"}, {"extents", std::move(E)} });
+                        }
                         X["members"] = std::move(L);
                     }
                 }

@@ -31,7 +31,7 @@ namespace CidCache
 namespace
 {
 
-constexpr int kVersion = 3;   // (3: open lines keep their plugin, version and side inputs)
+constexpr int kVersion = 4;   // (3: open lines keep their plugin, version and side inputs; 4: and the files their views write)
 //a tree comes from a peer (26.3)
 constexpr size_t kMaxLines = 1u << 22, kMaxPieces = 1u << 24, kMaxAddress = 4096;
 constexpr uint64_t kMaxTable = 256ull << 20;
@@ -201,6 +201,12 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
             if (F.size() != 6) return Bad("patch <base CID> <patch member>");
             R["kind"] = "patch"; R["file"] = Name; R["src"] = F[4]; R["member"] = F[5];
         }
+        else if (F[0] == "zpatch")                                       // one zstd frame over its base as prefix (--patch-from)
+        {
+            if (F.size() != 6) return Bad("zpatch <base CID> <patch member>");
+            if (Size > (64ull << 20)) return Bad("a zpatch file is at most 64 MiB");
+            R["kind"] = "zpatch"; R["file"] = Name; R["src"] = F[4]; R["member"] = F[5];
+        }
         else if (F[0] == "coded")
         {
             if (F.size() != 7) return Bad("coded <ENC> <rec member> <content CID>[,<side CID>…]");
@@ -310,8 +316,8 @@ std::vector<std::string> Deps(const json &R)
 {
     std::vector<std::string> O;
     const std::string K = R.value("kind", std::string());
-    if ((K == "zipmember" || K == "range" || K == "patch" || K == "coded") && R.contains("src") && R["src"].is_string()) O.push_back(R["src"].get<std::string>());
-    if (K == "coded" && R.contains("sides")) for (const auto &S : R["sides"]) if (S.is_string()) O.push_back(S.get<std::string>());
+    if ((K == "zipmember" || K == "range" || K == "patch" || K == "zpatch" || K == "coded" || K == "view") && R.contains("src") && R["src"].is_string()) O.push_back(R["src"].get<std::string>());
+    if ((K == "coded" || K == "view") && R.contains("sides")) for (const auto &S : R["sides"]) if (S.is_string()) O.push_back(S.get<std::string>());
     if (K == "pieces" && R.contains("pieces"))
         for (const auto &P : R["pieces"]) if (P.is_array() && P.size() == 3 && P[0].is_string()) O.push_back(P[0].get<std::string>());
     return O;
@@ -319,7 +325,7 @@ std::vector<std::string> Deps(const json &R)
 
 int Preference(const json &R)
 {
-    static const std::vector<std::string> K = { "plain", "zipmember", "new", "range", "pieces", "patch", "coded" };
+    static const std::vector<std::string> K = { "plain", "zipmember", "new", "range", "pieces", "patch", "zpatch", "coded", "view" };
     const auto It = std::find(K.begin(), K.end(), R.value("kind", std::string()));
     return static_cast<int>(It - K.begin());
 }
@@ -331,7 +337,7 @@ enum class Made { Yes, Wrong, Unread };
 Made Makes(cidstore::Store &St, const std::string &C, const json &R, std::string &Why)
 {
     cidstore::Recipe X;
-    if (!cidstore::ParseRecipe(R, X, Why)) return Made::Wrong;
+    if (!cidstore::ParseRecipe(R, X, Why)) return Made::Unread;        // (another build's, perhaps: never recorded as wrong)
     St.put(C, std::move(X));
     auto B = St.get(C, Why);
     const std::string Got = B ? CidOfSource(*B) : std::string();
@@ -379,7 +385,7 @@ std::map<std::string, const json *> Choose(std::map<std::string, std::vector<Can
                 const auto D = Deps(*X.R);
                 if (!std::all_of(D.begin(), D.end(), [&](const std::string &Y) { return Chosen.count(Y) > 0; })) continue;
                 std::string Why;
-                if (*X.State == 1) { cidstore::Recipe Y; if (!cidstore::ParseRecipe(*X.R, Y, Why)) { *X.State = -1; continue; } St.put(C, std::move(Y)); }
+                if (*X.State == 1) { cidstore::Recipe Y; if (!cidstore::ParseRecipe(*X.R, Y, Why)) continue; St.put(C, std::move(Y)); }   // (this build cannot read it: left as it was)
                 else
                 {
                     const Made M = Makes(St, C, *X.R, Why);
@@ -525,8 +531,15 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
                     for (const auto &E : Es2)
                     {
                         if (E.dir) continue;
-                        if (std::any_of(E.fromData.begin(), E.fromData.end(), [](bool B) { return B; })) continue;   // written bytes: a tree's to make
-                        Keep(E.extents, E.size(), coding::ViewFileBytes(E, Src));
+                        if (std::none_of(E.fromData.begin(), E.fromData.end(), [](bool B) { return B; })) { Keep(E.extents, E.size(), coding::ViewFileBytes(E, Src)); continue; }
+                        //bytes the view writes (a cue sheet from a disc's table of contents: never stored): made by the
+                        //view each time, a member of its listing. Its description goes inline, the very text run here (a
+                        //tree renamed or rewritten later leaves this record standing: it names no tree)
+                        const auto B = coding::ViewFileBytes(E, Src);
+                        const std::string MC = B ? CidOfSource(*B) : std::string();
+                        if (MC.empty()) continue;
+                        json R = { {"kind", "view"}, {"size", E.size()}, {"src", C}, {"path", E.path}, {"description", Op.Desc}, {"sides", Op.Sides} };
+                        Ps.push_back(json::array({ MC, std::move(R), 1 }));
                     }
             }
             else
