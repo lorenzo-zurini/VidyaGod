@@ -143,8 +143,7 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
                 if (E->second.Version != 1) { LogWarn("CidCache::Folder", Name + ": an open line by vmdesc " + std::to_string(E->second.Version) + ", which this build does not have"); continue; }
                 std::string D;
                 if (!ReadMember(Z, E->second.Desc, D)) return Bad("its description does not read");
-                if (!SideCids.empty()) return Bad("a VIEW description's open line names no side inputs");
-                Op.push_back({ Opened, "vmdesc", 1, std::move(D), {} });
+                Op.push_back({ Opened, "vmdesc", 1, std::move(D), SideCids });   // (its side inputs: as many as the description reads, checked when it runs)
             }
             else if (const vg_plugin *Pl = plugins::Find(E->second.Plugin, E->second.Version))
             {
@@ -514,8 +513,14 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
             {
                 coding::Description D;
                 std::vector<coding::ViewEntry> Es2;
-                if (!coding::Read(Op.Desc, D, Why) || !D.view || !coding::RunView(D, *Src, Es2, Why))
-                { if (Why.empty()) Why = "its description is no VIEW"; Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": " + Why); }
+                bool Ok = coding::Read(Op.Desc, D, Why) && D.view;
+                if (Ok)
+                {   //side 0 is the opened file itself; the line names the others, in the description's order
+                    const size_t Reads = D.sides ? D.sides - 1u : 0u;
+                    if (SideBytes.size() != Reads) { Ok = false; Why = "its description reads " + std::to_string(Reads) + " side input(s), the line names " + std::to_string(SideBytes.size()); }
+                }
+                if (Ok) Ok = coding::RunView(D, *Src, Es2, Why, 1ull << 32, SideBytes);
+                if (!Ok) { if (Why.empty()) Why = "its description is no VIEW"; Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": " + Why); }
                 else
                     for (const auto &E : Es2)
                     {
