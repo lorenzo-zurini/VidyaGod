@@ -225,7 +225,8 @@ TEST(cidcache_an_open_line_makes_the_files_a_plain_file_holds)
 //An `open` line's VIEW that WRITES bytes of its own into a file (a cue sheet from a disc's table of contents, never
 //stored): the cache keeps it as a member of the view (made by the view each time), and the mount reads it. Teeth: skip
 //written files (as before); write the view's own bytes after the viewed ones; name the view's source wrong; leave its
-//side inputs out of its recipes; name its tree instead of carrying its description.
+//side inputs out of its recipes; name its tree instead of carrying its description; open only the first of joined
+//files (a disc's later tracks); name a joined member's pieces by the whole instead of each file.
 TEST(cidcache_an_open_lines_view_makes_the_files_it_writes)
 {
     const fs::path D = Fresh("openw"), Cache = Fresh("openwcache");
@@ -265,6 +266,29 @@ TEST(cidcache_an_open_lines_view_makes_the_files_it_writes)
                   {"files", json::array({ json::array({ "s", 3, CS }) })} } })} };
       std::string Err; Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
       CHECK_EQ(ReadAll(S, "G/s"), std::string("!HE")); }
+    //several files joined in order (a disc's tracks): `open A+B`, a member across the join made of pieces of each by its
+    //own CID, a written member's recipe naming them all (srcs)
+    { const fs::path D2 = Fresh("openj"), C2 = Fresh("openjcache");
+      Put(D2 / "t1.bin", std::string(200, '\0') + "HELLO"); Put(D2 / "t2.bin", "WORLD");
+      const std::string CT1 = CidOf(std::string(200, '\0') + "HELLO"), CT2 = CidOf("WORLD");
+      const std::string Jd = R"J({"NAME": "j", "ISA": 10, "MODE": "VIEW", "NAMES": "utf-8", "TABLES": {"hdr": [67, 85, 69, 58]}, "ENTRY": "@v",
+          "CODE": ["@v", "echar 120", "wtab hdr", "epart 200 7", "efin", "echar 121", "efinish 202 6", "end"]})J";
+      StoreZip(D2 / "j.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tJ\tvmdesc\t1\tdesc/J.json\nopen\t" + CT1 + "+" + CT2 + "\tJ\n"}, {"desc/J.json", Jd} });
+      const auto F4 = CidCache::Folder(D2, C2);
+      const auto Find4 = [&](const std::string &C) -> const CidCache::Produced * { for (const auto &X : F4) if (X.Cid == C) return &X; return nullptr; };
+      const std::string CY4 = CidOf("LLOWOR"), CX4 = CidOf("CUE:HELLOWO");
+      CHECK(Find4(CY4) && Find4(CY4)->Recipe["kind"] == "pieces" && Find4(CY4)->Recipe["pieces"] == json::array({ json::array({ CT1, 202, 205 }), json::array({ CT2, 0, 3 }) }));
+      CHECK(Find4(CX4) && Find4(CX4)->Recipe["kind"] == "view" && Find4(CX4)->Recipe["srcs"] == json::array({ CT1, CT2 }) && !Find4(CX4)->Recipe.contains("src"));
+      std::set<std::string> M4;
+      const nlohmann::json R4 = CidCache::Recipes({ D2 }, { CX4, CY4 }, C2, M4);
+      CHECK(M4.empty()); CHECK(R4.contains(CT1)); CHECK(R4.contains(CT2));
+      const fs::path RF = D2 / "r.json"; Put(RF, R4.dump());
+      json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ { {"type", "cids"}, {"source", RF.string()}, {"target", "G"},
+                  {"files", json::array({ json::array({ "x.cue", 11, CX4 }), json::array({ "y", 6, CY4 }) })} } })} };
+      std::string Err; Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+      CHECK_EQ(ReadAll(S, "G/x.cue"), std::string("CUE:HELLOWO"));
+      CHECK_EQ(ReadAll(S, "G/y"), std::string("LLOWOR"));
+      fs::remove_all(D2); fs::remove_all(C2); }
     //the tree goes: what the view writes stands (its description inline, the text the cache ran), as long as what it
     //views is here
     fs::remove(D / "disc.vgtz");

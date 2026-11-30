@@ -131,9 +131,10 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
         }
         if (F[0] == "open")                                              // a file read through a plugin (its members: Folder)
         {
-            if (F.size() != 3 || F[1].empty()) return Bad("open <CID>[,<side CID>…] <ENC>");
+            if (F.size() != 3 || F[1].empty()) return Bad("open <CID>[+<CID>…][,<side CID>…] <ENC>");
             auto Ins = Split(F[1], ",");
-            const std::string Opened = Ins[0];
+            const std::string Opened = Ins[0];                             // (several files joined in order: CIDs between '+')
+            for (const auto &X : Split(Opened, "+")) if (X.empty()) return Bad("an empty file among what an open line joins");
             std::vector<std::string> SideCids(Ins.begin() + 1, Ins.end());
             for (const auto &X : SideCids) if (X.empty()) return Bad("an empty side input");
             const auto E = Encs.find(F[2]);
@@ -317,6 +318,7 @@ std::vector<std::string> Deps(const json &R)
     std::vector<std::string> O;
     const std::string K = R.value("kind", std::string());
     if ((K == "zipmember" || K == "range" || K == "patch" || K == "zpatch" || K == "coded" || K == "view") && R.contains("src") && R["src"].is_string()) O.push_back(R["src"].get<std::string>());
+    if (K == "view" && R.contains("srcs")) for (const auto &S : R["srcs"]) if (S.is_string()) O.push_back(S.get<std::string>());
     if ((K == "coded" || K == "view") && R.contains("sides")) for (const auto &S : R["sides"]) if (S.is_string()) O.push_back(S.get<std::string>());
     if (K == "pieces" && R.contains("pieces"))
         for (const auto &P : R["pieces"]) if (P.is_array() && P.size() == 3 && P[0].is_string()) O.push_back(P[0].get<std::string>());
@@ -500,18 +502,44 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
                 if (B && CidOfSource(*B) != Want2) { B = nullptr; W = "what the folder makes of it is not its bytes"; }
                 return B;
             };
-            std::shared_ptr<ByteSource> Src = Bytes(C, Why);
+            //what it opens: one file, or several joined in order (a disc's tracks: a CUE view's content is all of them)
+            const std::vector<std::string> Parts = Split(C, "+");
+            std::vector<std::pair<std::string, uint64_t>> PartAt;            // each part's CID and where it starts in the whole
+            std::shared_ptr<ByteSource> Src;
+            {
+                std::vector<std::shared_ptr<ByteSource>> Ps0; uint64_t At = 0;
+                for (const std::string &P : Parts)
+                {
+                    auto B = Bytes(P, Why);
+                    if (!B) { Ps0.clear(); if (Parts.size() > 1) Why = P + ": " + Why; break; }
+                    PartAt.push_back({ P, At }); At += B->size(); Ps0.push_back(std::move(B));
+                }
+                if (!Ps0.empty()) Src = Ps0.size() == 1 ? Ps0[0] : std::make_shared<ConcatByteSource>(Ps0);
+            }
             std::vector<std::shared_ptr<ByteSource>> SideBytes;
             for (const auto &X : Op.Sides) { if (!Src) break; auto B = Bytes(X, Why); if (!B) { Src = nullptr; Why = "its side input " + X + ": " + Why; break; } SideBytes.push_back(std::move(B)); }
             json Ps = json::array();
-            //a member, by ranges of the opened file: hashed, and kept as a range or pieces of it
+            //a member, by ranges of what it opens: hashed, and kept as a range or pieces of the files it lies in (a range
+            //over joined files is split where they meet, each piece named by its own file's CID)
             const auto Keep = [&](const std::vector<std::pair<uint64_t, uint64_t>> &Ext, uint64_t Size, const std::shared_ptr<ByteSource> &Bytes) {
                 const std::string MC = Bytes ? CidOfSource(*Bytes) : std::string();
                 if (MC.empty()) return;
+                json P2 = json::array();
+                for (const auto &[A0, Ln0] : Ext)
+                    for (uint64_t A = A0, Ln = Ln0; Ln;)
+                    {
+                        size_t I = PartAt.size() - 1;
+                        while (I > 0 && PartAt[I].second > A) --I;
+                        const uint64_t End = I + 1 < PartAt.size() ? PartAt[I + 1].second : Src->size();
+                        const uint64_t N = std::min(Ln, End - A), Off = A - PartAt[I].second;
+                        if (!P2.empty() && P2.back()[0] == PartAt[I].first && P2.back()[2].get<uint64_t>() == Off) P2.back()[2] = Off + N;
+                        else P2.push_back(json::array({ PartAt[I].first, Off, Off + N }));
+                        A += N; Ln -= N;
+                    }
                 json R = { {"size", Size} };
                 if (Size == 0) R["kind"] = "new";
-                else if (Ext.size() == 1) { R["kind"] = "range"; R["src"] = C; R["a"] = Ext[0].first; R["b"] = Ext[0].first + Ext[0].second; }
-                else { R["kind"] = "pieces"; json P2 = json::array(); for (const auto &[A, Ln] : Ext) if (Ln) P2.push_back(json::array({ C, A, A + Ln })); R["pieces"] = std::move(P2); }
+                else if (P2.size() == 1) { R["kind"] = "range"; R["src"] = P2[0][0]; R["a"] = P2[0][1]; R["b"] = P2[0][2]; }
+                else { R["kind"] = "pieces"; R["pieces"] = std::move(P2); }
                 Ps.push_back(json::array({ MC, std::move(R), 1 }));
             };
             if (!Src) { Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": " + Why); }
@@ -538,7 +566,8 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
                         const auto B = coding::ViewFileBytes(E, Src);
                         const std::string MC = B ? CidOfSource(*B) : std::string();
                         if (MC.empty()) continue;
-                        json R = { {"kind", "view"}, {"size", E.size()}, {"src", C}, {"path", E.path}, {"description", Op.Desc}, {"sides", Op.Sides} };
+                        json R = { {"kind", "view"}, {"size", E.size()}, {"path", E.path}, {"description", Op.Desc}, {"sides", Op.Sides} };
+                        if (Parts.size() == 1) R["src"] = C; else R["srcs"] = Parts;
                         Ps.push_back(json::array({ MC, std::move(R), 1 }));
                     }
             }
