@@ -227,11 +227,10 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
 }
 
 //What one storage file produces: its own CID; a STORE zip's stored members; a tree's lines (all, or none)
-bool Produce(const fs::path &P, std::vector<Produced> &Out, Opens &Op, std::string &Err)
-{
+bool Produce(const fs::path &P, const std::string &Name, std::vector<Produced> &Out, Opens &Op, std::string &Err)
+{   //(Name: its path in the package folder, '/' between parts: a library's libraries/<maven path>/x.jar)
     auto Src = OpenSource(P, Err);
     if (!Src) return false;
-    const std::string Name = P.filename().string();
     const std::string Own = CidOfSource(*Src);
     if (Own.empty()) { Err = "its bytes do not read"; return false; }
     Out.push_back({ Own, { {"kind", "plain"}, {"size", Src->size()}, {"file", Name} }, 1 });
@@ -425,13 +424,27 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
     };
     std::error_code Ec;
     std::vector<fs::path> Es;
-    for (fs::directory_iterator It(Package, Ec), End; !Ec && It != End; It.increment(Ec))
+    //every file of the package, its folders' too (a library kept as libraries/<maven path>/x.jar; a linked folder into the
+    //live library, as the stage keeps unchanged storage): followed, each folder once (a link that comes back is not
+    //walked again), at most 32 deep; hidden names are scratch, never storage
     {
-        std::error_code Fe;
-        if (!It->is_regular_file(Fe)) continue;
-        const std::string N = It->path().filename().string();
-        if (N.empty() || N[0] == '.') continue;                           // hidden scratch
-        Es.push_back(It->path());
+        std::set<fs::path> Seen;
+        { std::error_code Ce; Seen.insert(fs::canonical(Package, Ce)); }
+        fs::recursive_directory_iterator It(Package, fs::directory_options::follow_directory_symlink | fs::directory_options::skip_permission_denied, Ec), End;
+        for (; !Ec && It != End; It.increment(Ec))
+        {
+            std::error_code Fe;
+            const std::string N = It->path().filename().string();
+            if (N.empty() || N[0] == '.') { if (It->is_directory(Fe)) It.disable_recursion_pending(); continue; }
+            if (It->is_directory(Fe))
+            {
+                std::error_code Ce;
+                if (It.depth() >= 31 || !Seen.insert(fs::canonical(It->path(), Ce)).second) It.disable_recursion_pending();
+                continue;
+            }
+            if (!It->is_regular_file(Fe)) continue;
+            Es.push_back(It->path());
+        }
     }
     if (Ec)                                                               // a folder that does not list: what was known stays
     {
@@ -443,7 +456,7 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
     bool Changed = !Old.contains("files");
     for (const fs::path &P : Es)
     {
-        const std::string N = P.filename().string();
+        const std::string N = P.lexically_relative(Package).generic_string();   // (its path in the folder: names repeat across folders)
         const json S = Stamp(P);
         json Rec;
         if (OldFiles.contains(N) && OldFiles[N].value("stamp", json()) == S && !S.is_null()) Rec = OldFiles[N];
@@ -454,7 +467,7 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
             std::vector<Produced> Pr; Opens Op; std::string Why;
             const auto T0 = std::chrono::steady_clock::now();
             Rec = { {"stamp", S} };
-            if (!Produce(P, Pr, Op, Why)) { Rec["error"] = Why; LogWarn("CidCache::Folder", P.string() + ": " + Why); }
+            if (!Produce(P, N, Pr, Op, Why)) { Rec["error"] = Why; LogWarn("CidCache::Folder", P.string() + ": " + Why); }
             json Ps = json::array(); for (auto &X : Pr) Ps.push_back(json::array({ X.Cid, std::move(X.Recipe), X.State }));
             Rec["produced"] = std::move(Ps);
             if (!Op.empty()) { json O = json::array(); for (auto &X : Op) O.push_back(json::array({ X.Cid, X.Plugin, X.Version, X.Desc, X.Sides })); Rec["opens"] = std::move(O); }

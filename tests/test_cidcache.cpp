@@ -39,7 +39,7 @@ std::string CidOf(const std::string &B)
     return Cid::OfContent([&](char *O, size_t N) { const size_t K = std::min(N, B.size() - At); std::memcpy(O, B.data() + At, K); At += K; return K; });
 }
 
-void Put(const fs::path &P, const std::string &B) { std::ofstream(P, std::ios::binary) << B; }
+void Put(const fs::path &P, const std::string &B) { std::error_code Ec; fs::create_directories(P.parent_path(), Ec); std::ofstream(P, std::ios::binary) << B; }
 
 void StoreZip(const fs::path &P, const std::vector<std::pair<std::string, std::string>> &Members)
 {
@@ -333,6 +333,35 @@ TEST(cidcache_a_zpatch_line_makes_its_file_over_its_base)
     const auto F2 = CidCache::Folder(D, Cache);
     CHECK(std::none_of(F2.begin(), F2.end(), [&](const CidCache::Produced &X) { return X.Cid == CT; }));
     fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A package's files in folders (a library's libraries/<maven path>/x.jar) and through a linked folder (the stage links
+//unchanged storage into the live library) are its storage too, each by its path in the folder; a link that comes back
+//is walked once. Teeth: list only the top folder; name a file by its bare name (two libraries' a.jar collide); walk a
+//link loop forever.
+TEST(cidcache_a_packages_folders_and_linked_folders_are_its_storage)
+{
+    const fs::path D = Fresh("subs"), Out = Fresh("subsout"), Cache = Fresh("subscache");
+    Put(D / "libraries" / "org" / "a" / "1.0" / "a.jar", "jar one");
+    Put(D / "libraries" / "org" / "b" / "2.0" / "a.jar", "jar two");            // (the same name elsewhere)
+    Put(Out / "kept" / "c.bin", "linked bytes");
+    fs::create_directory_symlink(Out / "kept", D / "linked");
+    fs::create_directory_symlink(D, D / "libraries" / "loop");                  // (back to the package)
+    const auto F = CidCache::Folder(D, Cache);
+    const auto Find = [&](const std::string &C) -> const CidCache::Produced * { for (const auto &X : F) if (X.Cid == C) return &X; return nullptr; };
+    CHECK(Find(CidOf("jar one")) && Find(CidOf("jar one"))->Recipe["file"] == "libraries/org/a/1.0/a.jar");
+    CHECK(Find(CidOf("jar two")) && Find(CidOf("jar two"))->Recipe["file"] == "libraries/org/b/2.0/a.jar");
+    CHECK(Find(CidOf("linked bytes")) && Find(CidOf("linked bytes"))->Recipe["file"] == "linked/c.bin");
+    std::set<std::string> Missing;
+    const nlohmann::json R = CidCache::Recipes({ D }, { CidOf("jar two"), CidOf("linked bytes") }, Cache, Missing);
+    CHECK(Missing.empty());
+    { const fs::path RF = Cache / "r.json"; Put(RF, R.dump());
+      json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ { {"type", "cids"}, {"source", RF.string()}, {"target", "G"},
+                  {"files", json::array({ json::array({ "b.jar", 7, CidOf("jar two") }), json::array({ "c.bin", 12, CidOf("linked bytes") }) })} } })} };
+      std::string Err; Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+      CHECK_EQ(ReadAll(S, "G/b.jar"), std::string("jar two"));
+      CHECK_EQ(ReadAll(S, "G/c.bin"), std::string("linked bytes")); }
+    fs::remove_all(D); fs::remove_all(Out); fs::remove_all(Cache);
 }
 
 //Completeness (27.3): a package's files are made by its own storage or by the packages of what it takes from; a file
