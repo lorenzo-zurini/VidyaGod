@@ -144,7 +144,9 @@ std::string CheckTake(const ordered_json &T, const std::string &Where)
             const std::string A = K.substr(S + 1);
             const std::string Ns = A.substr(0, A.find('/'));
             static const std::set<std::string> Known = { "FILES", "REG", "VARS", "ENV", "DLL", "KEEP", "EXEC" };
-            if (!Known.count(Ns) || A.size() <= Ns.size() + 1) return Where + "TAKE '" + K + "': an address is FILES/…, REG/<arch>/…, VARS/…, ENV/…, DLL/…, KEEP/… or EXEC/…";
+            static const std::set<std::string> Whole = { "VARS", "ENV", "DLL", "KEEP", "EXEC" };   // a fact namespace taken whole (gen 9's "VARS")
+            if (!Known.count(Ns) || (A.size() <= Ns.size() + 1 && !(A == Ns && Whole.count(Ns))))
+                return Where + "TAKE '" + K + "': an address is FILES/…, REG/<arch>/…, VARS[/…], ENV[/…], DLL[/…], KEEP[/…] or EXEC[/…]";
             if (Ns == "REG")
             {
                 const std::string R = A.substr(4);

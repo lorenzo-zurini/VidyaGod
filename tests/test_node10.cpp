@@ -86,6 +86,22 @@ TEST(node10_a_take_placed_at_several_places_lowers_once_per_place)
     CHECK_EQ(F["LAYERS"][1], json::parse(R"J({"NODE":"bafyD","TAKE":[["FILES/Glide.dll","FILES/%GameDir%/Nitro Pack/Glide.dll"],["FILES/dgVoodoo.conf","FILES/%GameDir%/dgVoodoo.conf"]]})J"));
 }
 
+//A fact namespace taken whole ("<CID>/VARS": every option of dgVoodoo, as Carmageddon 2 takes them): gen 9's take of
+//"VARS", which matches every VARS/<name>. FILES is taken whole by the node itself, REG by its ARCH. Teeth: refuse the
+//namespace; accept FILES or REG bare; lower it to anything but gen 9's "VARS".
+TEST(node10_a_fact_namespace_is_taken_whole)
+{
+    for (const char *Ns : { "VARS", "ENV", "DLL", "KEEP", "EXEC" })
+        CHECK(Node10::Check(json::parse(std::string(R"({"TAKE":{"bafyX/)") + Ns + R"(":true}})")).empty());
+    CHECK(!Node10::Check(json::parse(R"({"TAKE":{"bafyX/FILES":true}})")).empty());
+    CHECK(!Node10::Check(json::parse(R"({"TAKE":{"bafyX/REG":true}})")).empty());
+    CHECK(!Node10::Check(json::parse(R"({"TAKE":{"bafyX/VARSX":true}})")).empty());
+    std::string Err;
+    const json L = Node10::Lower(json::parse(R"({"LABEL":"c","TAKE":{"bafyX/VARS":true,"bafyX/FILES/a.dll":true}})"), "c.json", Err);
+    CHECK(Err.empty());
+    CHECK_EQ(L["LAYERS"][0], json::parse(R"({"NODE":"bafyX","TAKE":["VARS",["FILES/a.dll","FILES/a.dll"]]})"));
+}
+
 //A node lowers to gen 9 layers in 25.1's order of application: its INTO, its TAKE runs (as NODE layers, a taken file
 //kept at its path or placed), its removals (of what its parents gave), its files by folder (CIDS naming the node's own
 //file), its edits in written order (a file written whole by its edits is not removed first), its facts, then each WHEN
