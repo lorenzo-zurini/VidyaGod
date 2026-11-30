@@ -149,7 +149,7 @@ VG_COMMANDS
             {
                 if (A.contains("name") && Command::Str(A, "name") != (*P)->name) continue;
                 json X = { {"name", (*P)->name}, {"version", (*P)->version}, {"summary", (*P)->summary ? (*P)->summary : ""},
-                           {"codes", (*P)->decode != nullptr}, {"found", plugins::Find((*P)->name, (*P)->version) == *P} };
+                           {"codes", (*P)->nsides ? (*P)->decode_sides != nullptr : (*P)->decode != nullptr}, {"sides", (*P)->nsides}, {"found", plugins::Find((*P)->name, (*P)->version) == *P} };
                 if (A.contains("file"))
                 {
                     std::string Err;
