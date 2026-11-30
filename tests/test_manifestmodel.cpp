@@ -936,6 +936,17 @@ TEST(validate_refuses_an_edit_beneath_what_replaces_its_file)
     ManifestModel::DeriveFacts(Fine);
     CHECK(AnyContains(Errors(Covered), "lies beneath"));
     CHECK(!AnyContains(Errors(Fine), "lies beneath"));
+    //a removal (Delete ops only: a file a version no longer has) beneath what brings the path back is layering, not a
+    //covered edit; a removal mixed with an overwrite still is one. Teeth: treat every EDIT alike.
+    NodeIndex Removed, Mixed;
+    const ordered_json Del = NF::Layers({ { {"EDIT", ordered_json::array({ {{"MODE", "Delete"}} })}, {"TARGET", "FILES/%GameDir%/a.cfg"} } });
+    const ordered_json Both = NF::Layers({ { {"EDIT", ordered_json::array({ {{"MODE", "Delete"}}, {{"MODE", "Overwrite"}, {"VALUE", "x"}} })}, {"TARGET", "FILES/%GameDir%/a.cfg"} } });
+    AddChain(Removed, "v", { NF::Merge({ Del, NF::Content("dir", "d", "%GameDir%"), NF::Exec("win32", "g.exe"), NF::Tile("1"), NF::Variant("v") }) });
+    AddChain(Mixed, "v", { NF::Merge({ Both, NF::Content("dir", "d", "%GameDir%"), NF::Exec("win32", "g.exe"), NF::Tile("1"), NF::Variant("v") }) });
+    ManifestModel::DeriveFacts(Removed);
+    ManifestModel::DeriveFacts(Mixed);
+    CHECK(!AnyContains(Errors(Removed), "lies beneath"));
+    CHECK(AnyContains(Errors(Mixed), "lies beneath"));
 }
 
 // A delta names its bases by CID: each must be a file this launch holds — anywhere in it (a file's bytes do not depend

@@ -705,10 +705,17 @@ void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<s
                          + " bytes, but the bases it names are " + Names + " (" + std::to_string(*Have)
                          + " bytes) — name the files it was built over, in the order it joined them");
             }
-            //Covered edits: an EDIT beneath a layer that replaces its file has no effect — always a mistake.
+            //Covered edits: an EDIT beneath a layer that replaces its file has no effect — always a mistake. A removal
+            //(an EDIT of Delete ops only: how gen 10 lowers a file a version no longer has) is not one: a later layer
+            //bringing that path back is ordinary layering (wine 10.34 drops vkd3d-proton's version file; proton's own
+            //vkd3d then supplies it).
+            const auto RemovalOnly = [](const nlohmann::ordered_json &Ops) {
+                if (!Ops.is_array() || Ops.empty()) return false;
+                for (const auto &O : Ops) if (!O.is_object() || O.value("MODE", std::string()) != "Delete") return false;
+                return true; };
             for (size_t I = 0; I < P.Seq.size(); ++I)
             {
-                if (P.Seq[I].Kind != "EDIT") continue;
+                if (P.Seq[I].Kind != "EDIT" || RemovalOnly(P.Seq[I].Ops)) continue;
                 for (size_t J = I + 1; J < P.Seq.size(); ++J)
                     if (P.Seq[J].Kind != "EDIT" && Covers(P, Lt, J, P.Seq[I].Target, Wk.Tree))
                     {
