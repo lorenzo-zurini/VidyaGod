@@ -90,20 +90,23 @@ TEST(node10_a_node_lowers_to_the_gen9_layers_it_means)
     CHECK_EQ(Ls[1], json::parse(R"J({"NODE":"bafyBase"})J"));
     CHECK_EQ(Ls[2], json::parse(R"J({"NODE":"bafyLib","TAKE":[["FILES/codecs/a.dll","FILES/codecs/a.dll"],["FILES/codecs/b.dll","FILES/%SysDir32%/b.dll"],"REG/HKLM\\D"]})J"));
     CHECK_EQ(Ls[3], json::parse(R"J({"EDIT":[{"MODE":"Delete"}],"TARGET":"FILES/%GameDir%/old.txt"})J"));   // removals first
-    CHECK_EQ(Ls[4], json::parse(R"J({"CIDS":"Patch.json","ROOT":"%GameDir%","TARGET":"FILES/%GameDir%"})J"));
-    CHECK_EQ(Ls[5], json::parse(R"J({"CIDS":"Patch.json","ROOT":"%GameDir%/%sub%","TARGET":"FILES/%GameDir%/%sub%"})J"));
-    CHECK_EQ(Ls[6], json::parse(R"J({"CIDS":"Patch.json","ROOT":"","TARGET":"FILES"})J"));
+    CHECK_EQ(Ls[4], json::parse(R"J({"CIDS":"Patch.json","SUB":-1,"PART":0,"TARGET":"FILES/%GameDir%"})J"));
+    CHECK_EQ(Ls[5], json::parse(R"J({"CIDS":"Patch.json","SUB":-1,"PART":1,"TARGET":"FILES/%GameDir%/%sub%"})J"));
+    CHECK_EQ(Ls[6], json::parse(R"J({"CIDS":"Patch.json","SUB":-1,"PART":2,"TARGET":"FILES"})J"));
     CHECK_EQ(Ls[7], json::parse(R"J({"EDIT":[{"MODE":"Overwrite","VALUE":"k=1"}],"TARGET":"FILES/%GameDir%/c.ini"})J"));
     CHECK_EQ(Ls[8]["TARGET"], json("FILES/%GameDir%/x.exe"));
     CHECK_EQ(Ls[9], json::parse(R"J({"REG":{"HKLM\\G":{"V":"1"}},"ARCH":["32"]})J"));
     CHECK(Ls[10].contains("EXEC"));
-    CHECK_EQ(Ls[11], json::parse(R"J({"CIDS":"Patch.json","ROOT":"%GameDir%","BRANCH":"%m%==1","TARGET":"FILES/%GameDir%","WHEN":"%m%==1"})J"));
+    CHECK_EQ(Ls[11], json::parse(R"J({"CIDS":"Patch.json","SUB":0,"PART":0,"TARGET":"FILES/%GameDir%","WHEN":"%m%==1"})J"));
     CHECK_EQ(Ls[12], json::parse(R"J({"VARS":{"m2":{"DEFAULT":"1"}},"WHEN":"%m%==1"})J"));
     CHECK_EQ(Ls.size(), (size_t)13);
     //each list: its folder's files, by their path under it
-    CHECK_EQ(Node10::Listing(N, "", "%GameDir%"), json::parse(R"J({"x.exe":[4,"bafyX"]})J"));
-    CHECK_EQ(Node10::Listing(N, "", "%GameDir%/%sub%"), json::parse(R"J({"d/y.dat":[2,"bafyY"]})J"));
-    CHECK_EQ(Node10::Listing(N, "%m%==1", "%GameDir%"), json::parse(R"J({"m.dat":[1,"bafyM"]})J"));
+    json Li;
+    CHECK(Node10::Listing(N, -1, 0, Li, Err)); CHECK_EQ(Li, json::parse(R"J({"x.exe":[4,"bafyX"]})J"));
+    CHECK(Node10::Listing(N, -1, 1, Li, Err)); CHECK_EQ(Li, json::parse(R"J({"d/y.dat":[2,"bafyY"]})J"));
+    CHECK(Node10::Listing(N, 0, 0, Li, Err)); CHECK_EQ(Li, json::parse(R"J({"m.dat":[1,"bafyM"]})J"));
+    CHECK(!Node10::Listing(N, 0, 1, Li, Err));                             // no such list: refused, never empty
+    CHECK(!Node10::Listing(N, 5, 0, Li, Err));
 }
 
 //Read from its file, a gen 10 node is keyed by the CID of its bytes and indexed lowered; a file not in canonical form
@@ -145,6 +148,9 @@ TEST(node10_a_library_of_gen10_nodes_folds_and_mounts_by_cid)
     const json &O0 = Ops[0].second, &O1 = Ops[1].second;
     CHECK_EQ(O0["TYPE"], json("VFSCidsLayer"));
     CHECK_EQ(O0["CIDS"]["NODE"], json(BaseCid));
+    //the list is named by number: a launch substitutes variables in every text of its plan, and a %GameDir% read back as
+    //"C:\\2189" named no list (Icewind Dale's first read mounted nothing and called it clean)
+    CHECK(O0["CIDS"]["SUB"].is_number_integer() && O0["CIDS"]["PART"].is_number_integer() && !O0["CIDS"].contains("ROOT"));
     CHECK_EQ(O1["CIDS"]["NODE"], json(PatchCid));
     const json S0 = ManifestModel::MakeVfsSpecLayer(O0, (D / "Base.json").string(), "G");
     const json S1 = ManifestModel::MakeVfsSpecLayer(O1, (D / "Patch.json").string(), "G");

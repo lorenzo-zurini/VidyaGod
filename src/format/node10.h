@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Node10 — the generation 10 node (MetaPackageFormat 25): one ordered JSON state tree
@@ -35,13 +36,17 @@ std::string Canonical(const nlohmann::ordered_json &J);
 std::string Check(const nlohmann::ordered_json &J);
 
 //The node as gen 9 layers ({LABEL, VARIANT?, COMMENT?, SECTION?, LAYERS}); null (Err) when it does not lower. File:
-//the node's file name in its package folder, which each CIDS layer names ({"CIDS": File, "ROOT": folder, "TARGET":
-//"FILES/<folder>"}, with the WHEN of the subtree it lists): the index holds no file lists, the launch reads them.
+//the node's file name in its package folder, which each CIDS layer names ({"CIDS": File, "SUB": subtree, "PART": folder,
+//"TARGET": "FILES/<folder>"}, with the WHEN of the subtree it lists): the index holds no file lists, the launch reads them.
 nlohmann::ordered_json Lower(const nlohmann::ordered_json &J, const std::string &File, std::string &Err);
 
-//The files one CIDS layer lists: those of the node's FILES (Branch "") or of its WHEN[Branch] subtree whose folder is
-//Root, by their path under it as the mount serves it, {path: [size, CID, mode?] | {} | {"LINK": target}}.
-nlohmann::ordered_json Listing(const nlohmann::ordered_json &J, const std::string &Branch, const std::string &Root);
+//The folders a branch's files are listed under, in the order they first come (Sub: -1 the node's own FILES, else its
+//Sub-th WHEN subtree in written order): a CIDS layer's PART indexes them.
+std::vector<std::string> Roots(const nlohmann::ordered_json &J, int Sub);
+//The files one CIDS layer lists ({"SUB": Sub, "PART": Part}: by number, never by a %variable% or condition, which a
+//launch substitutes): by their path under the folder as the mount serves it, {path: [size, CID, mode?] | {} |
+//{"LINK": target}}. False (Err) when the node has no such list.
+bool Listing(const nlohmann::ordered_json &J, int Sub, int Part, nlohmann::ordered_json &Out, std::string &Err);
 
 //A gen 10 path component's escapes undone into gen 9's spelling: %23 -> #, %3A -> :, %25 -> %% (a literal percent
 //sign, as gen 9 writes it); a %name% or %name:format% variable stays. False when it holds %2F (a '/' inside a name,

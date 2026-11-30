@@ -219,7 +219,7 @@ std::string Served(const std::string &G9)
 }
 
 //One branch set (a node's own, or a WHEN subtree's) as gen 9 layers, appended to Out, each carrying When when given
-bool LowerBranches(const ordered_json &J, const std::string &When, const std::string &File, ordered_json &Out, std::string &Err, const ordered_json *Take, bool Own = true)
+bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, const std::string &File, ordered_json &Out, std::string &Err, const ordered_json *Take, bool Own = true)
 {
     const auto Push = [&](ordered_json L) { if (!When.empty()) L["WHEN"] = When; Out.push_back(std::move(L)); };
     //TAKE: one NODE layer per run of entries of one node (whole, or the addresses it takes, each kept where it is or
@@ -293,10 +293,13 @@ bool LowerBranches(const ordered_json &J, const std::string &When, const std::st
             const std::string Root = SplitRoot(P).first;
             if (Seen.insert(Root).second) Roots.push_back(Root);
         }
-        for (const std::string &R : Roots)
+        //which list it is by NUMBER (the subtree, -1 the node's own; the folder, in the order folders first come): the
+        //launch substitutes variables in every text of a plan, and a %GameDir% or a WHEN condition read back substituted
+        //would name no list
+        for (size_t I = 0; I < Roots.size(); ++I)
         {
-            ordered_json L = { {"CIDS", File}, {"ROOT", R} };
-            if (!When.empty()) L["BRANCH"] = When;                              // the subtree it lists
+            const std::string &R = Roots[I];
+            ordered_json L = { {"CIDS", File}, {"SUB", Sub}, {"PART", static_cast<int64_t>(I)} };
             L["TARGET"] = R.empty() ? std::string("FILES") : "FILES/" + R;
             Push(std::move(L));
         }
@@ -418,22 +421,51 @@ ordered_json Lower(const ordered_json &J, const std::string &File, std::string &
     //is composed first, what after it last; no "." puts every TAKE entry first (25.2)
     ordered_json Before = ordered_json::object(), After = ordered_json::object();
     if (J.contains("TAKE")) { bool Past = false; for (const auto &[K, V] : J["TAKE"].items()) { if (K == ".") { Past = true; continue; } (Past ? After : Before)[K] = V; } }
-    if (!LowerBranches(J, std::string(), File, Ls, Err, &Before)) return nullptr;
+    if (!LowerBranches(J, std::string(), -1, File, Ls, Err, &Before)) return nullptr;
     if (J.contains("WHEN"))
+    {
+        int W = 0;
         for (const auto &[C, T] : J["WHEN"].items())
-            if (!LowerBranches(T, C, File, Ls, Err, T.contains("TAKE") ? &T["TAKE"] : nullptr)) { Err = "WHEN '" + C + "': " + Err; return nullptr; }
-    if (!After.empty() && !LowerBranches(J, std::string(), File, Ls, Err, &After, /*Own=*/false)) return nullptr;
+            if (!LowerBranches(T, C, W++, File, Ls, Err, T.contains("TAKE") ? &T["TAKE"] : nullptr)) { Err = "WHEN '" + C + "': " + Err; return nullptr; }
+    }
+    if (!After.empty() && !LowerBranches(J, std::string(), -1, File, Ls, Err, &After, /*Own=*/false)) return nullptr;
     Out["LAYERS"] = std::move(Ls);
     return Out;
 }
 
-ordered_json Listing(const ordered_json &J, const std::string &Branch, const std::string &Root)
+namespace {
+const ordered_json *FilesOf(const ordered_json &J, int Sub)
 {
-    ordered_json Out = ordered_json::object();
-    const ordered_json *F = nullptr;
-    if (Branch.empty()) { if (J.contains("FILES")) F = &J["FILES"]; }
-    else if (J.contains("WHEN") && J["WHEN"].is_object() && J["WHEN"].contains(Branch) && J["WHEN"][Branch].contains("FILES")) F = &J["WHEN"][Branch]["FILES"];
-    if (!F || !F->is_object()) return Out;
+    if (Sub < 0) return J.contains("FILES") && J["FILES"].is_object() ? &J["FILES"] : nullptr;
+    if (!J.contains("WHEN") || !J["WHEN"].is_object()) return nullptr;
+    int W = 0;
+    for (const auto &[C, T] : J["WHEN"].items()) if (W++ == Sub) return T.contains("FILES") && T["FILES"].is_object() ? &T["FILES"] : nullptr;
+    return nullptr;
+}
+}
+
+std::vector<std::string> Roots(const ordered_json &J, int Sub)
+{
+    std::vector<std::string> Out; std::set<std::string> Seen;
+    const ordered_json *F = FilesOf(J, Sub);
+    if (!F) return Out;
+    for (const auto &[K, V] : F->items())
+    {
+        if (K.find('#') != std::string::npos || V.is_null()) continue;
+        std::string P; Unescape(K, P);
+        const std::string R = SplitRoot(P).first;
+        if (Seen.insert(R).second) Out.push_back(R);
+    }
+    return Out;
+}
+
+bool Listing(const ordered_json &J, int Sub, int Part, ordered_json &Out, std::string &Err)
+{
+    Out = ordered_json::object();
+    const ordered_json *F = FilesOf(J, Sub);
+    const auto Rs = Roots(J, Sub);
+    if (!F || Part < 0 || static_cast<size_t>(Part) >= Rs.size()) { Err = "the node has no list " + std::to_string(Sub) + "/" + std::to_string(Part); return false; }
+    const std::string &Root = Rs[static_cast<size_t>(Part)];
     for (const auto &[K, V] : F->items())
     {
         if (K.find('#') != std::string::npos || V.is_null()) continue;
@@ -441,7 +473,7 @@ ordered_json Listing(const ordered_json &J, const std::string &Branch, const std
         const auto [R, Rel] = SplitRoot(P);
         if (R == Root) Out[Served(Rel)] = V;
     }
-    return Out;
+    return true;
 }
 
 } // namespace Node10

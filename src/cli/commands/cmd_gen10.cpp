@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include "hostio.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -56,7 +57,7 @@ VG_COMMANDS
           Opt("branch", "the WHEN condition whose subtree --listing reads"), Opt("unescape", "a gen 10 path to unescape") },
         { "gen10 check ~/stage/LIBRARY/VidyaGod/[749]\\ Age\\ of\\ Empires\\ II/Patch\\ 2.0a.json",
           "gen10 check Patch.json --listing %GameDir%" },
-        { "Node10::Is", "Node10::Check", "Node10::Canonical", "Node10::Lower", "Node10::Listing", "Node10::Unescape",
+        { "Node10::Is", "Node10::Check", "Node10::Canonical", "Node10::Lower", "Node10::Listing", "Node10::Roots", "Node10::Unescape",
           "NodeGraph::ReadNodeBytes", "NodeGraph::Gen10Bytes", "Cid::OfContent" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const std::string P = Command::Str(A, "node");
@@ -69,7 +70,17 @@ VG_COMMANDS
                          {"problem", Node10::Check(J)}, {"lowered", L} };
             if (L.contains("GEN10") && L["GEN10"].contains("ERROR")) Out["problem"] = L["GEN10"]["ERROR"];
             Out["file_checked"] = NodeGraph::Gen10Bytes(L, Again, &AgainWhy) ? json(true) : json(AgainWhy);   // what a publish stores
-            if (A.contains("listing")) Out["listing"] = Node10::Listing(J, Command::Str(A, "branch", ""), Command::Str(A, "listing"));
+            if (A.contains("listing"))
+            {   //the list by its folder and subtree as written (the engine names them by number: SUB, PART)
+                int Sub = -1;
+                if (A.contains("branch")) { int W = 0; Sub = -2; if (J.contains("WHEN")) for (const auto &[C, T] : J["WHEN"].items()) { if (C == Command::Str(A, "branch")) Sub = W; ++W; } }
+                const auto Rs = Node10::Roots(J, Sub);
+                const auto It = std::find(Rs.begin(), Rs.end(), Command::Str(A, "listing"));
+                json L; std::string Why;
+                if (Sub == -2 || It == Rs.end() || !Node10::Listing(J, Sub, static_cast<int>(It - Rs.begin()), L, Why)) Out["listing"] = nullptr;
+                else Out["listing"] = L;
+                Out["folders"] = Rs;
+            }
             if (A.contains("unescape")) { std::string U; Out["unescaped"] = Node10::Unescape(Command::Str(A, "unescape"), U) ? json(U) : json(); }
             return Out;
         }, {} });

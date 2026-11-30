@@ -913,7 +913,7 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
             It.Target = Place(It.Own, S.Prefix);
             if ((S.Kind == "DELTA" || S.Kind == "CODED" || S.Kind == "VIEW" || S.Kind == "TREE") && L.contains("BASE_SOURCES")) It.BaseSources = L["BASE_SOURCES"];
             if ((S.Kind == "CODED" || S.Kind == "VIEW") && L.contains("SIDES")) It.Sides = L["SIDES"];
-            if (S.Kind == "CIDS") It.Files = { {"ROOT", L.value("ROOT", json(""))}, {"BRANCH", L.value("BRANCH", json(""))} };   // gen 10: which list of its node's file
+            if (S.Kind == "CIDS") It.Files = { {"SUB", L.value("SUB", -1)}, {"PART", L.value("PART", 0)} };   // gen 10: which list of its node's file
             if (S.Kind == "CODED")
             {   //a coded stream: its format's description (the layer's own) and the name it appears by
                 It.Description = L.contains("DESCRIPTION") ? L["DESCRIPTION"] : json();

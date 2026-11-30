@@ -710,7 +710,7 @@ std::string LayerType(const nlohmann::ordered_json &Sub)
 }
 
 //A gen 10 node's list of files (Node10::Listing) read from its file, which must still be the node of that CID.
-nlohmann::ordered_json Node10Listing(const std::string &File, const std::string &NodeCid, const std::string &Branch, const std::string &Root, std::string &Why)
+nlohmann::ordered_json Node10Listing(const std::string &File, const std::string &NodeCid, int Sub, int Part, std::string &Why)
 {
     std::ifstream In(File, std::ios::binary);
     if (!In) { Why = "cannot read the node file"; return nlohmann::ordered_json::object(); }
@@ -719,7 +719,9 @@ nlohmann::ordered_json Node10Listing(const std::string &File, const std::string 
     { Why = "the node file changed since the library was read (it is no longer " + NodeCid + ")"; return nlohmann::ordered_json::object(); }
     const nlohmann::ordered_json J = nlohmann::ordered_json::parse(Bytes, nullptr, false);
     if (!Node10::Is(J)) { Why = "not a gen 10 node"; return nlohmann::ordered_json::object(); }
-    return Node10::Listing(J, Branch, Root);
+    nlohmann::ordered_json L;
+    if (!Node10::Listing(J, Sub, Part, L, Why)) return nlohmann::ordered_json::object();
+    return L;
 }
 
 //Build ONE vidyagodfs spec-layer object from a package VFS layer `Sub`, with caller-resolved `Source`/`Target`.
@@ -769,7 +771,7 @@ nlohmann::ordered_json MakeVfsSpecLayer(const nlohmann::ordered_json &Sub, const
         nlohmann::ordered_json F = nlohmann::ordered_json::array(), D = nlohmann::ordered_json::array(), Ln = nlohmann::ordered_json::array();
         const nlohmann::ordered_json Sel = Sub.value("CIDS", nlohmann::ordered_json::object());
         std::string Why;
-        const nlohmann::ordered_json List = Node10Listing(Source, Sel.value("NODE", std::string()), Sel.value("BRANCH", std::string()), Sel.value("ROOT", std::string()), Why);
+        const nlohmann::ordered_json List = Node10Listing(Source, Sel.value("NODE", std::string()), Sel.value("SUB", -1), Sel.value("PART", 0), Why);
         if (!Why.empty()) LogErr("ManifestModel::MakeVfsSpecLayer", "the files of " + Source + " do not list: " + Why);
         for (const auto &[P, V] : List.items())
         {

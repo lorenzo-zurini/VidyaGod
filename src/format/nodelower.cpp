@@ -176,7 +176,7 @@ std::string CheckLayer(const ordered_json &L)
         {"DELTA", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"DIR",   {"TARGET"}},
         {"CODED", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "NAME", "SIDES", "DECODED"}},
         {"VIEW",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "SIDES"}},
-        {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"CIDS", {"TARGET", "ROOT", "BRANCH"}},
+        {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"CIDS", {"TARGET", "SUB", "PART"}},
         {"NODE",  {"TAKE", "TARGET"}}, {"EDIT", {"TARGET"}}, {"REG", {"ARCH", "KEY"}},
         {"VARS", {}}, {"ENV", {}}, {"DLL", {}}, {"EXEC", {}}, {"KEEP", {}}, {"INTO", {"TAKE", "RECOMMENDED"}},
     };
@@ -283,8 +283,8 @@ std::string CheckLayer(const ordered_json &L)
     const ordered_json &P = L[T];
     //gen 10's files by CID (Node10::Lower writes it; never on disk): the node's own file, the folder of its listing, and
     //the WHEN subtree it lists ("" its own FILES)
-    if (T == "CIDS" && ((L.contains("ROOT") && !L["ROOT"].is_string()) || (L.contains("BRANCH") && !L["BRANCH"].is_string())))
-        return "CIDS ROOT and BRANCH are strings";
+    if (T == "CIDS" && (!L.contains("SUB") || !L["SUB"].is_number_integer() || !L.contains("PART") || !L["PART"].is_number_integer()))
+        return "CIDS names its list by SUB and PART (numbers)";
     if (VfsType(T))
     {
         if (!P.is_string() || P.get<std::string>().empty()) return T + " needs a file name";
@@ -684,7 +684,7 @@ nlohmann::ordered_json LowerNode(const nlohmann::ordered_json &J, const std::str
                                     L.value("SIZE", ordered_json()), ordered_json(), L.value("BASE_SOURCES", ordered_json()),
                                     L.value("DESCRIPTION", ordered_json()), Str(L.value("NAME", ordered_json())), ordered_json(),
                                     L.contains("DECODED") && L["DECODED"].is_boolean() && L["DECODED"].get<bool>()));
-            if (T == "CIDS") Ops.back()["CIDS"] = { {"ROOT", L.value("ROOT", ordered_json(""))}, {"BRANCH", L.value("BRANCH", ordered_json(""))}, {"NODE", NodeId} };
+            if (T == "CIDS") Ops.back()["CIDS"] = { {"SUB", L.value("SUB", -1)}, {"PART", L.value("PART", 0)}, {"NODE", NodeId} };
         }
         else if (T == "EDIT")
             for (const auto &O : L["EDIT"]) Ops.push_back(EditOp(O, FilesPath(L)));
