@@ -418,6 +418,13 @@ std::map<std::string, const json *> Choose(std::map<std::string, std::vector<Can
 
 } // namespace
 
+//A produced record whose recipe is a range of its own CID: what an older build kept for a member that is its whole
+//opened file (never a way to make it).
+bool MadeOfItself(const json &X)
+{
+    return X[1].is_object() && X[1].value("kind", std::string()) == "range" && X[0].is_string() && X[1].value("src", std::string()) == X[0].get<std::string>();
+}
+
 std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::string *Err, bool CheckLines)
 {
     std::lock_guard<std::mutex> G(CacheLock());
@@ -510,7 +517,9 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
             const auto Pn = PlainName.find(C);
             const json Of = Pn != PlainName.end() ? json::array({ Pn->second, Files[Pn->second].value("stamp", json()) }) : json(C);
             json Rec;
-            if (OldFiles.contains(Key) && OldFiles[Key].value("of", json()) == Of) { Files[Key] = OldFiles[Key]; continue; }
+            //(an open that failed is tried again by another build: the failure may be this one's, a ring among the
+            //folder's recipes in Vagrant Story's case)
+            if (OldFiles.contains(Key) && OldFiles[Key].value("of", json()) == Of && (!OldFiles[Key].contains("error") || OldFiles[Key].value("judge", std::string()) == kJudge)) { Files[Key] = OldFiles[Key]; continue; }
             Changed = true;
             Rec = { {"of", Of} };
             std::string Why;
@@ -521,7 +530,8 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
                 {
                     std::map<std::string, cidstore::Recipe> Rs;
                     for (const auto &[N, R0] : Files.items()) if (R0.contains("produced") && R0["produced"].is_array()) for (const auto &X : R0["produced"])
-                        if (X.is_array() && X.size() == 3 && X[2].is_number_integer() && X[2].get<int>() >= 0) { cidstore::Recipe Y; std::string W2; if (cidstore::ParseRecipe(Absolute(X[1], Package), Y, W2)) Rs.emplace(X[0].get<std::string>(), std::move(Y)); }
+                        if (X.is_array() && X.size() == 3 && X[2].is_number_integer() && X[2].get<int>() >= 0 && !MadeOfItself(X))
+                        { cidstore::Recipe Y; std::string W2; if (cidstore::ParseRecipe(Absolute(X[1], Package), Y, W2)) Rs.emplace(X[0].get<std::string>(), std::move(Y)); }
                     Made = std::make_unique<cidstore::Store>(std::move(Rs));
                 }
                 auto B = Made->get(Want2, W);
@@ -562,6 +572,9 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
                         else P2.push_back(json::array({ PartAt[I].first, Off, Off + N }));
                         A += N; Ln -= N;
                     }
+                //the whole opened file (a one-track disc's cue view lists its track as all of the disc): that file
+                //itself, no recipe of it; a range of itself would make it from itself, a ring
+                if (P2.size() == 1 && P2[0][0] == MC) return;
                 json R = { {"size", Size} };
                 if (Size == 0) R["kind"] = "new";
                 else if (P2.size() == 1) { R["kind"] = "range"; R["src"] = P2[0][0]; R["a"] = P2[0][1]; R["b"] = P2[0][2]; }
@@ -624,6 +637,7 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
                 if (Coded) LogOut("CidCache::Folder", Package.string() + ": " + std::to_string(Coded) + " member(s) of " + C + " are coded: a tree's coded line makes them");
             }
             Rec["produced"] = std::move(Ps);
+            if (Rec.contains("error")) Rec["judge"] = kJudge;
             Files[Key] = std::move(Rec);
         }
     }

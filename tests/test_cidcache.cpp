@@ -222,6 +222,50 @@ TEST(cidcache_an_open_line_makes_the_files_a_plain_file_holds)
     fs::remove_all(D); fs::remove_all(Cache);
 }
 
+//A disc made from storage (Vagrant Story: its .bin decoded by CDSECTOR from its .content; here a tree's new line) that a
+//view lists as ONE whole member (a one-track cue: the track's .bin is the whole disc) and a plugin opens beside it. The
+//whole member is the opened file itself, no recipe of it: kept as a range of itself it made the plugin's open of the
+//disc fail ("go round in a ring") once the view's record was cached, and that failure was cached for good. Teeth: keep
+//the self range; let an older record's self range into the open's recipes; reuse a failed open whatever the build.
+TEST(cidcache_a_member_that_is_its_whole_opened_file_is_no_recipe_of_it)
+{
+    const fs::path D = Fresh("selfopen"), Cache = Fresh("selfopencache");
+    const auto Img = toyContent({ {"d", 1, 0, 0}, {"d/a.txt", 0, 200, 5}, {"b.bin", 3, 205, 6} }, "HELLOWORLD0123456789", 200);
+    const std::string Disc(Img.begin(), Img.end()), CDisc = CidOf(Disc), CA = CidOf("HELLO");
+    std::string Err;
+    const std::string ZDisc = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(Disc.data()), Disc.size(), Err);
+    const std::string Whole = std::string(R"J({"NAME": "whole", "ISA": 10, "MODE": "VIEW", "NAMES": "utf-8", "ENTRY": "@v", "CODE": ["@v", "echar 119", "efinish 0 )J")
+                              + std::to_string(Disc.size()) + R"J(", "end"]})J";
+    const std::string NewLine = "new\tdisc.img\t" + std::to_string(Disc.size()) + "\t" + CDisc + "\tadd/d.zst\n";
+    const auto Has = [&](const std::vector<CidCache::Produced> &F, const std::string &C, const char *Kind) {
+        return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == C && X.Recipe.value("kind", std::string()) == Kind; }); };
+    //the whole-file view alone first: the disc is no range of itself
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tW\tvmdesc\t1\tdesc/W.json\nopen\t" + CDisc + "\tW\n" + NewLine}, {"desc/W.json", Whole}, {"add/d.zst", ZDisc} });
+    const auto F1 = CidCache::Folder(D, Cache);
+    CHECK(Has(F1, CDisc, "new"));
+    CHECK(!Has(F1, CDisc, "range"));
+    //…then the plugin's open beside it, the view's record cached: the disc's files come
+    const std::string Both = "VGTREE 2\nenc\tW\tvmdesc\t1\tdesc/W.json\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nopen\t" + CDisc + "\tW\nopen\t" + CDisc + "\tTOY\n" + NewLine;
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", Both}, {"desc/W.json", Whole}, {"desc/TOY.json", kToyView}, {"add/d.zst", ZDisc} });
+    const auto F2 = CidCache::Folder(D, Cache);
+    CHECK(Has(F2, CA, "range"));
+    //an older build's records: the view's self range kept, and the open that failed over it. Both mended by this build
+    fs::path CF; for (const auto &E : fs::directory_iterator(Cache)) if (E.path().extension() == ".json") CF = E.path();
+    CHECK(!CF.empty());
+    json C = json::parse(std::ifstream(CF, std::ios::binary), nullptr, false);
+    CHECK(C.is_object() && C.contains("files"));
+    C["judge"] = "an older build";
+    for (auto &[K, Rec] : C["files"].items())
+    {
+        if (K.find(" W ") != std::string::npos) Rec["produced"].push_back(json::array({ CDisc, { {"kind", "range"}, {"size", Disc.size()}, {"src", CDisc}, {"a", 0}, {"b", Disc.size()} }, 1 }));
+        if (K.find(" TOY ") != std::string::npos) { Rec["produced"] = json::array(); Rec["error"] = "the recipes of " + CDisc + " go round in a ring"; Rec["judge"] = "an older build"; }
+    }
+    Put(CF, C.dump());
+    const auto F3 = CidCache::Folder(D, Cache);
+    CHECK(Has(F3, CA, "range"));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
 //An `open` line's VIEW that WRITES bytes of its own into a file (a cue sheet from a disc's table of contents, never
 //stored): the cache keeps it as a member of the view (made by the view each time), and the mount reads it. Teeth: skip
 //written files (as before); write the view's own bytes after the viewed ones; name the view's source wrong; leave its
