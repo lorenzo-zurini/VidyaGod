@@ -253,6 +253,36 @@ expect("tree similar: a file merged from two over both, the bigger part first", 
 expect("tree similar: a renamed identical file is the same", (sp.get("same"), "z/r.class" in bypath), (1, False))
 expect("tree similar: a new file over nothing", (sp.get("no_base"), "n/new.class" in bypath), (1, False))
 
+# ---- 5g. tree similar --pieces: a file over 64 MiB (no zpatch can hold it) made of parts of two old files and new
+# bytes is skipped without --pieces, listed with it (not zpatchable), and its pieces over the bases (each run of ONE base,
+# split where the joined bases meet) with its new bytes rebuild it exactly, checked here independently of the binary
+_h = _r.Random(23)
+ba = _h.randbytes(40 << 20); bb = _h.randbytes(30 << 20); fresh = _h.randbytes(1 << 20)
+zip_store(P("bigbase.zip"), [("old/A.pak", ba), ("old/B.pak", bb)])
+os.makedirs(P("bigtarget/new"), exist_ok=True)
+bigt = bb[5 << 20:] + ba + fresh + bytes(1 << 20)
+write(P("bigtarget/new/joined.pak"), bigt)
+bbj = jsonfile("bbig.json", [{"cid": "bafybig", "kind": "zip", "path": P("bigbase.zip")}])
+run("--json", "tree", "similar", P("big0.plan.json"), "--target", P("bigtarget"), "--bases", bbj)
+b0 = json.load(open(P("big0.plan.json"))) if os.path.exists(P("big0.plan.json")) else {}
+expect("tree similar: a file over 64 MiB is left out without --pieces", (b0.get("over_64_mib"), len(b0.get("files", []))), (1, 0))
+run("--json", "tree", "similar", P("big.plan.json"), "--target", P("bigtarget"), "--bases", bbj, "--pieces", P("big.adds"))
+bp = json.load(open(P("big.plan.json"))) if os.path.exists(P("big.plan.json")) else {}
+bf = (bp.get("files") or [{}])[0]
+expect("tree similar --pieces: the big file over both old files, the bigger part first, no zpatch",
+       ([b["base"].split("/", 1)[1] for b in bf.get("bases", [])], bf.get("zpatch")), (["old/A.pak", "old/B.pak"], False))
+src = {b["cid"]: {"old/A.pak": ba, "old/B.pak": bb}[b["base"].split("/", 1)[1]] for b in bf.get("bases", [])}
+addb = subprocess.run(["zstd", "-dc", bf["add"]], capture_output=True).stdout if bf.get("add") else b""
+out = bytearray(); at = 0
+for pc in bf.get("pieces", []):
+    if pc[0] == "new": out += addb[at:at + pc[1]]; at += pc[1]
+    elif pc[0] == "zero": out += bytes(pc[1])
+    else: expect("tree similar --pieces: a piece stays inside its base", pc[2] <= len(src.get(pc[0], b"")), True); out += src.get(pc[0], b"")[pc[1]:pc[2]]
+expect("tree similar --pieces: the pieces rebuild the file", (len(out), hashlib.sha256(bytes(out)).hexdigest()), (len(bigt), hashlib.sha256(bigt).hexdigest()))
+expect("tree similar --pieces: every new byte read, and only those", at, len(addb))
+expect("tree similar --pieces: most of it from the bases, the fresh MiB new", (bf.get("bytes_from_bases", 0) >= len(bigt) - (3 << 20), (1 << 20) <= bf.get("bytes_new", 0) < (2 << 20)), (True, True))
+expect("tree similar --pieces: the zeros held as zeros", any(pc[0] == "zero" and pc[1] >= (1 << 20) - 65536 for pc in bf.get("pieces", [])), True)
+
 # ---- 6. refusals
 jsonfile("notlist.json", {"kind": "zip"})
 run("--json", "tree", "make", P("x.vgtz"), "--target", T, "--bases", P("notlist.json"), "--work", W, ok=False)
@@ -275,4 +305,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (11 groups)")
+print("tree_make_check: OK (12 groups)")

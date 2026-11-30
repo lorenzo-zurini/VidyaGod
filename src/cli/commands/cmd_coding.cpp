@@ -740,26 +740,38 @@ VG_COMMANDS
                         {"base_bytes_scanned", BaseBytes}, {"seconds", Now() - T0}, {"verified", true}};
         }, {} });
     Command::Register({
-        "tree similar", "for each target file, the base files whose content it is made of (renamed, split, merged): what to zpatch it over",
-        "Every base file (--bases, as tree make's) and every target file (--target: a folder or a STORE zip) is cut into "
-        "content-defined chunks (about 4 KiB); a target file's chunks found in base files say which old files its bytes came "
-        "from, whatever their names. For each target file of at most 64 MiB (a zpatch's limit) that is not a base file's "
-        "bytes already: the base files covering most of it, chosen greedily (the best, then the one covering most of what "
-        "is left), at most --max (4) and 256 MiB together, each adding at least 4 KiB; their CIDs, in the order to join them "
-        "(A+B: a zpatch over several bases), and how much of the file they cover. Writes the plan as JSON.",
+        "tree similar", "for each target file, the base files whose content it is made of (renamed, split, merged): what to zpatch it over, or its pieces",
+        "Every base file (--bases, as tree make's) and every target file (--target: a folder or a STORE zip; --paths: only "
+        "these of its files, a JSON list) is cut into content-defined chunks (about 4 KiB); a target file's chunks found in "
+        "base files say which old files its bytes came from, whatever their names. For each target file that is not a base "
+        "file's bytes already: the base files covering most of it, chosen greedily (the best, then the one covering most of "
+        "what is left), at most --max (4), each adding at least 4 KiB; their CIDs in the order to join them and how much of "
+        "the file they cover. \"zpatch\" says whether a zpatch over them can hold it (the file at most 64 MiB, its bases 256 "
+        "MiB together). Files over 64 MiB are listed only with --pieces: with it, every listed file also gets its pieces "
+        "over its bases (the delta matcher's copy runs: [base CID, a, b] | [\"new\", n] | [\"zero\", n]), its new bytes "
+        "written to <pieces>/<path>.add.zst (seekable zstd), checked by rebuilding the file from them and hashing that to "
+        "its CID; kept when a tenth or more of the file comes from its bases. Writes the plan as JSON.",
         { AsPath(Pos("plan", "the plan to write (JSON)")), AsPath(Opt("target", "the target: a folder or a STORE zip")), AsPath(Opt("bases", "the bases JSON (as tree make's)")),
-          Opt("max", "at most this many bases per file (default 4)", Type::Int) },
-        { "tree similar mc.plan.json --target 1.20.2.jar --bases prev.json" },
-        { "Cid::OfContent" }, Needs::Config, false,
+          Opt("max", "at most this many bases per file (default 4)", Type::Int), AsPath(Opt("paths", "only these target files (a JSON list of paths)")),
+          AsPath(Opt("pieces", "write each listed file's pieces: its new bytes into this folder")), AsPath(Opt("work", "scratch folder (default: the pieces folder)")) },
+        { "tree similar mc.plan.json --target 1.20.2.jar --bases prev.json", "tree similar big.plan.json --target v2 --bases v1.json --pieces v2.adds" },
+        { "Cid::OfContent", "vgdelta::GenerateDeltaToFile", "vgtree::SeekableZstdTo" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const double T0 = Now();
             const size_t MaxBases = (size_t)std::max<long long>(1, Command::Int(A, "max", 4));
+            const bool WithPieces = A.contains("pieces");
+            const std::string PiecesDir = WithPieces ? Command::Str(A, "pieces") : std::string();
+            const std::string Work = A.contains("work") ? Command::Str(A, "work") : PiecesDir;
+            if (WithPieces) { std::filesystem::create_directories(PiecesDir); std::filesystem::create_directories(Work); }
             const auto BJ = json::parse(Slurp(Command::Str(A, "bases")));
             if (!BJ.is_array()) throw Command::BadArgs("--bases is a JSON list");
-            //the bases: every file, its chunks indexed (chunk -> the base files holding it)
+            std::set<std::string> Only;
+            if (A.contains("paths")) { const auto P = json::parse(Slurp(Command::Str(A, "paths"))); if (!P.is_array()) throw Command::BadArgs("--paths is a JSON list"); for (const auto &X : P) Only.insert(X.get<std::string>()); }
+            //the bases: every file, its chunks indexed as (chunk, base file) pairs, sorted: 16 bytes a chunk, so a whole
+            //game's old versions (hundreds of GB, tens of millions of chunks) fit
             struct Bf { std::string name; std::shared_ptr<ByteSource> bytes; std::string cid; };
             std::vector<Bf> Bs;
-            std::unordered_map<uint64_t, std::vector<uint32_t>> Index;
+            std::vector<std::pair<uint64_t, uint32_t>> Index;
             std::set<std::pair<uint64_t, uint64_t>> Whole;                  // (size, chunk-list hash) of every base file
             const auto ListHash = [](const std::vector<std::pair<uint64_t, uint32_t>> &C) { uint64_t H = 1469598103934665603ull; for (const auto &[h, n] : C) H = (H ^ h) * 1099511628211ull; return H; };
             for (const auto &B : BJ)
@@ -768,11 +780,15 @@ VG_COMMANDS
                     if (!F->size()) continue;
                     const uint32_t I = (uint32_t)Bs.size();
                     Bs.push_back({ B.value("cid", std::string()) + (P.empty() ? "" : "/" + P), F, std::string() });
-                    const auto C = ChunksOf(*F);
+                    auto C = ChunksOf(*F);
                     Whole.insert({ F->size(), ListHash(C) });
-                    for (const auto &[h, n] : C) { auto &V = Index[h]; if (V.empty() || V.back() != I) V.push_back(I); }
-                    if (Index.size() > (64u << 20)) throw std::runtime_error("over 64 million distinct chunks in the bases: name fewer bases");
+                    std::sort(C.begin(), C.end());
+                    for (size_t k = 0; k < C.size(); ++k) if (!k || C[k].first != C[k - 1].first) Index.push_back({ C[k].first, I });
+                    if (Index.size() > (256ull << 20)) throw std::runtime_error("over 256 million chunks in the bases: name fewer bases");
                 }
+            std::sort(Index.begin(), Index.end());
+            const auto Holders = [&](uint64_t h) { return std::equal_range(Index.begin(), Index.end(), std::pair<uint64_t, uint32_t>{ h, 0 },
+                                                                         [](const auto &X, const auto &Y) { return X.first < Y.first; }); };
             //the targets: a folder's files, or a STORE zip's stored members
             std::vector<std::pair<std::string, std::shared_ptr<ByteSource>>> Ts;
             const std::string Tp = Command::Str(A, "target");
@@ -791,39 +807,133 @@ VG_COMMANDS
                         Ts.push_back({ Pn, std::make_shared<SliceByteSource>(Z, D, E.uncompSize) });
                     return true; });
             }
+            if (!Only.empty()) Ts.erase(std::remove_if(Ts.begin(), Ts.end(), [&](const auto &X) { return !Only.count(X.first); }), Ts.end());
             std::sort(Ts.begin(), Ts.end(), [](const auto &X, const auto &Y) { return X.first < Y.first; });
             json Files = json::array();
-            size_t NSame = 0, NBig = 0, NNone = 0;
+            size_t NSame = 0, NBig = 0, NNone = 0, NPieces = 0;
+            uint64_t FromBases = 0, NewBytes = 0;
             for (const auto &[Path, T] : Ts)
             {
-                if (T->size() > (64ull << 20)) { ++NBig; continue; }
+                const bool Big = T->size() > (64ull << 20);
+                if (Big && !WithPieces) { ++NBig; continue; }
                 const auto C = ChunksOf(*T);
                 if (Whole.count({ T->size(), ListHash(C) })) { ++NSame; continue; }   // (a base file's bytes already: same)
                 //greedy cover: the base file holding most of what is left, again and again
                 std::vector<bool> Covered(C.size(), false);
-                json Picked = json::array();
+                std::vector<uint32_t> Picked; json PickedJ = json::array();
                 uint64_t CoveredBytes = 0, Prefix = 0;
                 while (Picked.size() < MaxBases)
                 {
                     std::unordered_map<uint32_t, uint64_t> Gain;
-                    for (size_t k = 0; k < C.size(); ++k) if (!Covered[k]) if (auto It = Index.find(C[k].first); It != Index.end()) for (uint32_t b : It->second) Gain[b] += C[k].second;
+                    for (size_t k = 0; k < C.size(); ++k) if (!Covered[k]) { const auto [L, H] = Holders(C[k].first); for (auto It = L; It != H; ++It) Gain[It->second] += C[k].second; }
                     uint32_t Best = 0; uint64_t G = 0;
                     for (const auto &[b, g] : Gain) if (g > G || (g == G && b < Best)) { Best = b; G = g; }
-                    if (G < 4096 || Prefix + Bs[Best].bytes->size() > (256ull << 20)) break;
+                    if (G < 4096) break;
                     for (size_t k = 0; k < C.size(); ++k)
-                        if (!Covered[k]) if (auto It = Index.find(C[k].first); It != Index.end() && std::find(It->second.begin(), It->second.end(), Best) != It->second.end()) Covered[k] = true;
+                        if (!Covered[k]) { const auto [L, H] = Holders(C[k].first); for (auto It = L; It != H; ++It) if (It->second == Best) { Covered[k] = true; break; } }
                     if (Bs[Best].cid.empty()) Bs[Best].cid = CidOfBytes(*Bs[Best].bytes);
-                    Picked.push_back({ {"base", Bs[Best].name}, {"cid", Bs[Best].cid}, {"size", Bs[Best].bytes->size()}, {"covers", G} });
+                    Picked.push_back(Best);
+                    PickedJ.push_back({ {"base", Bs[Best].name}, {"cid", Bs[Best].cid}, {"size", Bs[Best].bytes->size()}, {"covers", G} });
                     CoveredBytes += G; Prefix += Bs[Best].bytes->size();
                 }
                 if (Picked.empty()) { ++NNone; continue; }
-                Files.push_back({ {"path", Path}, {"size", T->size()}, {"covered", (double)CoveredBytes / (double)T->size()}, {"bases", std::move(Picked)} });
+                if (Big) ++NBig;
+                json F = { {"path", Path}, {"size", T->size()}, {"covered", (double)CoveredBytes / (double)T->size()},
+                           {"zpatch", !Big && Prefix <= (256ull << 20)}, {"bases", std::move(PickedJ)} };
+                if (WithPieces)
+                {   //the matcher over the bases back to back; its copy runs split where one base ends and the next begins
+                    std::vector<Flat> Fl; std::vector<std::pair<const uint8_t *, size_t>> Spans; std::vector<std::shared_ptr<ByteSource>> Parts; std::vector<uint64_t> Start;
+                    uint64_t Joined = 0;
+                    for (uint32_t b : Picked) { Fl.push_back(FlatOf(Bs[b].bytes, Work, "base" + std::to_string(Fl.size()))); Spans.push_back({ Fl.back().P, Fl.back().N }); Parts.push_back(Bs[b].bytes); Start.push_back(Joined); Joined += Fl.back().N; }
+                    const Flat TF = FlatOf(T, Work, "target");
+                    const std::string DP = Work + "/.similar.vgdelta";
+                    std::string W;
+                    std::shared_ptr<vgdelta::DeltaByteSource> Ds;
+                    if (vgdelta::GenerateDeltaToFile(Spans, TF.P, TF.N, DP, W, vgdelta::DEFAULT_BLOCK, Work))
+                    {
+                        auto DM = std::make_shared<MmapByteSource>();
+                        const bool Mapped = DM->Map(DP);
+                        std::remove(DP.c_str());
+                        if (Mapped) Ds = vgdelta::DeltaByteSource::Create(DM, std::make_shared<ConcatByteSource>(Parts), W, false);
+                    }
+                    if (!Ds) std::fprintf(stderr, "tree similar: %s: no delta over its bases (%s)\n", Path.c_str(), W.c_str());
+                    uint64_t Copied = 0;
+                    if (Ds) for (const auto &R : Ds->flatRuns()) if (R.kind == vgdelta::KIND_COPY) Copied += R.len;
+                    if (Ds && Copied * 10 >= T->size())
+                    {
+                        json Pieces = json::array();
+                        std::vector<std::shared_ptr<ByteSource>> Rebuilt;
+                        const std::string AddPath = PiecesDir + "/" + Path + ".add.zst", AddScratch = Work + "/.similar.add";
+                        std::filesystem::create_directories(std::filesystem::path(AddPath).parent_path());
+                        std::FILE *AF = std::fopen(AddScratch.c_str(), "wb");
+                        if (!AF) throw std::runtime_error("cannot write " + AddScratch);
+                        uint64_t AddLen = 0, Kept = 0;
+                        const auto Push = [&](json Pc) {                     // (touching ones of a kind joined)
+                            json &L = Pieces.empty() ? Pieces : Pieces.back();
+                            if (!Pieces.empty() && Pc.size() == 3 && L.size() == 3 && L[0] == Pc[0] && L[2] == Pc[1]) L[2] = Pc[2];
+                            else if (!Pieces.empty() && Pc.size() == 2 && L.size() == 2 && L[0] == Pc[0]) L[1] = L[1].get<uint64_t>() + Pc[1].get<uint64_t>();
+                            else Pieces.push_back(std::move(Pc)); };
+                        for (const auto &R : Ds->flatRuns())
+                        {
+                            if (R.kind == vgdelta::KIND_COPY)
+                            {
+                                uint64_t Off = R.srcOff, Left = R.len;
+                                while (Left)
+                                {
+                                    const size_t b = (size_t)(std::upper_bound(Start.begin(), Start.end(), Off) - Start.begin()) - 1;
+                                    const uint64_t In = Off - Start[b], N = std::min<uint64_t>(Left, Fl[b].N - In);
+                                    if (std::all_of(Fl[b].P + In, Fl[b].P + In + N, [](uint8_t c) { return c == 0; })) { Push(json::array({ "zero", N })); Rebuilt.push_back(std::make_shared<ZerosSource>(N)); }
+                                    else { Push(json::array({ Bs[Picked[b]].cid, In, In + N })); Rebuilt.push_back(std::make_shared<SliceByteSource>(Parts[b], In, N)); Kept += N; }
+                                    Off += N; Left -= N;
+                                }
+                            }
+                            else
+                            {
+                                //new bytes, in 64 KiB stretches: a stretch of zeros held as zeros (a padded archive's gaps)
+                                for (uint64_t k = 0; k < R.len; )
+                                {
+                                    const uint64_t N = std::min<uint64_t>(65536, R.len - k), At = R.targetOff + k;
+                                    const uint8_t *Src = TF.P + At;
+                                    if (std::all_of(Src, Src + N, [](uint8_t c) { return c == 0; })) { Push(json::array({ "zero", N })); Rebuilt.push_back(std::make_shared<ZerosSource>(N)); }
+                                    else
+                                    {
+                                        if (std::fwrite(Src, 1, (size_t)N, AF) != N) { std::fclose(AF); throw std::runtime_error("cannot write " + AddScratch); }
+                                        Push(json::array({ "new", N })); Rebuilt.push_back(std::make_shared<SliceByteSource>(T, At, N)); AddLen += N;
+                                    }
+                                    k += N;
+                                }
+                            }
+                        }
+                        if (std::fclose(AF) != 0) throw std::runtime_error("cannot write " + AddScratch);
+                        //the check: the file from its pieces is the target
+                        const std::string TC = CidOfBytes(*T);
+                        ConcatByteSource Again(Rebuilt);
+                        if (Again.size() != T->size() || CidOfBytes(Again) != TC) throw std::runtime_error("the pieces of " + Path + " do not rebuild it");
+                        if (AddLen)
+                        {
+                            auto AM = std::make_shared<MmapByteSource>();
+                            if (!AM->Map(AddScratch)) throw std::runtime_error("cannot map " + AddScratch);
+                            std::string Err;
+                            std::ofstream O(AddPath, std::ios::binary | std::ios::trunc);
+                            if (!O || !vgtree::SeekableZstdTo(AM->p, (size_t)AddLen, [&](const void *P, size_t N) { O.write(static_cast<const char *>(P), (std::streamsize)N); return O.good(); }, Err))
+                                throw std::runtime_error("cannot write " + AddPath + (Err.empty() ? "" : ": " + Err));
+                        }
+                        std::remove(AddScratch.c_str());
+                        F["cid"] = TC; F["pieces"] = std::move(Pieces); F["add"] = AddLen ? json(AddPath) : json(nullptr);
+                        F["bytes_from_bases"] = Kept; F["bytes_new"] = AddLen;
+                        ++NPieces; FromBases += Kept; NewBytes += AddLen;
+                    }
+                }
+                Files.push_back(std::move(F));
             }
             json Out = { {"targets", Ts.size()}, {"same", NSame}, {"over_64_mib", NBig}, {"no_base", NNone}, {"files", Files} };
+            if (WithPieces) { Out["with_pieces"] = NPieces; Out["bytes_from_bases"] = FromBases; Out["bytes_new"] = NewBytes; }
             std::ofstream P2(Command::Str(A, "plan"), std::ios::binary | std::ios::trunc);
             P2 << Out.dump(1);
             if (!P2) throw std::runtime_error("cannot write " + Command::Str(A, "plan"));
-            return json{ {"targets", Ts.size()}, {"same", NSame}, {"with_bases", Files.size()}, {"no_base", NNone}, {"over_64_mib", NBig}, {"seconds", Now() - T0} };
+            json Brief = { {"targets", Ts.size()}, {"same", NSame}, {"with_bases", Files.size()}, {"no_base", NNone}, {"over_64_mib", NBig}, {"seconds", Now() - T0} };
+            if (WithPieces) { Brief["with_pieces"] = NPieces; Brief["bytes_from_bases"] = FromBases; Brief["bytes_new"] = NewBytes; }
+            return Brief;
         }, {} });
 
     Command::Register({
