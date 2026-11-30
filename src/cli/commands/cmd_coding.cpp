@@ -25,6 +25,9 @@
 #include <map>
 #include <array>
 #include <unordered_map>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <set>
 #include <cstdio>
 #include <cstdlib>
@@ -750,10 +753,12 @@ VG_COMMANDS
         "MiB together). Files over 64 MiB are listed only with --pieces: with it, every listed file also gets its pieces "
         "over its bases (the delta matcher's copy runs: [base CID, a, b] | [\"new\", n] | [\"zero\", n]), its new bytes "
         "written to <pieces>/<path>.add.zst (seekable zstd), checked by rebuilding the file from them and hashing that to "
-        "its CID; kept when a tenth or more of the file comes from its bases. Writes the plan as JSON.",
+        "its CID; kept when a tenth or more of the file comes from its bases. Base files are chunked four at a time, and not at "
+        "all when no target is left to match; --chunk-cache keeps their chunks for the next run. Writes the plan as JSON.",
         { AsPath(Pos("plan", "the plan to write (JSON)")), AsPath(Opt("target", "the target: a folder or a STORE zip")), AsPath(Opt("bases", "the bases JSON (as tree make's)")),
           Opt("max", "at most this many bases per file (default 4)", Type::Int), AsPath(Opt("paths", "only these target files (a JSON list of paths)")),
-          AsPath(Opt("pieces", "write each listed file's pieces: its new bytes into this folder")), AsPath(Opt("work", "scratch folder (default: the pieces folder)")) },
+          AsPath(Opt("pieces", "write each listed file's pieces: its new bytes into this folder")), AsPath(Opt("work", "scratch folder (default: the pieces folder)")),
+          AsPath(Opt("chunk-cache", "keep each base file's chunks here, by its base's CID and path: a chain's later deltas read them, not the file")) },
         { "tree similar mc.plan.json --target 1.20.2.jar --bases prev.json", "tree similar big.plan.json --target v2 --bases v1.json --pieces v2.adds" },
         { "Cid::OfContent", "vgdelta::GenerateDeltaToFile", "vgtree::SeekableZstdTo" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
@@ -765,30 +770,8 @@ VG_COMMANDS
             if (WithPieces) { std::filesystem::create_directories(PiecesDir); std::filesystem::create_directories(Work); }
             const auto BJ = json::parse(Slurp(Command::Str(A, "bases")));
             if (!BJ.is_array()) throw Command::BadArgs("--bases is a JSON list");
-            std::set<std::string> Only;
-            if (A.contains("paths")) { const auto P = json::parse(Slurp(Command::Str(A, "paths"))); if (!P.is_array()) throw Command::BadArgs("--paths is a JSON list"); for (const auto &X : P) Only.insert(X.get<std::string>()); }
-            //the bases: every file, its chunks indexed as (chunk, base file) pairs, sorted: 16 bytes a chunk, so a whole
-            //game's old versions (hundreds of GB, tens of millions of chunks) fit
-            struct Bf { std::string name; std::shared_ptr<ByteSource> bytes; std::string cid; };
-            std::vector<Bf> Bs;
-            std::vector<std::pair<uint64_t, uint32_t>> Index;
-            std::set<std::pair<uint64_t, uint64_t>> Whole;                  // (size, chunk-list hash) of every base file
-            const auto ListHash = [](const std::vector<std::pair<uint64_t, uint32_t>> &C) { uint64_t H = 1469598103934665603ull; for (const auto &[h, n] : C) H = (H ^ h) * 1099511628211ull; return H; };
-            for (const auto &B : BJ)
-                for (auto &[P, F] : LoadTreeBase(B).files)
-                {
-                    if (!F->size()) continue;
-                    const uint32_t I = (uint32_t)Bs.size();
-                    Bs.push_back({ B.value("cid", std::string()) + (P.empty() ? "" : "/" + P), F, std::string() });
-                    auto C = ChunksOf(*F);
-                    Whole.insert({ F->size(), ListHash(C) });
-                    std::sort(C.begin(), C.end());
-                    for (size_t k = 0; k < C.size(); ++k) if (!k || C[k].first != C[k - 1].first) Index.push_back({ C[k].first, I });
-                    if (Index.size() > (256ull << 20)) throw std::runtime_error("over 256 million chunks in the bases: name fewer bases");
-                }
-            std::sort(Index.begin(), Index.end());
-            const auto Holders = [&](uint64_t h) { return std::equal_range(Index.begin(), Index.end(), std::pair<uint64_t, uint32_t>{ h, 0 },
-                                                                         [](const auto &X, const auto &Y) { return X.first < Y.first; }); };
+            std::set<std::string> Only; const bool HasOnly = A.contains("paths");   // (an empty list: no target at all)
+            if (HasOnly) { const auto P = json::parse(Slurp(Command::Str(A, "paths"))); if (!P.is_array()) throw Command::BadArgs("--paths is a JSON list"); for (const auto &X : P) Only.insert(X.get<std::string>()); }
             //the targets: a folder's files, or a STORE zip's stored members
             std::vector<std::pair<std::string, std::shared_ptr<ByteSource>>> Ts;
             const std::string Tp = Command::Str(A, "target");
@@ -807,8 +790,80 @@ VG_COMMANDS
                         Ts.push_back({ Pn, std::make_shared<SliceByteSource>(Z, D, E.uncompSize) });
                     return true; });
             }
-            if (!Only.empty()) Ts.erase(std::remove_if(Ts.begin(), Ts.end(), [&](const auto &X) { return !Only.count(X.first); }), Ts.end());
+            if (HasOnly) Ts.erase(std::remove_if(Ts.begin(), Ts.end(), [&](const auto &X) { return !Only.count(X.first); }), Ts.end());
             std::sort(Ts.begin(), Ts.end(), [](const auto &X, const auto &Y) { return X.first < Y.first; });
+            //the bases: every file, its chunks (cut four files at a time, or read from --chunk-cache), indexed as
+            //(chunk, base file) pairs, sorted: 16 bytes a chunk, so a whole game's old versions (hundreds of GB, tens of
+            //millions of chunks) fit. None when no target is left to match.
+            struct Bf { std::string name; std::shared_ptr<ByteSource> bytes; std::string cid, key; };
+            std::vector<Bf> Bs;
+            std::vector<std::pair<uint64_t, uint32_t>> Index;
+            std::set<std::pair<uint64_t, uint64_t>> Whole;                  // (size, chunk-list hash) of every base file
+            const auto ListHash = [](const std::vector<std::pair<uint64_t, uint32_t>> &C) { uint64_t H = 1469598103934665603ull; for (const auto &[h, n] : C) H = (H ^ h) * 1099511628211ull; return H; };
+            const std::string ChunkDir = A.contains("chunk-cache") ? Command::Str(A, "chunk-cache") : std::string();
+            if (!ChunkDir.empty()) std::filesystem::create_directories(ChunkDir);
+            if (!Ts.empty())
+                for (const auto &B : BJ)
+                    for (auto &[P, F] : LoadTreeBase(B).files)
+                    {
+                        if (!F->size()) continue;
+                        const std::string Bc = B.value("cid", std::string());
+                        std::string Key;                                    // (a base with no CID: never cached)
+                        if (!Bc.empty()) { static const char *Hx = "0123456789abcdef"; for (unsigned char X : Cid::Sha256(Bc + '\0' + P + '\0' + std::to_string(F->size())).substr(0, 16)) { Key += Hx[X >> 4]; Key += Hx[X & 15]; } }
+                        Bs.push_back({ Bc + (P.empty() ? "" : "/" + P), F, std::string(), Key });
+                    }
+            std::vector<std::vector<std::pair<uint64_t, uint32_t>>> BC(Bs.size());
+            {
+                std::atomic<size_t> Next{ 0 };
+                std::mutex ErrMu; std::string FirstErr;
+                const auto Work1 = [&] {
+                    for (size_t I; (I = Next++) < Bs.size();)
+                    {
+                        try
+                        {
+                            const std::string CF = Bs[I].key.empty() || ChunkDir.empty() ? std::string() : ChunkDir + "/" + Bs[I].key + ".chunks";
+                            if (!CF.empty())
+                            {   //(hash, length) pairs, 12 bytes each, their lengths adding up to the file's size
+                                std::ifstream In(CF, std::ios::binary | std::ios::ate);
+                                if (In && In.tellg() > 0 && In.tellg() % 12 == 0)
+                                {
+                                    std::vector<char> Raw((size_t)In.tellg()); In.seekg(0); In.read(Raw.data(), (std::streamsize)Raw.size());
+                                    std::vector<std::pair<uint64_t, uint32_t>> C(Raw.size() / 12); uint64_t Sum = 0;
+                                    for (size_t k = 0; k < C.size(); ++k) { std::memcpy(&C[k].first, Raw.data() + 12 * k, 8); std::memcpy(&C[k].second, Raw.data() + 12 * k + 8, 4); Sum += C[k].second; }
+                                    if (In && Sum == Bs[I].bytes->size()) { BC[I] = std::move(C); continue; }
+                                }
+                            }
+                            BC[I] = ChunksOf(*Bs[I].bytes);
+                            if (!CF.empty())
+                            {
+                                std::string Raw(BC[I].size() * 12, '\0');
+                                for (size_t k = 0; k < BC[I].size(); ++k) { std::memcpy(&Raw[12 * k], &BC[I][k].first, 8); std::memcpy(&Raw[12 * k + 8], &BC[I][k].second, 4); }
+                                const std::string Tmp = CF + ".making." + std::to_string(I);
+                                { std::ofstream O(Tmp, std::ios::binary | std::ios::trunc); O.write(Raw.data(), (std::streamsize)Raw.size()); if (!O) { std::remove(Tmp.c_str()); continue; } }
+                                std::rename(Tmp.c_str(), CF.c_str());
+                            }
+                        }
+                        catch (const std::exception &E) { std::lock_guard<std::mutex> G(ErrMu); if (FirstErr.empty()) FirstErr = Bs[I].name + ": " + E.what(); }
+                    }
+                };
+                std::vector<std::thread> Th;
+                for (unsigned k = 1; k < std::min<size_t>(4, Bs.size()); ++k) Th.emplace_back(Work1);
+                Work1();
+                for (auto &X : Th) X.join();
+                if (!FirstErr.empty()) throw std::runtime_error("a base file does not read: " + FirstErr);
+            }
+            for (uint32_t I = 0; I < Bs.size(); ++I)
+            {
+                auto &C = BC[I];
+                Whole.insert({ Bs[I].bytes->size(), ListHash(C) });
+                std::sort(C.begin(), C.end());
+                for (size_t k = 0; k < C.size(); ++k) if (!k || C[k].first != C[k - 1].first) Index.push_back({ C[k].first, I });
+                std::vector<std::pair<uint64_t, uint32_t>>().swap(C);
+                if (Index.size() > (256ull << 20)) throw std::runtime_error("over 256 million chunks in the bases: name fewer bases");
+            }
+            std::sort(Index.begin(), Index.end());
+            const auto Holders = [&](uint64_t h) { return std::equal_range(Index.begin(), Index.end(), std::pair<uint64_t, uint32_t>{ h, 0 },
+                                                                         [](const auto &X, const auto &Y) { return X.first < Y.first; }); };
             json Files = json::array();
             size_t NSame = 0, NBig = 0, NNone = 0, NPieces = 0;
             uint64_t FromBases = 0, NewBytes = 0;

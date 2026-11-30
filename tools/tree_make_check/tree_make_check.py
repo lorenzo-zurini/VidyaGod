@@ -253,6 +253,27 @@ expect("tree similar: a file merged from two over both, the bigger part first", 
 expect("tree similar: a renamed identical file is the same", (sp.get("same"), "z/r.class" in bypath), (1, False))
 expect("tree similar: a new file over nothing", (sp.get("no_base"), "n/new.class" in bypath), (1, False))
 
+# ---- 5f2. tree similar's chunk cache: a second run reads each base file's chunks from it and plans the same; a cache
+# file that does not add up to its base file is cut again; an empty --paths reads no base file at all
+simb = jsonfile("bsim2.json", [{"cid": "bafysim", "kind": "zip", "path": P("simbase.zip")}])
+run("--json", "tree", "similar", P("simc1.plan.json"), "--target", P("simtarget.zip"), "--bases", simb, "--chunk-cache", P("simcc"))
+cfiles = sorted(os.listdir(P("simcc"))) if os.path.isdir(P("simcc")) else []
+expect("tree similar --chunk-cache: one chunk list per base file", (len(cfiles), all(f.endswith(".chunks") for f in cfiles)), (3, True))
+plan1 = json.load(open(P("simc1.plan.json"))).get("files") if os.path.exists(P("simc1.plan.json")) else None
+expect("tree similar --chunk-cache: the plan is the one without a cache", plan1, sp.get("files"))
+for f in cfiles:                                        # (each list's chunks made to say they are someone else's)
+    raw = bytearray(open(P("simcc", f), "rb").read()); raw[:8] = bytes(8); open(P("simcc", f), "wb").write(bytes(raw))
+run("--json", "tree", "similar", P("simc2.plan.json"), "--target", P("simtarget.zip"), "--bases", simb, "--chunk-cache", P("simcc"))
+plan2 = json.load(open(P("simc2.plan.json"))).get("files") if os.path.exists(P("simc2.plan.json")) else None
+expect("tree similar --chunk-cache: the chunks are READ from the cache (a cached first chunk changed changes the plan)", plan2 != plan1, True)
+for f in cfiles: open(P("simcc", f), "ab").write(bytes(12))   # (now they add up to more than their file: cut again)
+run("--json", "tree", "similar", P("simc3.plan.json"), "--target", P("simtarget.zip"), "--bases", simb, "--chunk-cache", P("simcc"))
+plan3 = json.load(open(P("simc3.plan.json"))).get("files") if os.path.exists(P("simc3.plan.json")) else None
+expect("tree similar --chunk-cache: a list that does not add up to its file is cut again", plan3, plan1)
+run("--json", "tree", "similar", P("simc4.plan.json"), "--target", P("simtarget.zip"), "--bases", simb, "--chunk-cache", P("simcc4"), "--paths", jsonfile("nopaths.json", []))
+p4 = json.load(open(P("simc4.plan.json"))) if os.path.exists(P("simc4.plan.json")) else {}
+expect("tree similar --paths []: no target, and no base file read", (p4.get("targets"), os.listdir(P("simcc4")) if os.path.isdir(P("simcc4")) else []), (0, []))
+
 # ---- 5g. tree similar --pieces: a file over 64 MiB (no zpatch can hold it) made of parts of two old files and new
 # bytes (the tail of one running straight into the head of the other) is skipped without --pieces, listed with it (not zpatchable), and its pieces over the bases (each run of ONE base,
 # split where the joined bases meet) with its new bytes rebuild it exactly, checked here independently of the binary
@@ -306,4 +327,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (12 groups)")
+print("tree_make_check: OK (13 groups)")
