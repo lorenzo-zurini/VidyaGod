@@ -171,3 +171,28 @@ TEST(node10_a_removed_folder_keeps_what_the_node_adds_inside_it)
     CHECK(L["LAYERS"][0].contains("EDIT"));
     CHECK(L["LAYERS"][1].contains("CIDS"));
 }
+
+//"." in a node's TAKE is where its own state goes: what is taken before it composes first, what after it last (a gen 9
+//node mounting its own zip and then a node that edits a file of it). Without it every TAKE entry comes first. Teeth: put
+//the own branches before "."; let a subtree's TAKE hold "."; drop the entries after ".".
+TEST(node10_the_own_state_goes_where_the_take_puts_it)
+{
+    const json N = json::parse(R"J({"LABEL":"lib","TAKE":{"bafyFirst":true,".":true,"bafyConfig":true},"FILES":{"x.ini":[3,"bafyX"]},"DLL":{"ddraw":"native"},
+      "WHEN":{"%v%==1":{"FILES":{"y.txt":[1,"bafyY"]}}}})J");
+    std::string Err;
+    const json L = Node10::Lower(N, "lib.json", Err);
+    CHECK(Err.empty());
+    const json &Ls = L["LAYERS"];
+    CHECK_EQ(Ls.size(), (size_t)5);
+    if (Ls.size() != 5) return;
+    CHECK_EQ(Ls[0], json::parse(R"J({"NODE":"bafyFirst"})J"));
+    CHECK(Ls[1].contains("CIDS"));                                         // its own files
+    CHECK(Ls[2].contains("DLL"));
+    CHECK(Ls[3].contains("CIDS") && Ls[3].contains("WHEN"));               // its WHEN subtree, still its own state
+    CHECK_EQ(Ls[4], json::parse(R"J({"NODE":"bafyConfig"})J"));            // taken after: its edits win
+    CHECK(Node10::Check(json::parse(R"J({"WHEN":{"%v%==1":{"TAKE":{".":true}}}})J")).find("not a subtree") != std::string::npos);
+    CHECK(!Node10::Check(json::parse(R"J({"TAKE":{".":false}})J")).empty());
+    const json Plain = json::parse(R"J({"TAKE":{"bafyA":true},"FILES":{"x":[1,"bafyX"]}})J");
+    const json L2 = Node10::Lower(Plain, "p.json", Err);
+    CHECK(L2["LAYERS"][0].contains("NODE") && L2["LAYERS"][1].contains("CIDS"));   // no ".": taken first
+}

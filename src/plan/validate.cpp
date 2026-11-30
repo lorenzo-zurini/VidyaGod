@@ -158,9 +158,22 @@ struct TreeNames
     std::map<std::string, std::vector<std::string>> Dirs;   // a dir layer's source -> its files, relative
     PreparedNames Prepared;                                  // their tree paths, lower-cased, per mount (one per package)
 
+    std::map<size_t, std::vector<std::string>> Listed;      // a gen 10 listing's paths, by its layer (its files and links)
+    //A gen 10 listing of files by CID: the paths it lists, read from its inline listing (no archive to open)
+    const std::vector<std::string> *ListedOf(const LaunchTree &L, size_t Layer)
+    {
+        if (Layer >= L.S.layers.size() || L.S.layers[Layer].type != ::LayerType::Cids || !L.S.layers[Layer].listing) return nullptr;
+        if (const auto It = Listed.find(Layer); It != Listed.end()) return &It->second;
+        std::vector<std::string> Out;
+        const nlohmann::json J = nlohmann::json::parse(*L.S.layers[Layer].listing, nullptr, false);
+        for (const char *K : { "files", "links" })
+            if (J.is_object() && J.contains(K) && J[K].is_array())
+                for (const auto &F : J[K]) if (F.is_array() && !F.empty() && F[0].is_string()) Out.push_back(F[0].get<std::string>());
+        return &Listed.emplace(Layer, std::move(Out)).first->second;
+    }
     const std::set<std::string> *LowerOf(const LaunchTree &L, size_t Layer)
     {
-        const std::vector<std::string> *E = Names.Of(L, Layer, false);
+        const std::vector<std::string> *E = Layer < L.S.layers.size() && L.S.layers[Layer].type == ::LayerType::Cids ? ListedOf(L, Layer) : Names.Of(L, Layer, false);
         if (!E) return nullptr;
         auto [It, New] = Lower.try_emplace(E);
         if (New) for (const auto &N : *E) It->second.insert(ToLowerAscii(N));
@@ -184,6 +197,7 @@ struct TreeNames
         return [this, &L, Folders](size_t I) -> const std::vector<std::string> * {
             const LayerSpec &X = L.S.layers[I];
             if (X.type == ::LayerType::Dir) return DirFiles(X.source);
+            if (X.type == ::LayerType::Cids) return ListedOf(L, I);
             return Names.Of(L, I, Folders);
         };
     }

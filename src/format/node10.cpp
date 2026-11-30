@@ -131,6 +131,12 @@ std::string CheckTake(const ordered_json &T, const std::string &Where)
     if (!T.is_object()) return Where + "TAKE is an object";
     for (const auto &[K, V] : T.items())
     {
+        if (K == ".")                                                     // where the node's own state goes (25.2)
+        {
+            if (!Where.empty()) return Where + "TAKE: \".\" (the node's own state) is the node's TAKE's, not a subtree's";
+            if (V != true) return Where + "TAKE: \".\" is true";
+            continue;
+        }
         const size_t S = K.find('/');
         if (K.empty() || S == 0) return Where + "TAKE: a key is rooted at a node's CID";
         if (S != std::string::npos)
@@ -213,12 +219,12 @@ std::string Served(const std::string &G9)
 }
 
 //One branch set (a node's own, or a WHEN subtree's) as gen 9 layers, appended to Out, each carrying When when given
-bool LowerBranches(const ordered_json &J, const std::string &When, const std::string &File, ordered_json &Out, std::string &Err)
+bool LowerBranches(const ordered_json &J, const std::string &When, const std::string &File, ordered_json &Out, std::string &Err, const ordered_json *Take, bool Own = true)
 {
     const auto Push = [&](ordered_json L) { if (!When.empty()) L["WHEN"] = When; Out.push_back(std::move(L)); };
     //TAKE: one NODE layer per run of entries of one node (whole, or the addresses it takes, each kept where it is or
-    //placed), in written order
-    if (J.contains("TAKE"))
+    //placed), in written order (Take: the entries this call lowers; the node's own "." splits them, Lower)
+    if (Take && !Take->empty())
     {
         std::string Cur; ordered_json CurTake = ordered_json::array(); std::string CurWhen; bool Open = false, Whole = false; std::string Target;
         const auto Flush = [&]() {
@@ -231,8 +237,9 @@ bool LowerBranches(const ordered_json &J, const std::string &When, const std::st
             Out.push_back(std::move(L));
             Open = false; CurTake = ordered_json::array(); Whole = false; Target.clear(); CurWhen.clear();
         };
-        for (const auto &[K, V] : J["TAKE"].items())
+        for (const auto &[K, V] : Take->items())
         {
+            if (K == ".") continue;
             const size_t S = K.find('/');
             const std::string C = K.substr(0, S);
             const std::string Addr = S == std::string::npos ? std::string() : K.substr(S + 1);
@@ -260,6 +267,7 @@ bool LowerBranches(const ordered_json &J, const std::string &When, const std::st
         }
         Flush();
     }
+    if (!Own) return true;
     //FILES, in the order of 25.3's meaning: first what the node removes from what its parents gave (null: a file or a
     //folder, so a file the node adds inside a removed folder stays), then its files by CID as listings placed at their
     //variable-rooted folder (in the order the folders first come; each names the node's file and its folder: the index
@@ -374,7 +382,7 @@ std::string Check(const ordered_json &J)
         if (J.contains("TAKE")) Takes.push_back(&J["TAKE"]);
         if (J.contains("WHEN")) for (const auto &[C, T] : J["WHEN"].items()) if (T.contains("TAKE")) Takes.push_back(&T["TAKE"]);
         std::set<std::string> Whole;
-        for (const ordered_json *T : Takes) for (const auto &[K, V] : T->items()) if (K.find('/') == std::string::npos) Whole.insert(K);
+        for (const ordered_json *T : Takes) for (const auto &[K, V] : T->items()) if (K.find('/') == std::string::npos && K != ".") Whole.insert(K);
         for (const ordered_json *T : Takes)
             for (const auto &[K, V] : T->items())
             {
@@ -406,10 +414,15 @@ ordered_json Lower(const ordered_json &J, const std::string &File, std::string &
         if (J.contains("RECOMMENDED")) In["RECOMMENDED"] = J["RECOMMENDED"];
         Ls.push_back(std::move(In));
     }
-    if (!LowerBranches(J, std::string(), File, Ls, Err)) return nullptr;
+    //the node's own state (its branches, then its WHEN subtrees) goes where its TAKE's "." is: what is taken before it
+    //is composed first, what after it last; no "." puts every TAKE entry first (25.2)
+    ordered_json Before = ordered_json::object(), After = ordered_json::object();
+    if (J.contains("TAKE")) { bool Past = false; for (const auto &[K, V] : J["TAKE"].items()) { if (K == ".") { Past = true; continue; } (Past ? After : Before)[K] = V; } }
+    if (!LowerBranches(J, std::string(), File, Ls, Err, &Before)) return nullptr;
     if (J.contains("WHEN"))
         for (const auto &[C, T] : J["WHEN"].items())
-            if (!LowerBranches(T, C, File, Ls, Err)) { Err = "WHEN '" + C + "': " + Err; return nullptr; }
+            if (!LowerBranches(T, C, File, Ls, Err, T.contains("TAKE") ? &T["TAKE"] : nullptr)) { Err = "WHEN '" + C + "': " + Err; return nullptr; }
+    if (!After.empty() && !LowerBranches(J, std::string(), File, Ls, Err, &After, /*Own=*/false)) return nullptr;
     Out["LAYERS"] = std::move(Ls);
     return Out;
 }
