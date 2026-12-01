@@ -285,6 +285,23 @@ run("--json", "tree", "similar", P("simc4.plan.json"), "--target", P("simtarget.
 p4 = json.load(open(P("simc4.plan.json"))) if os.path.exists(P("simc4.plan.json")) else {}
 expect("tree similar --paths []: no target, and no base file read", (p4.get("targets"), os.listdir(P("simcc4")) if os.path.isdir(P("simcc4")) else []), (0, []))
 
+# ---- 5f3. padding is not shared content: a long run of one byte value is cut into identical chunks, so any two padded
+# files seemed to share them (BioShock 2's Steam.dll came out zpatched over a 1.4 GB texture pack). A target file of
+# padding and fresh bytes gets no base, though a base file holds the same padding (zeros and 0xFF) among other content;
+# that base file itself, renamed, is still the same. Twice: cutting the bases, then reading their chunks from the cache
+_p = _r.Random(41)
+pad0, padff = bytes(200_000), b"\xff" * 100_000
+pbase = _p.randbytes(150_000) + pad0 + _p.randbytes(80_000) + padff
+zip_store(P("padbase.zip"), [("tex/pack.blk", pbase)])
+zip_store(P("padtarget.zip"), [("bin/steam.dll", _p.randbytes(40_000) + pad0 + _p.randbytes(30_000) + padff), ("bin/copy.blk", pbase)])
+pbj = jsonfile("padbase.json", [{"cid": "bafypad", "kind": "zip", "path": P("padbase.zip")}])
+shutil.rmtree(P("padcc"), ignore_errors=True)
+for n in ("1", "2"):
+    run("--json", "tree", "similar", P("pad" + n + ".plan.json"), "--target", P("padtarget.zip"), "--bases", pbj, "--chunk-cache", P("padcc"))
+    pp = json.load(open(P("pad" + n + ".plan.json"))) if os.path.exists(P("pad" + n + ".plan.json")) else {}
+    expect("tree similar: a file of padding and fresh bytes gets no base for its padding (run " + n + ")", ([f["path"] for f in pp.get("files", [])], pp.get("no_base")), ([], 1))
+    expect("tree similar: a padded base file, renamed, is still the same (run " + n + ")", pp.get("same"), 1)
+
 # ---- 5g. tree similar --pieces: a file over 64 MiB (still zpatchable: 2 GiB is the limit, file and bases) made of parts of two old files and new
 # bytes (the tail of one running straight into the head of the other) is skipped without --pieces, listed with it (not zpatchable), and its pieces over the bases (each run of ONE base,
 # split where the joined bases meet) with its new bytes rebuild it exactly, checked here independently of the binary
@@ -386,4 +403,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (14 groups)")
+print("tree_make_check: OK (15 groups)")

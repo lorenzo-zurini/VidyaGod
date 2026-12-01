@@ -271,13 +271,18 @@ std::vector<uint8_t> AllOf(ByteSource &S)
 }
 // Content-defined chunks of a file (a gear rolling hash: cut where the hash's low 12 bits are zero, every chunk 1 to
 // 16 KiB, about 4 KiB on average), each as (64-bit hash of its bytes, its length): data moved inside or between files
-// cuts at the same places, so a chunk found in two files is the same bytes, wherever they sit.
+// cuts at the same places, so a chunk found in two files is the same bytes, wherever they sit. A chunk whose bytes are
+// all one value (padding: a long run of one byte is cut into identical chunks) has kOneValue set in its length: any two
+// padded files would share those, so they match nothing (they still count in a file's length and whole-file hash).
+constexpr uint32_t kOneValue = 1u << 31;
+inline uint32_t ChunkLen(uint32_t L) { return L & ~kOneValue; }
 std::vector<std::pair<uint64_t, uint32_t>> ChunksOf(ByteSource &S)
 {
     static const auto Gear = [] { std::array<uint64_t, 256> G{}; uint64_t X = 0x9E3779B97F4A7C15ull; for (auto &g : G) { X ^= X << 13; X ^= X >> 7; X ^= X << 17; g = X; } return G; }();
     std::vector<std::pair<uint64_t, uint32_t>> Out;
     std::vector<uint8_t> B(8u << 20);
     uint64_t H = 0, Fh = 1469598103934665603ull; uint32_t Len = 0;
+    uint8_t First = 0; bool One = true;                                // (the chunk's first byte; every byte of it that one)
     for (uint64_t At = 0; At < S.size(); At += B.size())
     {
         const size_t N = (size_t)std::min<uint64_t>(B.size(), S.size() - At);
@@ -285,11 +290,12 @@ std::vector<std::pair<uint64_t, uint32_t>> ChunksOf(ByteSource &S)
         for (size_t i = 0; i < N; ++i)
         {
             const uint8_t c = B[i];
+            if (!Len) First = c, One = true; else One &= c == First;
             H = (H << 1) + Gear[c]; Fh = (Fh ^ c) * 1099511628211ull; ++Len;
-            if ((Len >= 1024 && (H & 0xFFF) == 0) || Len >= 16384) { Out.push_back({ Fh ^ Len, Len }); H = 0; Fh = 1469598103934665603ull; Len = 0; }
+            if ((Len >= 1024 && (H & 0xFFF) == 0) || Len >= 16384) { Out.push_back({ Fh ^ Len, Len | (One ? kOneValue : 0) }); H = 0; Fh = 1469598103934665603ull; Len = 0; }
         }
     }
-    if (Len) Out.push_back({ Fh ^ Len, Len });
+    if (Len) Out.push_back({ Fh ^ Len, Len | (One ? kOneValue : 0) });
     return Out;
 }
 // A byte source as flat memory for the streaming delta matcher, without loading it: a mapped file (or a slice of one,
@@ -878,7 +884,8 @@ VG_COMMANDS
         "tree similar", "for each target file, the base files whose content it is made of (renamed, split, merged): what to zpatch it over, or its pieces",
         "Every base file (--bases, as tree make's) and every target file (--target: a folder or a STORE zip; --paths: only "
         "these of its files, a JSON list) is cut into content-defined chunks (about 4 KiB); a target file's chunks found in "
-        "base files say which old files its bytes came from, whatever their names. For each target file that is not a base "
+        "base files say which old files its bytes came from, whatever their names (a chunk of one byte value, padding, says "
+        "nothing: it matches no file). For each target file that is not a base "
         "file's bytes already: the base files covering most of it, chosen greedily (the best, then the one covering most of "
         "what is left), at most --max (4), each adding at least 4 KiB; their CIDs in the order to join them and how much of "
         "the file they cover. \"zpatch\" says whether a zpatch over them can hold it (the file at most 2 GiB, its bases 2 "
@@ -975,15 +982,16 @@ VG_COMMANDS
                 ForEach(Bs.size(), Threads, [&](size_t I, unsigned W) {
                     std::vector<std::pair<uint64_t, uint32_t>> C;
                     bool Have = false;
-                    const std::string CF = Bs[I].key.empty() || ChunkDir.empty() ? std::string() : ChunkDir + "/" + Bs[I].key + ".chunks";
+                    const std::string CF = Bs[I].key.empty() || ChunkDir.empty() ? std::string() : ChunkDir + "/" + Bs[I].key + ".v2.chunks";   // (v2: one-value chunks marked)
                     if (!CF.empty())
-                    {   //(hash, length) pairs, 12 bytes each, their lengths adding up to the file's size, none empty
+                    {   //(hash, length) pairs, 12 bytes each (a one-value chunk's length marked), their lengths adding up to
+                        //the file's size, none empty
                         std::ifstream In(CF, std::ios::binary | std::ios::ate);
                         if (In && In.tellg() > 0 && In.tellg() % 12 == 0)
                         {
                             std::vector<char> Raw((size_t)In.tellg()); In.seekg(0); In.read(Raw.data(), (std::streamsize)Raw.size());
                             C.resize(Raw.size() / 12); uint64_t Sum = 0; bool Empty = false;
-                            for (size_t k = 0; k < C.size(); ++k) { std::memcpy(&C[k].first, Raw.data() + 12 * k, 8); std::memcpy(&C[k].second, Raw.data() + 12 * k + 8, 4); Sum += C[k].second; Empty |= !C[k].second; }
+                            for (size_t k = 0; k < C.size(); ++k) { std::memcpy(&C[k].first, Raw.data() + 12 * k, 8); std::memcpy(&C[k].second, Raw.data() + 12 * k + 8, 4); Sum += ChunkLen(C[k].second); Empty |= !ChunkLen(C[k].second); }
                             Have = In && !Empty && Sum == Bs[I].bytes->size();
                         }
                     }
@@ -1001,10 +1009,10 @@ VG_COMMANDS
                         }
                     }
                     WholeOf[I] = { Bs[I].bytes->size(), ListHash(C) };
-                    //each chunk once per base file
+                    //each chunk once per base file; a one-value chunk (padding) not at all
                     std::sort(C.begin(), C.end());
                     auto &B = Buf[W];
-                    for (size_t k = 0; k < C.size(); ++k) if (!k || C[k].first != C[k - 1].first) B.push_back({ C[k].first, (uint32_t)I });
+                    for (size_t k = 0; k < C.size(); ++k) if ((!k || C[k].first != C[k - 1].first) && !(C[k].second & kOneValue)) B.push_back({ C[k].first, (uint32_t)I });
                     if (B.size() >= (1u << 20)) Flush(B);
                 }, &BOrder);
                 for (auto &B : Buf) Flush(B);
@@ -1066,14 +1074,14 @@ VG_COMMANDS
                 if (Whole.count({ T->size(), ListHash(C) })) { R0.kind = 1; return; }   // (a base file's bytes already: same)
                 //greedy cover: the base file holding most of what is left, again and again
                 std::vector<std::pair<uint64_t, uint64_t>> Rng(C.size());
-                for (size_t k = 0; k < C.size(); ++k) Rng[k] = Holders(C[k].first);
+                for (size_t k = 0; k < C.size(); ++k) Rng[k] = C[k].second & kOneValue ? std::pair<uint64_t, uint64_t>{ 0, 0 } : Holders(C[k].first);   // (padding matches nothing)
                 std::vector<bool> Covered(C.size(), false);
                 std::vector<uint32_t> Picked; json PickedJ = json::array();
                 uint64_t CoveredBytes = 0, Prefix = 0;
                 while (Picked.size() < MaxBases)
                 {
                     std::unordered_map<uint32_t, uint64_t> Gain;
-                    for (size_t k = 0; k < C.size(); ++k) if (!Covered[k]) for (uint64_t x = Rng[k].first; x < Rng[k].second; ++x) Gain[IxAt(x).b] += C[k].second;
+                    for (size_t k = 0; k < C.size(); ++k) if (!Covered[k]) for (uint64_t x = Rng[k].first; x < Rng[k].second; ++x) Gain[IxAt(x).b] += ChunkLen(C[k].second);
                     uint32_t Best = 0; uint64_t G = 0;
                     for (const auto &[b, g] : Gain) if (g > G || (g == G && b < Best)) { Best = b; G = g; }
                     if (G < 4096) break;
