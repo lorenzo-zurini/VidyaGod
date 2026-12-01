@@ -56,6 +56,8 @@ TEST(node10_a_node_is_refused_what_25_does_not_allow)
     CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":true,"bafyX/FILES/a":"FILES/b"}})J")).empty());   // whole and an address
     CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX/FILES/a":"FILES"}})J")).empty());
     CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":true},"WHEN":{"%v%==1":{"TAKE":{"bafyX/FILES/a":true}}}})J")).empty());   // across subtrees
+    CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":"FILES","bafyX/FILES/a":"FILES/b"}})J")).empty());      // whole at FILES: where the address goes
+    CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":{"WHEN":"%v%==1"},"bafyX/FILES/a":true}})J")).empty());  // a condition is no place
     CHECK(!Node10::Is(json::parse(R"J({"TYPE":"DeclareExec","LABEL":"x"})J")));                    // a legacy block
     CHECK(!Node10::Is(json::parse(R"J({"LABEL":"a","LAYERS":[]})J")));
     std::string U;
@@ -84,6 +86,28 @@ TEST(node10_a_take_placed_at_several_places_lowers_once_per_place)
     CHECK(Err.empty());
     CHECK_EQ(F["LAYERS"][0], json::parse(R"J({"NODE":"bafyD","TAKE":[["FILES/Glide.dll","FILES/%GameDir%/Glide.dll"]]})J"));
     CHECK_EQ(F["LAYERS"][1], json::parse(R"J({"NODE":"bafyD","TAKE":[["FILES/Glide.dll","FILES/%GameDir%/Nitro Pack/Glide.dll"],["FILES/dgVoodoo.conf","FILES/%GameDir%/dgVoodoo.conf"]]})J"));
+}
+
+//A node taken in part into the game and whole, at a place of its own, besides (Shadow Warrior Classic Redux: some files of
+//the Redux depot into the game folder, and the whole depot into _archive_redux_windows_225161 when %swredux_archive%==1):
+//two copies, each its own NODE layer, each placing its own selection, as gen 9 did. Teeth: refuse it (as before); lower
+//the whole copy into the partial layer; drop its condition or its place.
+TEST(node10_a_node_taken_whole_at_its_own_place_and_in_part_lowers_to_both)
+{
+    const json N = json::parse(R"J({"LABEL":"r","TAKE":{"bafyR/FILES/gameroot/a.exe":true,"bafyR/FILES/gameroot/b.dat":true,
+        "bafyR":{"WHEN":"%swredux_archive%==1","AT":"FILES/%GameDir%/_archive"}}})J");
+    CHECK(Node10::Check(N).empty());
+    CHECK(Node10::Check(json::parse(R"J({"TAKE":{"bafyR":["FILES/%GameDir%/A","FILES/%GameDir%/B"],"bafyR/FILES/a":true}})J")).empty());   // every whole copy elsewhere
+    CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyR":["FILES","FILES/%GameDir%/B"],"bafyR/FILES/a":true}})J")).empty());              // one of them where a goes
+    std::string Err;
+    const json L = Node10::Lower(N, "r.json", Err);
+    CHECK(Err.empty());
+    CHECK_EQ(L["LAYERS"].size(), size_t(2));
+    CHECK_EQ(L["LAYERS"][0], json::parse(R"J({"NODE":"bafyR","TAKE":[["FILES/gameroot/a.exe","FILES/gameroot/a.exe"],["FILES/gameroot/b.dat","FILES/gameroot/b.dat"]]})J"));
+    CHECK_EQ(L["LAYERS"][1]["NODE"], json("bafyR"));
+    CHECK_EQ(L["LAYERS"][1]["TARGET"], json("FILES/%GameDir%/_archive"));
+    CHECK(!L["LAYERS"][1].contains("TAKE"));
+    CHECK_EQ(L["LAYERS"][1].dump().find("%swredux_archive%==1") != std::string::npos, true);
 }
 
 //A fact namespace taken whole ("<CID>/VARS": every option of dgVoodoo, as Carmageddon 2 takes them): gen 9's take of

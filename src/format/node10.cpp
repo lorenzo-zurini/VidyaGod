@@ -411,15 +411,26 @@ std::string Check(const ordered_json &J)
             if (std::string W = CheckBranches(T, Where); !W.empty()) return W;
         }
     }
-    //a node taken whole and some of its addresses besides (in any of the node's TAKEs, its WHEN subtrees' too): the most
-    //specific entry decides (25.2), which gen 9's NODE layers cannot say yet (they would take those addresses twice); a
-    //taken address is placed at a path, never at FILES itself
+    //a node taken whole where its addresses go too (in any of the node's TAKEs, its WHEN subtrees' too): the most specific
+    //entry decides (25.2), which gen 9's NODE layers cannot say yet (they would take those addresses twice). A node taken
+    //whole at a place of its own (an AT: Shadow Warrior's Redux depot copied whole into an archive folder besides some of
+    //its files in the game) is another copy, its own NODE layer, and its addresses taken besides go where they say, as
+    //gen 9 placed them. A taken address is placed at a path, never at FILES itself.
     {
         std::vector<const ordered_json *> Takes;
         if (J.contains("TAKE")) Takes.push_back(&J["TAKE"]);
         if (J.contains("WHEN")) for (const auto &[C, T] : J["WHEN"].items()) if (T.contains("TAKE")) Takes.push_back(&T["TAKE"]);
+        const auto AtRoot = [](const ordered_json &E) {                    // (a whole take placed where the node's own files go)
+            const std::string A = E.is_string() ? E.get<std::string>() : E.is_object() && E.contains("AT") && E["AT"].is_string() ? E["AT"].get<std::string>() : std::string();
+            return A.empty() || A == "FILES"; };
         std::set<std::string> Whole;
-        for (const ordered_json *T : Takes) for (const auto &[K, V] : T->items()) if (K.find('/') == std::string::npos && K != ".") Whole.insert(K);
+        for (const ordered_json *T : Takes) for (const auto &[K, V] : T->items())
+            if (K.find('/') == std::string::npos && K != ".")
+            {
+                bool Root = false;
+                if (V.is_array()) { for (const auto &E : V) Root |= AtRoot(E); } else Root = AtRoot(V);
+                if (Root) Whole.insert(K);
+            }
         for (const ordered_json *T : Takes)
             for (const auto &[K, V] : T->items())
             {
