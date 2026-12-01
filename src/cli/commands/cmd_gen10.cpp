@@ -273,7 +273,7 @@ VG_COMMANDS
           AsPath(Opt("out", "write the spec with its recipes here")) },
         { "cids recipes /tmp/vg/vidyagodfs.spec.json", "cids recipes spec.json --read" },
         { "CidCache::UseRecipes", "CidCache::Recipes", "cidstore::ParseRecipe", "cidstore::Store::Store", "cidstore::Store::get",
-          "cidstore::Store::recipes" }, Needs::Config, false,
+          "cidstore::Store::recipes", "vgdelta::ScratchDir" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             json Spec = json::parse(ReadText(Command::Str(A, "spec")), nullptr, false);
             if (!Spec.is_object()) throw Command::BadArgs(Command::Str(A, "spec") + " is not a mount spec");

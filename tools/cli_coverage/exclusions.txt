@@ -218,3 +218,4 @@ cidstore::Store::forget  # the same checking step: the files a round opened are 
 _tr_*                        # zlib's trees.c, inside the port: reached by `cids code`/`cids plugins` through a plugin that searches with the old-zlib mode (ISCAB)
 zcalloc                      # zlib's allocator hook, inside the port: as _tr_*
 zcfree                       # zlib's allocator hook, inside the port: as _tr_*
+vgdelta::DeltaByteSource::runsOnDisk   # a test probe: whether a chain's flat map was spilled to the SSD (vgfs_tests)
