@@ -211,7 +211,6 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
         else if (F[0] == "zpatch")                                       // one zstd frame over its base as prefix (--patch-from)
         {
             if (F.size() != 6) return Bad("zpatch <base CID>[+<base CID>…] <patch member>");
-            if (Size > (64ull << 20)) return Bad("a zpatch file is at most 64 MiB");
             R["kind"] = "zpatch"; R["file"] = Name; R["member"] = F[5];
             //its base: one file, or several joined in order (a file merged from parts of others, renamed)
             const auto Bs = Split(F[4], "+");

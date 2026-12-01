@@ -351,7 +351,7 @@ TEST(cidcache_an_open_lines_view_makes_the_files_it_writes)
 
 //A tree's zpatch line (one zstd frame over its base's whole bytes as prefix, what `zstd --patch-from` writes): the
 //cache keeps it as a zpatch recipe over the base, its base comes with it, and the mount reads it. Teeth: leave the base
-//out of its recipes; accept a zpatch line over 64 MiB.
+//out of its recipes; refuse a tree for a zpatch line over 64 MiB (the store streams any size to the SSD now).
 TEST(cidcache_a_zpatch_line_makes_its_file_over_its_base)
 {
     const fs::path D = Fresh("zp"), Cache = Fresh("zpcache");
@@ -398,10 +398,14 @@ TEST(cidcache_a_zpatch_line_makes_its_file_over_its_base)
       const nlohmann::json R2 = CidCache::Recipes({ D }, { CM }, Cache, M2);
       CHECK(M2.empty()); CHECK(R2.contains(CA)); CHECK(R2.contains(CBb));
       fs::remove(D / "m.vgtz"); }
-    //a zpatch line over 64 MiB refuses its tree
-    StoreZip(D / "z.vgtz", { {"TREE.txt", "VGTREE 2\nzpatch\tnew.bin\t67108865\t" + CT + "\t" + CB + "\tpatch/n.zst\n"}, {"patch/n.zst", P} });
-    const auto F2 = CidCache::Folder(D, Cache);
-    CHECK(std::none_of(F2.begin(), F2.end(), [&](const CidCache::Produced &X) { return X.Cid == CT; }));
+    //a zpatch line over 64 MiB is a line like any other: its tree is read, the file beside it made (the store decodes
+    //any size into an SSD scratch file; zstd's window is the frame's limit, not the line's)
+    { std::string Err2; const std::string Side = "a file beside it", CSide = CidOf(Side);
+      const std::string ZSide = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(Side.data()), Side.size(), Err2);
+      StoreZip(D / "z.vgtz", { {"TREE.txt", "VGTREE 2\nzpatch\tbig.bin\t67108865\tbafkreibigzpatchline\t" + CB + "\tpatch/n.zst\n"
+                                            "new\tside.txt\t" + std::to_string(Side.size()) + "\t" + CSide + "\tadd/s.zst\n"}, {"patch/n.zst", P}, {"add/s.zst", ZSide} });
+      const auto F2 = CidCache::Folder(D, Cache);
+      CHECK(std::any_of(F2.begin(), F2.end(), [&](const CidCache::Produced &X) { return X.Cid == CSide; })); }
     fs::remove_all(D); fs::remove_all(Cache);
 }
 
