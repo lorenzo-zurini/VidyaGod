@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <ctime>
 #include <string>
@@ -128,6 +129,12 @@ static void StopNodeAtExit() { if (g_NodeOpen.exchange(false)) VgStop(); }
 
 bool StartNode(const std::string &RepoPath, std::string *Error)
 {
+#ifndef _WIN32
+    //A write to a connection the other side closed ends in SIGPIPE, whose default is to end the process: the node's
+    //sockets (and any other) are then the whole app's life. Ignored, the write fails with EPIPE and the connection is
+    //dropped as any other (test_packagecatalog died of it under a busy network, the build before this as well).
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     char *Err = nullptr;
     if (VgStart(RepoPath.c_str(), &Err) != 0)
     {

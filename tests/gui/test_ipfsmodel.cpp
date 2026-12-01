@@ -4,6 +4,7 @@
 // started (Available()==false), so refresh() is inert and cancel/prioritize hit an empty queue (no-ops).
 
 #include <QtTest>
+#include <csignal>
 #include <QTemporaryDir>
 #include <QDir>
 #include <QSignalSpy>
@@ -92,6 +93,10 @@ private slots:
         std::string Err;
         QTemporaryDir Repo; QVERIFY(Repo.isValid());
         QVERIFY2(IpfsWrapper::StartNode((Repo.path() + "/ipfs").toStdString(), &Err), Err.c_str());
+#ifndef _WIN32
+        { struct sigaction Now{}; sigaction(SIGPIPE, nullptr, &Now);       // (a closed peer's socket is no fatal signal)
+          QVERIFY2(Now.sa_handler == SIG_IGN, "SIGPIPE is not ignored once the node runs"); }
+#endif
         QTemporaryDir Root; QVERIFY(Root.isValid());
         const QString R = Root.path() + "/LIBRARY";                 // a real LIBRARY component → SourceOfBundle works
         QDir().mkpath(R + "/VidyaGod/[1] Game");

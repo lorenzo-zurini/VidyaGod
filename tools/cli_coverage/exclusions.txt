@@ -219,3 +219,8 @@ _tr_*                        # zlib's trees.c, inside the port: reached by `cids
 zcalloc                      # zlib's allocator hook, inside the port: as _tr_*
 zcfree                       # zlib's allocator hook, inside the port: as _tr_*
 vgdelta::DeltaByteSource::runsOnDisk   # a test probe: whether a chain's flat map was spilled to the SSD (vgfs_tests)
+VfsRecipe                                 # served by the mount's getxattr (user.vgfs.recipe), which the catalogue reads: no command; vgfs_tests
+MmapByteSource::describe                  # a file's recipe, reached through the mount's getxattr only (VfsRecipe)
+SliceByteSource::describe                 # as MmapByteSource::describe
+ConcatByteSource::describe                # as MmapByteSource::describe
+vgdelta::DeltaByteSource::describe        # as MmapByteSource::describe: a delta view's recipe
