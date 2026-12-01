@@ -26,6 +26,11 @@
 #include <array>
 #include <unordered_map>
 #include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <exception>
+#include <queue>
+#include <optional>
 #include <mutex>
 #include <thread>
 #include <set>
@@ -318,6 +323,94 @@ Flat FlatOf(const std::shared_ptr<ByteSource> &S, const std::string &Work, const
 }
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+// How many threads a tree command runs: --threads, else one for every core.
+unsigned ThreadsOf(const json &A)
+{
+    const long long N = Command::Int(A, "threads", 0);
+    if (N > 0) return (unsigned)std::min<long long>(N, 1024);
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+// Fn(i, w) for every i below N, on Threads threads (w: which one, below Threads), taken in the order Order gives (none:
+// 0, 1, 2, …). The first failure stops the others taking more, and is thrown again once all have stopped.
+void ForEach(size_t N, unsigned Threads, const std::function<void(size_t, unsigned)> &Fn, const std::vector<size_t> *Order = nullptr)
+{
+    std::atomic<size_t> Next{ 0 };
+    std::atomic<bool> Stop{ false };
+    std::mutex Mu; size_t ErrAt = SIZE_MAX; std::exception_ptr Err;
+    const auto Run = [&](unsigned W) {
+        for (size_t K; !Stop && (K = Next++) < N;)
+        {
+            const size_t I = Order ? (*Order)[K] : K;
+            try { Fn(I, W); }
+            catch (...) { std::lock_guard<std::mutex> G(Mu); if (I < ErrAt) { ErrAt = I; Err = std::current_exception(); } Stop = true; }
+        }
+    };
+    std::vector<std::thread> Th;
+    for (unsigned k = 1; k < std::min<size_t>(Threads, N); ++k) Th.emplace_back(Run, k);
+    Run(0);
+    for (auto &T : Th) T.join();
+    if (Err) std::rethrow_exception(Err);
+}
+// The order to take work in: the biggest first, so the last one to finish is a small one (ties in their own order).
+std::vector<size_t> BiggestFirst(const std::vector<uint64_t> &Sizes)
+{
+    std::vector<size_t> O(Sizes.size());
+    for (size_t i = 0; i < O.size(); ++i) O[i] = i;
+    std::stable_sort(O.begin(), O.end(), [&](size_t a, size_t b) { return Sizes[a] > Sizes[b]; });
+    return O;
+}
+// The delta matcher's one big allocation is its base index (8 bytes a slot at 2/3 load for every 256 bytes of base:
+// about a twentieth of the base). Matchers run side by side only while their indexes fit this together (a sixteenth
+// of the machine's memory); one bigger than all of it runs alone.
+struct MatcherBudget
+{
+    std::mutex Mu; std::condition_variable Cv; uint64_t Free, Total;
+    MatcherBudget() { const long P = sysconf(_SC_PHYS_PAGES), S = sysconf(_SC_PAGE_SIZE); Total = Free = std::max<uint64_t>(256ull << 20, (P > 0 && S > 0 ? (uint64_t)P * (uint64_t)S : 8ull << 30) / 16); }
+    struct Held
+    {
+        MatcherBudget &B; uint64_t W;
+        Held(MatcherBudget &B2, uint64_t W2) : B(B2), W(W2) {}
+        Held(const Held &) = delete;
+        ~Held() { { std::lock_guard<std::mutex> G(B.Mu); B.Free += W; } B.Cv.notify_all(); }
+    };
+    Held Take(uint64_t BaseBytes)
+    {
+        const uint64_t W = std::min(Total, BaseBytes / 20 + 1);
+        std::unique_lock<std::mutex> L(Mu);
+        Cv.wait(L, [&] { return Free >= W; });
+        Free -= W;
+        return Held(*this, W);
+    }
+};
+// This process's tag for scratch names: two runs sharing a work folder never share a scratch file.
+const std::string &Pid() { static const std::string P = std::to_string((long long)getpid()); return P; }
+// A descriptor closed however the call ends.
+struct FdCloser { int Fd; ~FdCloser() { if (Fd >= 0) ::close(Fd); } };
+// N bytes written at At of an open file (threads writing their own ranges of one file at once).
+void PutAt(int Fd, uint64_t At, const void *P, size_t N, const std::string &What)
+{
+    const char *C = static_cast<const char *>(P);
+    while (N)
+    {
+        const ssize_t W = ::pwrite(Fd, C, std::min<size_t>(N, 1u << 30), (off_t)At);
+        if (W <= 0) throw std::runtime_error("cannot write " + What);
+        C += W; N -= (size_t)W; At += (uint64_t)W;
+    }
+}
+// A folder's file mapped for the work on it (one mapping while its thread reads it, not one for every file at once);
+// any other bytes as they are.
+std::shared_ptr<ByteSource> Opened(const std::shared_ptr<ByteSource> &S)
+{
+    if (const auto L = std::dynamic_pointer_cast<LazyFile>(S); L && L->n) { auto M = Map(L->path); if (M->size() != L->n) throw std::runtime_error(L->path + " changed size"); return M; }
+    return S;
+}
+// tree similar's chunk index: a chunk's hash and the base file holding it, 12 bytes on the SSD, sorted by both.
+#pragma pack(push, 1)
+struct ChunkRec { uint64_t h; uint32_t b; };
+#pragma pack(pop)
+static_assert(sizeof(ChunkRec) == 12, "a chunk record is 12 bytes");
+bool ChunkRecLess(const ChunkRec &X, const ChunkRec &Y) { return X.h != Y.h ? X.h < Y.h : X.b < Y.b; }
+
 // n zero bytes, held as none.
 struct ZerosSource : ByteSource {
     uint64_t n;
@@ -481,16 +574,18 @@ VG_COMMANDS
         "--bases: a JSON list, in BASE_SOURCES order: {\"cid\", \"kind\": \"view\"|\"zip\"|\"file\"|\"tree\", \"path\", \"content\" (a view's), \"bases\" (a tree's own, as these)}; a zip's or file's "
         "\"bytes\", and a view's \"content\", may be {\"kind\": \"delta\", \"path\": a .vgdelta, \"bases\": [bytes…]}: read through the delta, never rebuilt; "
         "or {\"kind\": \"coded\", \"plugin\": an encoding (or \"vmdesc\" with \"description\": its file, and \"size\"), \"version\", \"record\", \"content\": bytes, \"sides\": [bytes…]}: made again by its plugin as read. "
-        "Each target file is matched whole against every base file (BASE); else against the base file of its own path, of its path below its first folder, or of its name (files over 512 MiB by the streaming matcher, never loaded whole) "
+        "Each target file is matched whole against every base file (BASE); else against the base file of its own path, of its path below its first folder, or of its name (by the streaming matcher, both files mapped where they lie or spilled once to --work, never loaded whole) "
         "(DELTA: the copy runs the delta matcher finds, the rest added); else ADD. --target: the install, a folder or a STORE zip; or --target-bytes: a JSON file of its bytes (a delta chain, as above). "
+        "Files are matched --threads at a time (default: every core); the tree is the same, byte for byte, whatever the count. "
         "The tree is verified file by file against the target before it is named. --work: scratch (the SSD).",
         { AsPath(Pos("tree", "the .vgtz to write")), AsPath(Opt("target", "the install: a folder or a STORE zip")), AsPath(Opt("target-bytes", "the install zip's bytes as JSON (a delta over its bases)")), AsPath(Opt("bases", "the bases JSON")),
-          AsPath(Opt("work", "scratch folder (default: beside the tree)")) },
+          AsPath(Opt("work", "scratch folder (default: beside the tree)")), Opt("threads", "how many files at a time (default: every core)", Type::Int) },
         { "tree make install.vgtz --target install.zip --bases bases.json --work ~/.fastwork/m2/x" },
         { "TreeBytes", "LoadTreeBase", "vgtree::WriteTree", "vgtree::TableText", "vgtree::ReadTable", "vgtree::OpenTree", "vgtree::EntryBytes", "vgtree::InsideLink", "vgtree::PatchInfo", "vgtree::SeekableZstdTo", "vgtree::Lazily", "vgtree::MakePatch", "vgtree::ApplyPatch", "vgtree::TextEncoding", "vgtree::SeekableZstd", "vgtree::SeekableZstdSource",
           "SliceByteSource::pread", "SliceByteSource::prefetch", "SliceByteSource::size" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const double T0 = Now();
+            const unsigned Threads = ThreadsOf(A);
             const std::string Out = Command::Str(A, "tree");
             const auto BJ = json::parse(Slurp(Command::Str(A, "bases")));
             if (!BJ.is_array()) throw Command::BadArgs("--bases is a JSON list");
@@ -504,12 +599,16 @@ VG_COMMANDS
             //wine-mono-8.1.0/…: every file at a new path, the same one below it)
             const auto Tail = [](const std::string &P) { const size_t S = P.find('/'); return S == std::string::npos ? std::string() : P.substr(S + 1); };
             uint64_t BaseBytes = 0;
-            for (uint32_t i = 0; i < Bases.size(); ++i)
-                for (size_t k = 0; k < Bases[i].files.size(); ++k)
+            std::vector<std::pair<uint32_t, size_t>> AllBase;                  // (every base file hashed on every core)
+            for (uint32_t i = 0; i < Bases.size(); ++i) for (size_t k = 0; k < Bases[i].files.size(); ++k) AllBase.push_back({ i, k });
+            std::vector<uint64_t> BaseHash(AllBase.size());
+            ForEach(AllBase.size(), Threads, [&](size_t n, unsigned) { BaseHash[n] = HashOf(*Bases[AllBase[n].first].files[AllBase[n].second].second); });
+            for (size_t n = 0; n < AllBase.size(); ++n)
                 {
+                    const auto [i, k] = AllBase[n];
                     auto &F = Bases[i].files[k];
                     BaseBytes += F.second->size();
-                    ByHash[{ F.second->size(), HashOf(*F.second) }].push_back({ i, k });
+                    ByHash[{ F.second->size(), BaseHash[n] }].push_back({ i, k });
                     ByPath[F.first].push_back({ i, k });
                     if (const std::string Tl = Tail(F.first); !Tl.empty()) ByTail[Tl].push_back({ i, k });
                     std::string N = F.first.substr(F.first.rfind('/') == std::string::npos ? 0 : F.first.rfind('/') + 1);
@@ -565,38 +664,53 @@ VG_COMMANDS
                 for (const Tf &X : Target) if (!X.link.empty() && !vgtree::InsideLink(X.path, X.link)) { if (++N <= 20) Out += "\n  " + X.path + " -> " + X.link; }
                 if (N) throw std::runtime_error(std::to_string(N) + " link(s) of the target leave it (absolute, or above its top); a tree cannot hold them:" + Out + (N > 20 ? "\n  …" : ""));
             }
-            //each file: whole (BASE), a delta over its counterpart (DELTA), or added (ADD)
+            //each file: whole (BASE), a delta over its counterpart (DELTA), or added (ADD). Files are matched on every
+            //core, each into its own slot, its new bytes written to its own room in one scratch file (where they lie
+            //there does not matter: the tree holds each file's own); then gathered in path order, the same tree
+            //whatever the thread count
             const std::string Work = Command::Str(A, "work", std::filesystem::absolute(Out).parent_path().string());
             std::filesystem::create_directories(Work);
             const std::string AddPath = Work + "/" + std::filesystem::path(Out).filename().string() + ".add";
             Scratch Sc; Sc.paths = { AddPath, Out + ".making" };
-            std::FILE *AddF = std::fopen(AddPath.c_str(), "wb");
-            if (!AddF) throw std::runtime_error("cannot write " + AddPath);
-            struct Closer { std::FILE *&F; ~Closer() { if (F) std::fclose(F); } } Cl{ AddF };
-            uint64_t AddLen = 0, NSame = 0, NPatch = 0, NPieces = 0, NNew = 0, BytesBase = 0, BytesAdded = 0;
+            const int AddFd = ::open(AddPath.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (AddFd < 0) throw std::runtime_error("cannot write " + AddPath);
+            FdCloser AddC{ AddFd };
+            std::atomic<uint64_t> AddLen{ 0 };
             struct AddAt { uint64_t off, len; bool text; };
-            std::map<std::string, AddAt> AddsAt;                 // each file's new bytes: where they lie in the scratch
-            std::map<std::string, std::string> Patches;
-            const auto Append = [&](ByteSource &S, uint64_t O, uint64_t N) {
-                std::vector<uint8_t> B(4u << 20);
-                for (uint64_t k = 0; k < N; k += B.size()) { const size_t n = (size_t)std::min<uint64_t>(B.size(), N - k); if (!S.preadAll(B.data(), n, O + k) || std::fwrite(B.data(), 1, n, AddF) != n) throw std::runtime_error("cannot add"); }
-                const uint64_t At = AddLen; AddLen += N; BytesAdded += N; return At;
-            };
+            enum Kind : uint8_t { KNone, KSame, KPatch, KPieces, KNew };
+            struct Slot { vgtree::Entry E; Kind kind = KNone; std::string patch; bool hasAdd = false; AddAt add{}; uint64_t fromBases = 0, added = 0; };
+            std::vector<Slot> Slots(Target.size());
             const auto Zero = [](const uint8_t *P, size_t N) { for (size_t i = 0; i < N; ++i) if (P[i]) return false; return true; };
             std::set<std::string> Dirs;
-            for (Tf &X : Target)
+            std::vector<size_t> Files;                                     // (the target's files: the work)
+            std::vector<uint64_t> FileSizes;
+            for (size_t I = 0; I < Target.size(); ++I)
             {
+                const Tf &X = Target[I];
                 //every parent a folder, whether the target lists it or not (a zip may imply its folders)
                 for (size_t S = X.path.find('/'); S != std::string::npos; S = X.path.find('/', S + 1)) Dirs.insert(X.path.substr(0, S));
                 if (X.dir) { Dirs.insert(X.path); continue; }
-                vgtree::Entry E; E.path = X.path;
-                if (!X.link.empty()) { E.kind = vgtree::Entry::Link; E.link = X.link; T.entries.push_back(std::move(E)); continue; }
-                E.size = X.bytes->size(); E.mode = X.mode;
+                if (!X.link.empty()) continue;
+                Files.push_back(I); FileSizes.push_back(X.bytes->size());
+            }
+            MatcherBudget Budget;
+            const auto Order = BiggestFirst(FileSizes);
+            ForEach(Files.size(), Threads, [&](size_t Fi, unsigned) {
+                const size_t I = Files[Fi];
+                const Tf &X = Target[I];
+                Slot &S = Slots[I];
+                vgtree::Entry &E = S.E;
+                E.path = X.path;
+                const auto Xb = Opened(X.bytes);
+                E.size = Xb->size(); E.mode = X.mode;
+                const std::string Tag = "m" + Pid() + "-" + std::to_string(I);
+                std::optional<Flat> TFlat;                                 // the target flat, made once when first asked
+                const auto TargetFlat = [&]() -> const Flat & { if (!TFlat) TFlat = FlatOf(Xb, Work, Tag + "-target"); return *TFlat; };
                 bool Done = false;
                 if (E.size)                                       // the same bytes in a base: "same"
-                    if (const auto It = ByHash.find({ E.size, HashOf(*X.bytes) }); It != ByHash.end())
+                    if (const auto It = ByHash.find({ E.size, HashOf(*Xb) }); It != ByHash.end())
                         for (const auto &[i, k] : It->second)
-                            if (SameBytes(*X.bytes, *Bases[i].files[k].second)) { E.op = vgtree::Entry::Same; E.base = i; E.basePath = Bases[i].files[k].first; Done = true; ++NSame; BytesBase += E.size; break; }
+                            if (SameBytes(*Xb, *Bases[i].files[k].second)) { E.op = vgtree::Entry::Same; E.base = i; E.basePath = Bases[i].files[k].first; Done = true; S.kind = KSame; S.fromBases = E.size; break; }
                 if (!Done && E.size)
                 {   //its counterpart: the base file of its path, else of its path below its first folder (one such), else
                     //of its name (case aside, one such)
@@ -634,52 +748,48 @@ VG_COMMANDS
                             const size_t Kept = (size_t)std::count_if(Runs.begin(), Runs.end(), [](const Run &R) { return R.pc.kind == vgtree::Piece::Keep; });
                             if (!Kept) return false;                       // (its copies all zeros: new)
                             E.base = i; E.basePath = Bases[i].files[k].first;
+                            S.kind = KPieces;
                             if (Runs.size() == 1)
                             {   //one run of its base file: a range of it
                                 E.op = vgtree::Entry::Range; E.off = Runs[0].pc.off; E.len = Runs[0].pc.len;
-                                BytesBase += E.len; ++NPieces;
+                                S.fromBases += E.len;
                                 return true;
                             }
                             E.op = vgtree::Entry::Pieces;
-                            uint64_t Mine = 0, Off0 = 0; bool Started = false;
+                            uint64_t Mine = 0;
+                            for (const Run &R : Runs) if (R.pc.kind == vgtree::Piece::New) Mine += R.pc.len;
+                            uint64_t At = Mine ? AddLen.fetch_add(Mine) : 0;        // (its new bytes together, in order)
+                            if (Mine) { S.hasAdd = true; S.add = { At, Mine, false }; S.added = Mine; }
                             for (const Run &R : Runs)
                             {
-                                if (R.pc.kind == vgtree::Piece::Keep) BytesBase += R.pc.len;
-                                if (R.pc.kind == vgtree::Piece::New) { const uint64_t At = Append(*X.bytes, R.at, R.pc.len); if (!Started) { Off0 = At; Started = true; } Mine += R.pc.len; }
+                                if (R.pc.kind == vgtree::Piece::Keep) S.fromBases += R.pc.len;
+                                if (R.pc.kind == vgtree::Piece::New) { PutAt(AddFd, At, Tp + R.at, (size_t)R.pc.len, AddPath); At += R.pc.len; }
                                 E.pieces.push_back(R.pc);
                             }
-                            if (Mine) AddsAt[X.path] = { Off0, Mine, false };
-                            ++NPieces;
                             return true;
                         };
-                        //(the in-memory matcher's limit: VIDYAGOD_TREE_BIG_MIB, for tests that cannot make 512 MiB files)
-                        static const uint64_t Cap = [] { const char *V = std::getenv("VIDYAGOD_TREE_BIG_MIB"); const long M = V ? std::atol(V) : 0; return (uint64_t)(M > 0 ? M : 512) << 20; }();
-                        if (Bf.size() && Bf.size() <= Cap && E.size <= Cap)
+                        //a text file: a real patch, when one rebuilds it exactly (both read whole: 16 MiB at most)
+                        if (Bf.size() && Bf.size() <= vgtree::kMaxPatch && E.size <= vgtree::kMaxPatch)
                         {
-                            const auto Bb = AllOf(Bf), Tb = AllOf(*X.bytes);
-                            //a text file: a real patch, when one rebuilds it exactly
+                            const auto Bb = AllOf(Bf), Tb = AllOf(*Xb);
                             std::string Pt;
                             if (vgtree::MakePatch(std::string(Bb.begin(), Bb.end()), std::string(Tb.begin(), Tb.end()), Bases[i].files[k].first, X.path, Pt))
                             {
                                 E.op = vgtree::Entry::Patch; E.base = i; E.basePath = Bases[i].files[k].first;
-                                Patches[X.path] = std::move(Pt); Done = true; ++NPatch;
-                            }
-                            else
-                            {
-                                const auto Dl = vgdelta::GenerateDelta(Bb.data(), Bb.size(), Tb.data(), Tb.size(), vgdelta::DEFAULT_BLOCK, Work);
-                                std::string W;
-                                auto Ds = Dl.empty() ? nullptr : vgdelta::DeltaByteSource::Create(std::make_shared<MemByteSource>(Dl), std::make_shared<MemByteSource>(Bb), W, false);
-                                if (Ds) Done = FromRuns(Bb.data(), Tb.data(), *Ds);
+                                S.patch = std::move(Pt); Done = true; S.kind = KPatch;
                             }
                         }
-                        else if (Bf.size())
-                        {   //over 512 MiB (a game's bulk archive: BioShock 2's 1.8 GB texture files): the streaming matcher, the
-                            //base indexed and the target read once, both flat where they lie or spilled once to the work folder,
-                            //the delta written to a scratch file; never either of them whole in memory
-                            const Flat BF = FlatOf(BfS, Work, "base"), TF = FlatOf(X.bytes, Work, "target");
-                            const std::string DP = Work + "/.big.vgdelta";
+                        if (!Done && Bf.size())
+                        {   //the streaming matcher: the base indexed and the target read once, both flat where they lie or
+                            //spilled once to the work folder, the delta written to a scratch file of this file's own;
+                            //never either of them whole in memory (a game's bulk archive: BioShock 2's 1.8 GB texture files)
+                            const Flat BF = FlatOf(BfS, Work, Tag + "-base"), &TF = TargetFlat();
+                            const std::string DP = Work + "/.tree-" + Tag + ".vgdelta";
+                            Scratch Sd; Sd.paths = { DP };
                             std::string W;
-                            if (vgdelta::GenerateDeltaToFile(BF.P, BF.N, TF.P, TF.N, DP, W, vgdelta::DEFAULT_BLOCK, Work))
+                            bool Made;
+                            { const auto Hold = Budget.Take(BF.N); Made = vgdelta::GenerateDeltaToFile(BF.P, BF.N, TF.P, TF.N, DP, W, vgdelta::DEFAULT_BLOCK, Work); }
+                            if (Made)
                             {
                                 auto DM = std::make_shared<MmapByteSource>();
                                 const bool Mapped = DM->Map(DP);
@@ -692,18 +802,40 @@ VG_COMMANDS
                     }
                 }
                 if (!Done)
-                {   //new: its bytes, readable when they are text
-                    E.op = vgtree::Entry::New; ++NNew;
+                {   //new: its bytes, readable when they are text (64 MiB at most)
+                    E.op = vgtree::Entry::New; S.kind = KNew;
                     if (E.size) {
-                        const auto Tb = E.size <= (64ull << 20) ? AllOf(*X.bytes) : std::vector<uint8_t>();
+                        const Flat *TF = E.size <= (64ull << 20) ? &TargetFlat() : nullptr;
                         std::string Enc;
-                        const bool Text = !Tb.empty() && vgtree::TextEncoding(Tb.data(), Tb.size(), Enc);
-                        AddsAt[X.path] = { Append(*X.bytes, 0, E.size), E.size, Text };
+                        const bool Text = TF && vgtree::TextEncoding(TF->P, TF->N, Enc);
+                        const uint64_t At = AddLen.fetch_add(E.size);
+                        if (TF) PutAt(AddFd, At, TF->P, TF->N, AddPath);
+                        else
+                        {
+                            std::vector<uint8_t> B(4u << 20);
+                            for (uint64_t k = 0; k < E.size; k += B.size()) { const size_t n = (size_t)std::min<uint64_t>(B.size(), E.size - k); if (!Xb->preadAll(B.data(), n, k)) throw std::runtime_error("cannot add " + X.path); PutAt(AddFd, At + k, B.data(), n, AddPath); }
+                        }
+                        S.hasAdd = true; S.add = { At, E.size, Text }; S.added = E.size;
                     }
                 }
-                T.entries.push_back(std::move(E));
+            }, &Order);
+            //gathered in path order
+            uint64_t NSame = 0, NPatch = 0, NPieces = 0, NNew = 0, BytesBase = 0, BytesAdded = 0;
+            std::map<std::string, AddAt> AddsAt;                 // each file's new bytes: where they lie in the scratch
+            std::map<std::string, std::string> Patches;
+            for (size_t I = 0; I < Target.size(); ++I)
+            {
+                const Tf &X = Target[I];
+                if (X.dir) continue;
+                if (!X.link.empty()) { vgtree::Entry E; E.path = X.path; E.kind = vgtree::Entry::Link; E.link = X.link; T.entries.push_back(std::move(E)); continue; }
+                Slot &S = Slots[I];
+                NSame += S.kind == KSame; NPatch += S.kind == KPatch; NPieces += S.kind == KPieces; NNew += S.kind == KNew;
+                BytesBase += S.fromBases; BytesAdded += S.added;
+                if (S.kind == KPatch) Patches[X.path] = std::move(S.patch);
+                if (S.hasAdd) AddsAt[X.path] = S.add;
+                T.entries.push_back(std::move(S.E));
             }
-            std::fclose(AddF); AddF = nullptr;
+            std::vector<Slot>().swap(Slots);
             for (const std::string &D : Dirs) { vgtree::Entry E; E.path = D; E.kind = vgtree::Entry::Dir; T.entries.push_back(std::move(E)); }
             std::sort(T.entries.begin(), T.entries.end(), [](const vgtree::Entry &a, const vgtree::Entry &b) { return a.path < b.path; });
             std::string Err;
@@ -714,7 +846,7 @@ VG_COMMANDS
                 for (const auto &[P, At] : AddsAt) Adds[P] = { Ap + At.off, (size_t)At.len, At.text };
                 if (!vgtree::WriteTree(Out + ".making", T, Adds, Patches, Err)) throw std::runtime_error("the tree could not be made: " + Err);
             }
-            //verified, file by file, through the same reads a mount makes
+            //verified, file by file (on every core), through the same reads a mount makes
             vgtree::Opened Made;
             if (!vgtree::OpenTree(Map(Out + ".making"), Made, Err)) throw std::runtime_error("the tree made does not open: " + Err);
             const vgtree::Table &Back = Made.table;
@@ -726,16 +858,16 @@ VG_COMMANDS
                 if (i >= ByBase.size()) return nullptr;
                 const auto It = ByBase[i].find(P);
                 return It == ByBase[i].end() ? nullptr : It->second; };
-            size_t Checked = 0;
-            for (size_t i = 0; i < Back.entries.size(); ++i)
-            {
-                const auto &E = Back.entries[i];
-                if (E.kind != vgtree::Entry::File) continue;
+            std::vector<size_t> ToCheck;
+            for (size_t i = 0; i < Back.entries.size(); ++i) if (Back.entries[i].kind == vgtree::Entry::File) ToCheck.push_back(i);
+            ForEach(ToCheck.size(), Threads, [&](size_t n, unsigned) {
+                const auto &E = Back.entries[ToCheck[n]];
+                std::string Why;
                 const auto It = ByTarget.find(E.path);
-                auto Got = vgtree::EntryBytes(E, BaseFile, Made, Err);
-                if (It == ByTarget.end() || !Got || !It->second->bytes || !SameBytes(*Got, *It->second->bytes)) throw std::runtime_error("the tree does not rebuild " + E.path + (Err.empty() ? "" : ": " + Err));
-                ++Checked;
-            }
+                auto Got = vgtree::EntryBytes(E, BaseFile, Made, Why);
+                if (It == ByTarget.end() || !Got || !It->second->bytes || !SameBytes(*Got, *Opened(It->second->bytes))) throw std::runtime_error("the tree does not rebuild " + E.path + (Why.empty() ? "" : ": " + Why));
+            });
+            const size_t Checked = ToCheck.size();
             std::filesystem::rename(Out + ".making", Out);
             Sc.paths = { AddPath };
             return json{{"entries", Back.entries.size()}, {"files", Checked}, {"same", NSame}, {"patch", NPatch}, {"pieces", NPieces}, {"new", NNew},
@@ -749,36 +881,42 @@ VG_COMMANDS
         "base files say which old files its bytes came from, whatever their names. For each target file that is not a base "
         "file's bytes already: the base files covering most of it, chosen greedily (the best, then the one covering most of "
         "what is left), at most --max (4), each adding at least 4 KiB; their CIDs in the order to join them and how much of "
-        "the file they cover. \"zpatch\" says whether a zpatch over them can hold it (the file at most 64 MiB, its bases 256 "
-        "MiB together). Files over 64 MiB are listed only with --pieces: with it, every listed file also gets its pieces "
+        "the file they cover. \"zpatch\" says whether a zpatch over them can hold it (the file at most 2 GiB, its bases 2 "
+        "GiB together: zstd's window). Files over 64 MiB are listed only with --pieces: with it, every listed file also gets its pieces "
         "over its bases (the delta matcher's copy runs: [base CID, a, b] | [\"new\", n] | [\"zero\", n]), its new bytes "
         "written to <pieces>/<path>.add.zst (seekable zstd), checked by rebuilding the file from them and hashing that to "
-        "its CID; kept when a tenth or more of the file comes from its bases. Base files are chunked four at a time, and not at "
-        "all when no target is left to match; --chunk-cache keeps their chunks for the next run. Writes the plan as JSON.",
+        "its CID; kept when a tenth or more of the file comes from its bases. The chunk index is a sorted file in the work "
+        "folder (--work, else the plan's folder), read mapped, never held in memory. Base files are chunked, and target files "
+        "matched, --threads at a time (default: every core), and base files not at all when no target is left to match; "
+        "--chunk-cache keeps their chunks for the next run. The plan is the same whatever the thread count. Writes the plan as JSON.",
         { AsPath(Pos("plan", "the plan to write (JSON)")), AsPath(Opt("target", "the target: a folder or a STORE zip")), AsPath(Opt("bases", "the bases JSON (as tree make's)")),
           Opt("max", "at most this many bases per file (default 4)", Type::Int), AsPath(Opt("paths", "only these target files (a JSON list of paths)")),
-          AsPath(Opt("pieces", "write each listed file's pieces: its new bytes into this folder")), AsPath(Opt("work", "scratch folder (default: the pieces folder)")),
-          AsPath(Opt("chunk-cache", "keep each base file's chunks here, by its base's CID and path: a chain's later deltas read them, not the file")) },
-        { "tree similar mc.plan.json --target 1.20.2.jar --bases prev.json", "tree similar big.plan.json --target v2 --bases v1.json --pieces v2.adds" },
+          AsPath(Opt("pieces", "write each listed file's pieces: its new bytes into this folder")), AsPath(Opt("work", "scratch folder: the chunk index, spills, deltas (default: the plan's folder)")),
+          AsPath(Opt("chunk-cache", "keep each base file's chunks here, by its base's CID and path: a chain's later deltas read them, not the file")),
+          Opt("threads", "how many files at a time (default: every core)", Type::Int) },
+        { "tree similar mc.plan.json --target 1.20.2.jar --bases prev.json", "tree similar big.plan.json --target v2 --bases v1.json --pieces v2.adds --work ~/.fastwork/x" },
         { "Cid::OfContent", "vgdelta::GenerateDeltaToFile", "vgtree::SeekableZstdTo" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const double T0 = Now();
+            const unsigned Threads = ThreadsOf(A);
             const size_t MaxBases = (size_t)std::max<long long>(1, Command::Int(A, "max", 4));
+            const std::string PlanPath = Command::Str(A, "plan");
             const bool WithPieces = A.contains("pieces");
             const std::string PiecesDir = WithPieces ? Command::Str(A, "pieces") : std::string();
-            const std::string Work = A.contains("work") ? Command::Str(A, "work") : PiecesDir;
-            if (WithPieces) { std::filesystem::create_directories(PiecesDir); std::filesystem::create_directories(Work); }
+            const std::string Work = A.contains("work") ? Command::Str(A, "work") : std::filesystem::absolute(PlanPath).parent_path().string();
+            std::filesystem::create_directories(Work);
+            if (WithPieces) std::filesystem::create_directories(PiecesDir);
             const auto BJ = json::parse(Slurp(Command::Str(A, "bases")));
             if (!BJ.is_array()) throw Command::BadArgs("--bases is a JSON list");
             std::set<std::string> Only; const bool HasOnly = A.contains("paths");   // (an empty list: no target at all)
             if (HasOnly) { const auto P = json::parse(Slurp(Command::Str(A, "paths"))); if (!P.is_array()) throw Command::BadArgs("--paths is a JSON list"); for (const auto &X : P) Only.insert(X.get<std::string>()); }
-            //the targets: a folder's files, or a STORE zip's stored members
+            //the targets: a folder's files (each mapped only while it is matched), or a STORE zip's stored members
             std::vector<std::pair<std::string, std::shared_ptr<ByteSource>>> Ts;
             const std::string Tp = Command::Str(A, "target");
             if (std::filesystem::is_directory(Tp))
             {
                 for (const auto &E : std::filesystem::recursive_directory_iterator(Tp))
-                    if (E.is_regular_file()) Ts.push_back({ std::filesystem::relative(E.path(), Tp).generic_string(), Map(E.path().string()) });
+                    if (E.is_regular_file() && E.file_size()) Ts.push_back({ std::filesystem::relative(E.path(), Tp).generic_string(), std::make_shared<LazyFile>(E.path().string(), (uint64_t)E.file_size()) });
             }
             else
             {
@@ -792,13 +930,13 @@ VG_COMMANDS
             }
             if (HasOnly) Ts.erase(std::remove_if(Ts.begin(), Ts.end(), [&](const auto &X) { return !Only.count(X.first); }), Ts.end());
             std::sort(Ts.begin(), Ts.end(), [](const auto &X, const auto &Y) { return X.first < Y.first; });
-            //the bases: every file, its chunks (cut four files at a time, or read from --chunk-cache), indexed as
-            //(chunk, base file) pairs, sorted: 16 bytes a chunk, so a whole game's old versions (hundreds of GB, tens of
-            //millions of chunks) fit. None when no target is left to match.
+            //the bases: every file, its chunks (cut --threads files at a time, or read from --chunk-cache), indexed as
+            //(chunk, base file) records, 12 bytes each, in a file on the work folder (the SSD): each thread's records
+            //sorted in runs, the runs merged into one sorted file, mapped and searched. A whole game's old versions
+            //(hundreds of GB, tens of millions of chunks) take no memory but the pages being read. None when no target
+            //is left to match.
             struct Bf { std::string name; std::shared_ptr<ByteSource> bytes; std::string cid, key; };
             std::vector<Bf> Bs;
-            std::vector<std::pair<uint64_t, uint32_t>> Index;
-            std::set<std::pair<uint64_t, uint64_t>> Whole;                  // (size, chunk-list hash) of every base file
             const auto ListHash = [](const std::vector<std::pair<uint64_t, uint32_t>> &C) { uint64_t H = 1469598103934665603ull; for (const auto &[h, n] : C) H = (H ^ h) * 1099511628211ull; return H; };
             const std::string ChunkDir = A.contains("chunk-cache") ? Command::Str(A, "chunk-cache") : std::string();
             if (!ChunkDir.empty()) std::filesystem::create_directories(ChunkDir);
@@ -812,99 +950,158 @@ VG_COMMANDS
                         if (!Bc.empty()) { static const char *Hx = "0123456789abcdef"; for (unsigned char X : Cid::Sha256(Bc + '\0' + P + '\0' + std::to_string(F->size())).substr(0, 16)) { Key += Hx[X >> 4]; Key += Hx[X & 15]; } }
                         Bs.push_back({ Bc + (P.empty() ? "" : "/" + P), F, std::string(), Key });
                     }
-            std::vector<std::vector<std::pair<uint64_t, uint32_t>>> BC(Bs.size());
+            std::vector<std::pair<uint64_t, uint64_t>> WholeOf(Bs.size());   // (size, chunk-list hash) of every base file
+            const std::string Tag = Work + "/.similar-" + Pid(), IndexPath = Tag + ".index", RunsPath = Tag + ".runs";
+            Scratch Sc; Sc.paths = { IndexPath, RunsPath };
+            uint64_t NIx = 0;
             {
-                std::atomic<size_t> Next{ 0 };
-                std::mutex ErrMu; std::string FirstErr;
-                const auto Work1 = [&] {
-                    for (size_t I; (I = Next++) < Bs.size();)
-                    {
-                        try
-                        {
-                            const std::string CF = Bs[I].key.empty() || ChunkDir.empty() ? std::string() : ChunkDir + "/" + Bs[I].key + ".chunks";
-                            if (!CF.empty())
-                            {   //(hash, length) pairs, 12 bytes each, their lengths adding up to the file's size
-                                std::ifstream In(CF, std::ios::binary | std::ios::ate);
-                                if (In && In.tellg() > 0 && In.tellg() % 12 == 0)
-                                {
-                                    std::vector<char> Raw((size_t)In.tellg()); In.seekg(0); In.read(Raw.data(), (std::streamsize)Raw.size());
-                                    std::vector<std::pair<uint64_t, uint32_t>> C(Raw.size() / 12); uint64_t Sum = 0; bool Empty = false;
-                                    for (size_t k = 0; k < C.size(); ++k) { std::memcpy(&C[k].first, Raw.data() + 12 * k, 8); std::memcpy(&C[k].second, Raw.data() + 12 * k + 8, 4); Sum += C[k].second; Empty |= !C[k].second; }
-                                    if (In && !Empty && Sum == Bs[I].bytes->size()) { BC[I] = std::move(C); continue; }   // (no chunk is empty)
-                                }
-                            }
-                            BC[I] = ChunksOf(*Bs[I].bytes);
-                            if (!CF.empty())
-                            {
-                                std::string Raw(BC[I].size() * 12, '\0');
-                                for (size_t k = 0; k < BC[I].size(); ++k) { std::memcpy(&Raw[12 * k], &BC[I][k].first, 8); std::memcpy(&Raw[12 * k + 8], &BC[I][k].second, 4); }
-                                const std::string Tmp = CF + ".making." + std::to_string(I);
-                                { std::ofstream O(Tmp, std::ios::binary | std::ios::trunc); O.write(Raw.data(), (std::streamsize)Raw.size()); if (!O) { std::remove(Tmp.c_str()); continue; } }
-                                std::rename(Tmp.c_str(), CF.c_str());
-                            }
-                        }
-                        catch (const std::exception &E) { std::lock_guard<std::mutex> G(ErrMu); if (FirstErr.empty()) FirstErr = Bs[I].name + ": " + E.what(); }
-                    }
+                const int Rf = ::open(RunsPath.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (Rf < 0) throw std::runtime_error("cannot write " + RunsPath);
+                FdCloser RfC{ Rf };
+                std::atomic<uint64_t> RunsLen{ 0 };
+                std::mutex RunsMu; std::vector<std::pair<uint64_t, uint64_t>> Runs;   // (first record, records)
+                std::vector<std::vector<ChunkRec>> Buf(Threads);
+                const auto Flush = [&](std::vector<ChunkRec> &B) {
+                    if (B.empty()) return;
+                    std::sort(B.begin(), B.end(), ChunkRecLess);
+                    const uint64_t At = RunsLen.fetch_add(B.size());
+                    PutAt(Rf, At * sizeof(ChunkRec), B.data(), B.size() * sizeof(ChunkRec), RunsPath);
+                    { std::lock_guard<std::mutex> G(RunsMu); Runs.push_back({ At, B.size() }); }
+                    B.clear();
                 };
-                std::vector<std::thread> Th;
-                for (unsigned k = 1; k < std::min<size_t>(4, Bs.size()); ++k) Th.emplace_back(Work1);
-                Work1();
-                for (auto &X : Th) X.join();
-                if (!FirstErr.empty()) throw std::runtime_error("a base file does not read: " + FirstErr);
+                std::vector<uint64_t> BSz(Bs.size());
+                for (size_t I = 0; I < Bs.size(); ++I) BSz[I] = Bs[I].bytes->size();
+                const auto BOrder = BiggestFirst(BSz);
+                ForEach(Bs.size(), Threads, [&](size_t I, unsigned W) {
+                    std::vector<std::pair<uint64_t, uint32_t>> C;
+                    bool Have = false;
+                    const std::string CF = Bs[I].key.empty() || ChunkDir.empty() ? std::string() : ChunkDir + "/" + Bs[I].key + ".chunks";
+                    if (!CF.empty())
+                    {   //(hash, length) pairs, 12 bytes each, their lengths adding up to the file's size, none empty
+                        std::ifstream In(CF, std::ios::binary | std::ios::ate);
+                        if (In && In.tellg() > 0 && In.tellg() % 12 == 0)
+                        {
+                            std::vector<char> Raw((size_t)In.tellg()); In.seekg(0); In.read(Raw.data(), (std::streamsize)Raw.size());
+                            C.resize(Raw.size() / 12); uint64_t Sum = 0; bool Empty = false;
+                            for (size_t k = 0; k < C.size(); ++k) { std::memcpy(&C[k].first, Raw.data() + 12 * k, 8); std::memcpy(&C[k].second, Raw.data() + 12 * k + 8, 4); Sum += C[k].second; Empty |= !C[k].second; }
+                            Have = In && !Empty && Sum == Bs[I].bytes->size();
+                        }
+                    }
+                    if (!Have)
+                    {
+                        try { C = ChunksOf(*Bs[I].bytes); }
+                        catch (const std::exception &E) { throw std::runtime_error("a base file does not read: " + Bs[I].name + ": " + E.what()); }
+                        if (!CF.empty())
+                        {
+                            std::string Raw(C.size() * 12, '\0');
+                            for (size_t k = 0; k < C.size(); ++k) { std::memcpy(&Raw[12 * k], &C[k].first, 8); std::memcpy(&Raw[12 * k + 8], &C[k].second, 4); }
+                            const std::string Tmp = CF + ".making." + std::to_string(I);
+                            std::ofstream O(Tmp, std::ios::binary | std::ios::trunc); O.write(Raw.data(), (std::streamsize)Raw.size()); O.close();
+                            if (O) std::rename(Tmp.c_str(), CF.c_str()); else std::remove(Tmp.c_str());
+                        }
+                    }
+                    WholeOf[I] = { Bs[I].bytes->size(), ListHash(C) };
+                    //each chunk once per base file
+                    std::sort(C.begin(), C.end());
+                    auto &B = Buf[W];
+                    for (size_t k = 0; k < C.size(); ++k) if (!k || C[k].first != C[k - 1].first) B.push_back({ C[k].first, (uint32_t)I });
+                    if (B.size() >= (1u << 20)) Flush(B);
+                }, &BOrder);
+                for (auto &B : Buf) Flush(B);
+                std::vector<std::vector<ChunkRec>>().swap(Buf);
+                NIx = RunsLen;
+                //the runs merged, smallest record first, into the index
+                if (NIx)
+                {
+                    const auto RM = Map(RunsPath);
+                    const uint8_t *Rp = std::static_pointer_cast<MmapByteSource>(RM)->p;
+                    const auto RecAt = [&](uint64_t k) { ChunkRec R; std::memcpy(&R, Rp + k * sizeof(ChunkRec), sizeof R); return R; };
+                    using Head = std::pair<ChunkRec, size_t>;                // (its next record, its run)
+                    const auto Later = [](const Head &X, const Head &Y) { return ChunkRecLess(Y.first, X.first); };
+                    std::priority_queue<Head, std::vector<Head>, decltype(Later)> Q(Later);
+                    std::vector<uint64_t> Pos(Runs.size());
+                    for (size_t r = 0; r < Runs.size(); ++r) { Pos[r] = Runs[r].first; Q.push({ RecAt(Pos[r]), r }); }
+                    std::FILE *O = std::fopen(IndexPath.c_str(), "wb");
+                    if (!O) throw std::runtime_error("cannot write " + IndexPath);
+                    std::vector<char> OB(8u << 20); std::setvbuf(O, OB.data(), _IOFBF, OB.size());
+                    bool Ok = true;
+                    while (!Q.empty())
+                    {
+                        const auto [R, r] = Q.top(); Q.pop();
+                        Ok &= std::fwrite(&R, sizeof R, 1, O) == 1;
+                        if (++Pos[r] < Runs[r].first + Runs[r].second) Q.push({ RecAt(Pos[r]), r });
+                    }
+                    Ok &= std::fclose(O) == 0;
+                    if (!Ok) throw std::runtime_error("cannot write " + IndexPath);
+                }
+                std::remove(RunsPath.c_str());
             }
-            for (uint32_t I = 0; I < Bs.size(); ++I)
-            {
-                auto &C = BC[I];
-                Whole.insert({ Bs[I].bytes->size(), ListHash(C) });
-                std::sort(C.begin(), C.end());
-                for (size_t k = 0; k < C.size(); ++k) if (!k || C[k].first != C[k - 1].first) Index.push_back({ C[k].first, I });
-                std::vector<std::pair<uint64_t, uint32_t>>().swap(C);
-                if (Index.size() > (256ull << 20)) throw std::runtime_error("over 256 million chunks in the bases: name fewer bases");
-            }
-            std::sort(Index.begin(), Index.end());
-            const auto Holders = [&](uint64_t h) { return std::equal_range(Index.begin(), Index.end(), std::pair<uint64_t, uint32_t>{ h, 0 },
-                                                                         [](const auto &X, const auto &Y) { return X.first < Y.first; }); };
-            json Files = json::array();
-            size_t NSame = 0, NBig = 0, NNone = 0, NPieces = 0;
-            uint64_t FromBases = 0, NewBytes = 0;
-            for (const auto &[Path, T] : Ts)
-            {
-                const bool Big = T->size() > (64ull << 20);
-                if (Big && !WithPieces) { ++NBig; continue; }
+            std::set<std::pair<uint64_t, uint64_t>> Whole(WholeOf.begin(), WholeOf.end());
+            std::shared_ptr<ByteSource> IxMap = NIx ? Map(IndexPath) : nullptr;
+            std::remove(IndexPath.c_str());                                 // (mapped: its pages stay until unmapped)
+            const uint8_t *Ix = NIx ? std::static_pointer_cast<MmapByteSource>(IxMap)->p : nullptr;
+            const auto IxAt = [&](uint64_t k) { ChunkRec R; std::memcpy(&R, Ix + k * sizeof(ChunkRec), sizeof R); return R; };
+            //the records of chunk h: [first, end)
+            const auto Holders = [&](uint64_t h) {
+                uint64_t Lo = 0, Hi = NIx;
+                while (Lo < Hi) { const uint64_t M = Lo + (Hi - Lo) / 2; if (IxAt(M).h < h) Lo = M + 1; else Hi = M; }
+                uint64_t E = Lo; while (E < NIx && IxAt(E).h == h) ++E;
+                return std::pair<uint64_t, uint64_t>{ Lo, E }; };
+            //every target file on its own thread, its result in its own slot; gathered in path order below
+            struct Res { uint8_t kind = 0; bool big = false, pieces = false; json F; uint64_t kept = 0, added = 0; };   // kind: 0 over 64 MiB skipped, 1 same, 2 no base, 3 listed
+            std::vector<Res> Out(Ts.size());
+            std::vector<std::once_flag> CidOnce(Bs.size());
+            MatcherBudget Budget;
+            std::vector<uint64_t> TSz(Ts.size());
+            for (size_t t = 0; t < Ts.size(); ++t) TSz[t] = Ts[t].second->size();
+            const auto TOrder = BiggestFirst(TSz);
+            ForEach(Ts.size(), Threads, [&](size_t t, unsigned) {
+                const std::string &Path = Ts[t].first;
+                Res &R0 = Out[t];
+                const bool Big = Ts[t].second->size() > (64ull << 20);
+                R0.big = Big;
+                if (Big && !WithPieces) { R0.kind = 0; return; }
+                const auto T = Opened(Ts[t].second);
                 const auto C = ChunksOf(*T);
-                if (Whole.count({ T->size(), ListHash(C) })) { ++NSame; continue; }   // (a base file's bytes already: same)
+                if (Whole.count({ T->size(), ListHash(C) })) { R0.kind = 1; return; }   // (a base file's bytes already: same)
                 //greedy cover: the base file holding most of what is left, again and again
+                std::vector<std::pair<uint64_t, uint64_t>> Rng(C.size());
+                for (size_t k = 0; k < C.size(); ++k) Rng[k] = Holders(C[k].first);
                 std::vector<bool> Covered(C.size(), false);
                 std::vector<uint32_t> Picked; json PickedJ = json::array();
                 uint64_t CoveredBytes = 0, Prefix = 0;
                 while (Picked.size() < MaxBases)
                 {
                     std::unordered_map<uint32_t, uint64_t> Gain;
-                    for (size_t k = 0; k < C.size(); ++k) if (!Covered[k]) { const auto [L, H] = Holders(C[k].first); for (auto It = L; It != H; ++It) Gain[It->second] += C[k].second; }
+                    for (size_t k = 0; k < C.size(); ++k) if (!Covered[k]) for (uint64_t x = Rng[k].first; x < Rng[k].second; ++x) Gain[IxAt(x).b] += C[k].second;
                     uint32_t Best = 0; uint64_t G = 0;
                     for (const auto &[b, g] : Gain) if (g > G || (g == G && b < Best)) { Best = b; G = g; }
                     if (G < 4096) break;
                     for (size_t k = 0; k < C.size(); ++k)
-                        if (!Covered[k]) { const auto [L, H] = Holders(C[k].first); for (auto It = L; It != H; ++It) if (It->second == Best) { Covered[k] = true; break; } }
-                    if (Bs[Best].cid.empty()) Bs[Best].cid = CidOfBytes(*Bs[Best].bytes);
+                        if (!Covered[k]) for (uint64_t x = Rng[k].first; x < Rng[k].second; ++x) if (IxAt(x).b == Best) { Covered[k] = true; break; }
+                    std::call_once(CidOnce[Best], [&] { Bs[Best].cid = CidOfBytes(*Bs[Best].bytes); });
                     Picked.push_back(Best);
                     PickedJ.push_back({ {"base", Bs[Best].name}, {"cid", Bs[Best].cid}, {"size", Bs[Best].bytes->size()}, {"covers", G} });
                     CoveredBytes += G; Prefix += Bs[Best].bytes->size();
                 }
-                if (Picked.empty()) { ++NNone; continue; }
-                if (Big) ++NBig;
+                if (Picked.empty()) { R0.kind = 2; return; }
+                R0.kind = 3;
                 json F = { {"path", Path}, {"size", T->size()}, {"covered", (double)CoveredBytes / (double)T->size()},
-                           {"zpatch", !Big && Prefix <= (256ull << 20)}, {"bases", std::move(PickedJ)} };
+                           {"zpatch", T->size() <= (2ull << 30) && Prefix <= (2ull << 30)}, {"bases", std::move(PickedJ)} };
                 if (WithPieces)
-                {   //the matcher over the bases back to back; its copy runs split where one base ends and the next begins
+                {   //the matcher over the bases back to back; its copy runs split where one base ends and the next begins.
+                    //Its scratch named for this file: the files matched at once never share one
+                    const std::string Mine = Tag + "-" + std::to_string(t), DP = Mine + ".vgdelta", AddScratch = Mine + ".add";
+                    Scratch Sm; Sm.paths = { DP, AddScratch };
                     std::vector<Flat> Fl; std::vector<std::pair<const uint8_t *, size_t>> Spans; std::vector<std::shared_ptr<ByteSource>> Parts; std::vector<uint64_t> Start;
                     uint64_t Joined = 0;
-                    for (uint32_t b : Picked) { Fl.push_back(FlatOf(Bs[b].bytes, Work, "base" + std::to_string(Fl.size()))); Spans.push_back({ Fl.back().P, Fl.back().N }); Parts.push_back(Bs[b].bytes); Start.push_back(Joined); Joined += Fl.back().N; }
-                    const Flat TF = FlatOf(T, Work, "target");
-                    const std::string DP = Work + "/.similar.vgdelta";
+                    for (uint32_t b : Picked) { Fl.push_back(FlatOf(Bs[b].bytes, Work, "s" + Pid() + "-" + std::to_string(t) + "-base" + std::to_string(Fl.size()))); Spans.push_back({ Fl.back().P, Fl.back().N }); Parts.push_back(Bs[b].bytes); Start.push_back(Joined); Joined += Fl.back().N; }
+                    const Flat TF = FlatOf(T, Work, "s" + Pid() + "-" + std::to_string(t) + "-target");
                     std::string W;
                     std::shared_ptr<vgdelta::DeltaByteSource> Ds;
-                    if (vgdelta::GenerateDeltaToFile(Spans, TF.P, TF.N, DP, W, vgdelta::DEFAULT_BLOCK, Work))
+                    bool Made;
+                    { const auto Hold = Budget.Take(Joined); Made = vgdelta::GenerateDeltaToFile(Spans, TF.P, TF.N, DP, W, vgdelta::DEFAULT_BLOCK, Work); }
+                    if (Made)
                     {
                         auto DM = std::make_shared<MmapByteSource>();
                         const bool Mapped = DM->Map(DP);
@@ -918,10 +1115,15 @@ VG_COMMANDS
                     {
                         json Pieces = json::array();
                         std::vector<std::shared_ptr<ByteSource>> Rebuilt;
-                        const std::string AddPath = PiecesDir + "/" + Path + ".add.zst", AddScratch = Work + "/.similar.add";
-                        std::filesystem::create_directories(std::filesystem::path(AddPath).parent_path());
+                        const std::string AddPath = PiecesDir + "/" + Path + ".add.zst";
+                        {
+                            const auto Dir = std::filesystem::path(AddPath).parent_path();
+                            std::error_code Ec; std::filesystem::create_directories(Dir, Ec);   // (another thread may make it first)
+                            if (!std::filesystem::is_directory(Dir)) throw std::runtime_error("cannot make " + Dir.string());
+                        }
                         std::FILE *AF = std::fopen(AddScratch.c_str(), "wb");
                         if (!AF) throw std::runtime_error("cannot write " + AddScratch);
+                        struct Closer { std::FILE *&F; ~Closer() { if (F) std::fclose(F); } } Cl{ AF };
                         uint64_t AddLen = 0, Kept = 0;
                         const auto Push = [&](json Pc) {                     // (touching ones of a kind joined)
                             json &L = Pieces.empty() ? Pieces : Pieces.back();
@@ -952,14 +1154,15 @@ VG_COMMANDS
                                     if (std::all_of(Src, Src + N, [](uint8_t c) { return c == 0; })) { Push(json::array({ "zero", N })); Rebuilt.push_back(std::make_shared<ZerosSource>(N)); }
                                     else
                                     {
-                                        if (std::fwrite(Src, 1, (size_t)N, AF) != N) { std::fclose(AF); throw std::runtime_error("cannot write " + AddScratch); }
+                                        if (std::fwrite(Src, 1, (size_t)N, AF) != N) throw std::runtime_error("cannot write " + AddScratch);
                                         Push(json::array({ "new", N })); Rebuilt.push_back(std::make_shared<SliceByteSource>(T, At, N)); AddLen += N;
                                     }
                                     k += N;
                                 }
                             }
                         }
-                        if (std::fclose(AF) != 0) throw std::runtime_error("cannot write " + AddScratch);
+                        const int Cr = std::fclose(AF); AF = nullptr;
+                        if (Cr != 0) throw std::runtime_error("cannot write " + AddScratch);
                         //the check: the file from its pieces is the target
                         const std::string TC = CidOfBytes(*T);
                         ConcatByteSource Again(Rebuilt);
@@ -973,20 +1176,32 @@ VG_COMMANDS
                             if (!O || !vgtree::SeekableZstdTo(AM->p, (size_t)AddLen, [&](const void *P, size_t N) { O.write(static_cast<const char *>(P), (std::streamsize)N); return O.good(); }, Err))
                                 throw std::runtime_error("cannot write " + AddPath + (Err.empty() ? "" : ": " + Err));
                         }
-                        std::remove(AddScratch.c_str());
                         F["cid"] = TC; F["pieces"] = std::move(Pieces); F["add"] = AddLen ? json(AddPath) : json(nullptr);
                         F["bytes_from_bases"] = Kept; F["bytes_new"] = AddLen;
-                        ++NPieces; FromBases += Kept; NewBytes += AddLen;
+                        R0.pieces = true; R0.kept = Kept; R0.added = AddLen;
                     }
                 }
-                Files.push_back(std::move(F));
+                R0.F = std::move(F);
+            }, &TOrder);
+            //gathered in path order: the plan is the same whatever finished first
+            json Files = json::array();
+            size_t NSame = 0, NBig = 0, NNone = 0, NPieces = 0;
+            uint64_t FromBases = 0, NewBytes = 0;
+            for (auto &R : Out)
+            {
+                if (R.kind == 0) { ++NBig; continue; }
+                if (R.kind == 1) { ++NSame; continue; }
+                if (R.kind == 2) { ++NNone; continue; }
+                if (R.big) ++NBig;
+                if (R.pieces) { ++NPieces; FromBases += R.kept; NewBytes += R.added; }
+                Files.push_back(std::move(R.F));
             }
-            json Out = { {"targets", Ts.size()}, {"same", NSame}, {"over_64_mib", NBig}, {"no_base", NNone}, {"files", Files} };
-            if (WithPieces) { Out["with_pieces"] = NPieces; Out["bytes_from_bases"] = FromBases; Out["bytes_new"] = NewBytes; }
-            std::ofstream P2(Command::Str(A, "plan"), std::ios::binary | std::ios::trunc);
-            P2 << Out.dump(1);
-            if (!P2) throw std::runtime_error("cannot write " + Command::Str(A, "plan"));
-            json Brief = { {"targets", Ts.size()}, {"same", NSame}, {"with_bases", Files.size()}, {"no_base", NNone}, {"over_64_mib", NBig}, {"seconds", Now() - T0} };
+            json Plan = { {"targets", Ts.size()}, {"same", NSame}, {"over_64_mib", NBig}, {"no_base", NNone}, {"files", Files} };
+            if (WithPieces) { Plan["with_pieces"] = NPieces; Plan["bytes_from_bases"] = FromBases; Plan["bytes_new"] = NewBytes; }
+            std::ofstream P2(PlanPath, std::ios::binary | std::ios::trunc);
+            P2 << Plan.dump(1);
+            if (!P2) throw std::runtime_error("cannot write " + PlanPath);
+            json Brief = { {"targets", Ts.size()}, {"same", NSame}, {"with_bases", Files.size()}, {"no_base", NNone}, {"over_64_mib", NBig}, {"threads", Threads}, {"seconds", Now() - T0} };
             if (WithPieces) { Brief["with_pieces"] = NPieces; Brief["bytes_from_bases"] = FromBases; Brief["bytes_new"] = NewBytes; }
             return Brief;
         }, {} });
@@ -996,12 +1211,14 @@ VG_COMMANDS
         "For a target that is ONE file (a disc image a delta made, a track of another pressing): its members, listed by the "
         "plugin that recognises it (ISO 9660, XDVDFS), are each matched whole against every base file and every member of a "
         "base file a listing plugin reads; a match becomes runs of that base file at the member's ranges. Everything else "
-        "is new bytes (zero runs kept as zeros), written in order to --add as seekable zstd. Writes the plan: the file's "
+        "is new bytes (zero runs kept as zeros), gathered in a scratch file in --work (default: the plan's folder) and "
+        "written in order to --add as seekable zstd, held in memory at no point. Writes the plan: the file's "
         "size and CID, its pieces ([base file CID, a, b] | [\"new\", n] | [\"zero\", n]) and each base file's CID, checked "
         "by rebuilding the file from it and hashing that to the target's CID. --bases as `tree make`'s; --target-bytes "
         "as `tree make`'s, or --target a file.",
         { AsPath(Pos("plan", "the plan to write (JSON)")), AsPath(Opt("target", "the file")), AsPath(Opt("target-bytes", "the file's bytes as JSON (as tree make's)")),
-          AsPath(Opt("bases", "the bases JSON (as tree make's)")), AsPath(Opt("add", "the new bytes, seekable zstd (default: <plan>.add.zst)")) },
+          AsPath(Opt("bases", "the bases JSON (as tree make's)")), AsPath(Opt("add", "the new bytes, seekable zstd (default: <plan>.add.zst)")),
+          AsPath(Opt("work", "scratch folder: the new bytes before they are compressed (default: the plan's folder)")) },
         { "tree pieces gold.plan.json --target-bytes gold.json --bases bases.json" },
         { "plugins::List", "Cid::OfContent", "vgtree::SeekableZstdTo" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
@@ -1061,11 +1278,21 @@ VG_COMMANDS
                 }
             }
             std::sort(Runs.begin(), Runs.end(), [](const Run &X, const Run &Y) { return X.at < Y.at; });
-            //the pieces, front to back: runs (overlapping ones dropped), and between them new bytes or zeros
+            //the pieces, front to back: runs (overlapping ones dropped), and between them new bytes (written to a
+            //scratch file on the SSD, mapped once whole) or zeros
             json Pieces = json::array();
-            std::vector<uint8_t> Add;
+            const std::string Work = A.contains("work") ? Command::Str(A, "work") : std::filesystem::absolute(Plan).parent_path().string();
+            std::filesystem::create_directories(Work);
+            const std::string AddScratch = Work + "/.pieces-" + Pid() + ".add";
+            Scratch Sc; Sc.paths = { AddScratch };
+            std::FILE *AF = std::fopen(AddScratch.c_str(), "wb");
+            if (!AF) throw std::runtime_error("cannot write " + AddScratch);
+            struct Closer { std::FILE *&F; ~Closer() { if (F) std::fclose(F); } } Cl{ AF };
+            uint64_t AddLen = 0;
             std::set<size_t> Used;
-            std::vector<std::shared_ptr<ByteSource>> Rebuilt;                // (the file again, from the plan: the check)
+            //the file again, from the plan (the check): each part bytes, or (none) the scratch's at add
+            struct Part { std::shared_ptr<ByteSource> src; uint64_t add, len; };
+            std::vector<Part> Rebuilt;
             uint64_t At = 0, Kept = 0, Zeros = 0;
             const auto Gap = [&](uint64_t To2) {
                 std::vector<uint8_t> B(1u << 20);
@@ -1074,12 +1301,11 @@ VG_COMMANDS
                     const size_t N = (size_t)std::min<uint64_t>(B.size(), To2 - At);
                     if (!Tg->preadAll(B.data(), N, At)) throw std::runtime_error("the target does not read");
                     const bool Z = std::all_of(B.begin(), B.begin() + (long)N, [](uint8_t C) { return C == 0; });
-                    if (Z) { Zeros += N; if (!Pieces.empty() && Pieces.back()[0] == "zero") Pieces.back()[1] = Pieces.back()[1].get<uint64_t>() + N; else Pieces.push_back(json::array({ "zero", N })); Rebuilt.push_back(std::make_shared<ZerosSource>(N)); }
+                    if (Z) { Zeros += N; if (!Pieces.empty() && Pieces.back()[0] == "zero") Pieces.back()[1] = Pieces.back()[1].get<uint64_t>() + N; else Pieces.push_back(json::array({ "zero", N })); Rebuilt.push_back({ std::make_shared<ZerosSource>(N), 0, N }); }
                     else
                     {
-                        if (Add.size() + N > (1ull << 30)) throw std::runtime_error("over 1 GiB of the target is new: not a file its bases make");
-                        Rebuilt.push_back(std::make_shared<MemByteSource>(std::vector<uint8_t>(B.begin(), B.begin() + (long)N)));
-                        Add.insert(Add.end(), B.begin(), B.begin() + (long)N);
+                        if (std::fwrite(B.data(), 1, N, AF) != N) throw std::runtime_error("cannot write " + AddScratch);
+                        Rebuilt.push_back({ nullptr, AddLen, N }); AddLen += N;
                         if (!Pieces.empty() && Pieces.back()[0] == "new") Pieces.back()[1] = Pieces.back()[1].get<uint64_t>() + N; else Pieces.push_back(json::array({ "new", N }));
                     }
                     At += N;
@@ -1095,23 +1321,33 @@ VG_COMMANDS
                 json &Last = Pieces.empty() ? Pieces : Pieces.back();
                 if (!Pieces.empty() && Last.size() == 3 && Last[0] == FileCids[R.file] && Last[2].get<uint64_t>() == R.off) Last[2] = R.off + R.len;
                 else Pieces.push_back(json::array({ FileCids[R.file], R.off, R.off + R.len }));
-                Rebuilt.push_back(std::make_shared<SliceByteSource>(Files[R.file], R.off, R.len));
+                Rebuilt.push_back({ std::make_shared<SliceByteSource>(Files[R.file], R.off, R.len), 0, R.len });
                 At += R.len; Kept += R.len;
             }
             Gap(Tg->size());
-            //the check: the file from the plan is the target
+            {
+                const int Cr = std::fclose(AF); AF = nullptr;
+                if (Cr != 0) throw std::runtime_error("cannot write " + AddScratch);
+            }
+            const auto AddMap = AddLen ? Map(AddScratch) : nullptr;
+            static const uint8_t NoBytes[1] = { 0 };
+            const uint8_t *AddP = AddLen ? std::static_pointer_cast<MmapByteSource>(AddMap)->p : NoBytes;
+            //the check: the file from the plan (its new bytes read back from the scratch) is the target
             const std::string TC = CidOfBytes(*Tg);
-            ConcatByteSource Again(Rebuilt);
+            std::vector<std::shared_ptr<ByteSource>> Parts;
+            for (auto &P : Rebuilt) Parts.push_back(P.src ? std::move(P.src) : std::make_shared<SliceByteSource>(AddMap, P.add, P.len));
+            std::vector<Part>().swap(Rebuilt);
+            ConcatByteSource Again(Parts);
             if (Again.size() != Tg->size() || CidOfBytes(Again) != TC) throw std::runtime_error("the plan does not rebuild the target");
             std::string Err;
             std::ofstream O(AddPath, std::ios::binary | std::ios::trunc);
-            if (!O || !vgtree::SeekableZstdTo(Add.data(), Add.size(), [&](const void *P, size_t N) { O.write(static_cast<const char *>(P), (std::streamsize)N); return O.good(); }, Err))
+            if (!O || !vgtree::SeekableZstdTo(AddP, (size_t)AddLen, [&](const void *P, size_t N) { O.write(static_cast<const char *>(P), (std::streamsize)N); return O.good(); }, Err))
                 throw std::runtime_error("cannot write " + AddPath + (Err.empty() ? "" : ": " + Err));
             O.close();
             json Bases = json::object();
             for (size_t I : Used) Bases[FileCids[I]] = FileNames[I];
             json Out = { {"size", Tg->size()}, {"cid", TC}, {"listed_by", Lister}, {"members", Members.size()}, {"matched", Matched},
-                         {"bytes_from_bases", Kept}, {"bytes_zero", Zeros}, {"bytes_new", Add.size()}, {"add", AddPath}, {"bases", Bases}, {"pieces", Pieces} };
+                         {"bytes_from_bases", Kept}, {"bytes_zero", Zeros}, {"bytes_new", AddLen}, {"add", AddPath}, {"bases", Bases}, {"pieces", Pieces} };
             std::ofstream P2(Plan, std::ios::binary | std::ios::trunc);
             P2 << Out.dump(1);
             if (!P2) throw std::runtime_error("cannot write " + Plan);

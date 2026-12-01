@@ -209,11 +209,22 @@ if shutil.which("genisoimage"):
     run("--json", "tree", "pieces", P("gold2.plan.json"), "--target", P("gold.iso"), "--bases", jsonfile("bi2.json", [{"cid": "bafyisob", "kind": "zip", "path": P("isobases2.zip")}]))
     pl2 = json.load(open(P("gold2.plan.json"))) if os.path.exists(P("gold2.plan.json")) else {}
     expect("tree pieces: a base file one byte off is no match", pl2.get("matched"), 1)
+    addz = subprocess.run(["zstd", "-dc", pl2.get("add", "")], capture_output=True).stdout if pl2.get("add") else b""
+    iso = open(P("gold.iso"), "rb").read(); out = bytearray(); at = 0; srcs = {}
+    for pc in pl2.get("pieces", []):
+        if pc[0] == "new": out += addz[at:at + pc[1]]; at += pc[1]
+        elif pc[0] == "zero": out += bytes(pc[1])
+        else: out += hdr[pc[1]:pc[2]]                                  # (the one base file it keeps: DATA1.HDR)
+    expect("tree pieces: the plan and its .add.zst rebuild the image, checked here", hashlib.sha256(bytes(out)).hexdigest(), hashlib.sha256(iso).hexdigest())
+    shutil.rmtree(P("pwork"), ignore_errors=True); os.makedirs(P("pwork"))
+    run("--json", "tree", "pieces", P("gold3.plan.json"), "--target", P("gold.iso"), "--bases", bi, "--work", P("pwork"))
+    expect("tree pieces --work: the same plan, and nothing left in it", (json.load(open(P("gold3.plan.json"))).get("pieces") if os.path.exists(P("gold3.plan.json")) else None, os.listdir(P("pwork"))), (pl.get("pieces"), []))
     run("--json", "tree", "pieces", P("x.plan.json"), "--bases", bi, ok=False)                     # no target
 
-# ---- 5e. files over the in-memory matcher's limit (512 MiB; 1 MiB here, VIDYAGOD_TREE_BIG_MIB) go through the streaming
-# matcher: a changed bulk file over its base at the same path is pieces, not new. Twice: the target a mapped zip member
-# (flat where it lies), and the target bytes a delta's rebuild (spilled once to the work folder)
+# ---- 5e. every file goes through the streaming matcher (there was an in-memory one for files up to 512 MiB; the
+# variable that lowered its limit is now ignored): a changed bulk file over its base at the same path is pieces, not
+# new. Twice: the target a mapped zip member (flat where it lies), and the target bytes a delta's rebuild (spilled once
+# to the work folder)
 bigb = bytes((i * 31 + i // 4093) & 0xFF for i in range(3_000_000))
 bigt = bigb[:1_000_000] + bytes(range(256)) * 40 + bigb[1_010_240:]
 zip_store(P("bigbase.zip"), [("Content/bulk.blk", bigb)])
@@ -230,7 +241,7 @@ runenv("vfs", "delta", P("big.vgdelta"), "--make", "--base", P("bigbase.zip"), "
 tbj = jsonfile("tbig.json", {"kind": "delta", "path": P("big.vgdelta"), "bases": [P("bigbase.zip")]})
 runenv("--json", "tree", "make", P("tbig2.vgtz"), "--target-bytes", tbj, "--bases", bb, "--work", W)
 expect("a bulk file over the limit, a delta's rebuild: pieces over its base", ops(P("tbig2.vgtz")).get("Content/bulk.blk"), "pieces")
-expect("the spill is gone", [n for n in os.listdir(W) if n.startswith(".spill-") or n == ".big.vgdelta"], [])
+expect("the spill is gone", [n for n in os.listdir(W) if n.startswith((".spill-", ".tree-", "vgdelta_"))], [])
 
 # ---- 5f. tree similar: which old files a new file's bytes came from, whatever the names (Minecraft's obfuscated
 # classes renamed between versions; a file split, renamed, merged): a renamed, edited file maps to its old file; a
@@ -274,7 +285,7 @@ run("--json", "tree", "similar", P("simc4.plan.json"), "--target", P("simtarget.
 p4 = json.load(open(P("simc4.plan.json"))) if os.path.exists(P("simc4.plan.json")) else {}
 expect("tree similar --paths []: no target, and no base file read", (p4.get("targets"), os.listdir(P("simcc4")) if os.path.isdir(P("simcc4")) else []), (0, []))
 
-# ---- 5g. tree similar --pieces: a file over 64 MiB (no zpatch can hold it) made of parts of two old files and new
+# ---- 5g. tree similar --pieces: a file over 64 MiB (still zpatchable: 2 GiB is the limit, file and bases) made of parts of two old files and new
 # bytes (the tail of one running straight into the head of the other) is skipped without --pieces, listed with it (not zpatchable), and its pieces over the bases (each run of ONE base,
 # split where the joined bases meet) with its new bytes rebuild it exactly, checked here independently of the binary
 _h = _r.Random(23)
@@ -291,8 +302,8 @@ expect("tree similar: a file over 64 MiB is left out without --pieces", (b0.get(
 run("--json", "tree", "similar", P("big.plan.json"), "--target", P("bigtarget"), "--bases", bbj, "--pieces", P("big.adds"))
 bp = json.load(open(P("big.plan.json"))) if os.path.exists(P("big.plan.json")) else {}
 bf = (bp.get("files") or [{}])[0]
-expect("tree similar --pieces: the big file over both old files, the bigger part first, no zpatch",
-       ([b["base"].split("/", 1)[1] for b in bf.get("bases", [])], bf.get("zpatch")), (["old/A.pak", "old/B.pak"], False))
+expect("tree similar --pieces: the big file over both old files, the bigger part first, zpatchable (under 2 GiB)",
+       ([b["base"].split("/", 1)[1] for b in bf.get("bases", [])], bf.get("zpatch")), (["old/A.pak", "old/B.pak"], True))
 src = {b["cid"]: {"old/A.pak": ba, "old/B.pak": bb}[b["base"].split("/", 1)[1]] for b in bf.get("bases", [])}
 addb = subprocess.run(["zstd", "-dc", bf["add"]], capture_output=True).stdout if bf.get("add") else b""
 out = bytearray(); at = 0
@@ -304,6 +315,54 @@ expect("tree similar --pieces: the pieces rebuild the file", (len(out), hashlib.
 expect("tree similar --pieces: every new byte read, and only those", at, len(addb))
 expect("tree similar --pieces: most of it from the bases, the fresh MiB new", (bf.get("bytes_from_bases", 0) >= len(bigt) - (3 << 20), (1 << 20) <= bf.get("bytes_new", 0) < (2 << 20)), (True, True))
 expect("tree similar --pieces: the zeros held as zeros", any(pc[0] == "zero" and pc[1] >= (1 << 20) - 65536 for pc in bf.get("pieces", [])), True)
+
+# ---- 5h. --threads: tree make and tree similar --pieces write the same bytes with one thread and with eight, over
+# dozens of files (same, edited in place, grown with zeros, renamed and edited, new bytes at an old path, edited text,
+# new files); tree similar with --work leaves nothing behind in it, nor in the plan's folder without one
+_t = _r.Random(31)
+mbase, mtarget = [], {}
+for i in range(54):
+    d = _t.randbytes(_t.randint(150_000, 600_000)); n = f"pak/f{i:02d}.bin"
+    mbase.append((n, d)); k = i % 6
+    if k == 0: mtarget[n] = d
+    elif k == 1: c = len(d) // 2; mtarget[n] = d[:c] + _t.randbytes(3000) + d[c + 2000:]
+    elif k == 2: mtarget[f"moved/g{i:02d}.dat"] = d[1000:] + _t.randbytes(500)
+    elif k == 3: mtarget[n] = _t.randbytes(len(d) // 3)
+    elif k == 4: mtarget[n] = d + bytes(70000) + d[:50000]
+    else: mtarget[n] = d[: len(d) // 2] + mbase[i - 1][1][: len(mbase[i - 1][1]) // 2]
+for i in range(12):
+    t = "".join(f"setting{j}={_t.randint(0, 10**9)}\n" for j in range(400)); n = f"cfg/c{i:02d}.ini"
+    mbase.append((n, t.encode())); mtarget[n] = t.replace(f"setting{i}=", "setting_changed=").encode()
+    mtarget[f"new/n{i:02d}.bin"] = _t.randbytes(_t.randint(1000, 200_000))
+zip_store(P("mbase.zip"), mbase)
+MT = P("mtarget"); shutil.rmtree(MT, ignore_errors=True)
+for n, d in mtarget.items(): write(os.path.join(MT, n), d)
+mbj = jsonfile("mbase.json", [{"cid": "bafymany", "kind": "zip", "path": P("mbase.zip")}])
+def tree_bytes(threads):
+    shutil.rmtree(P("mwork" + threads), ignore_errors=True); os.makedirs(P("mwork" + threads))
+    run("--json", "tree", "make", P("m" + threads + ".vgtz"), "--target", MT, "--bases", mbj, "--work", P("mwork" + threads), "--threads", threads)
+    return open(P("m" + threads + ".vgtz"), "rb").read() if os.path.exists(P("m" + threads + ".vgtz")) else b""
+m1, m8 = tree_bytes("1"), tree_bytes("8")
+mo = ops(P("m1.vgtz"))
+expect("--threads fixture: every kind of file", sorted(set(mo.values())), ["dir", "new", "patch", "pieces", "same"])
+expect("tree make --threads 8: the same tree as --threads 1, byte for byte", (len(m8), hashlib.sha256(m8).hexdigest()), (len(m1), hashlib.sha256(m1).hexdigest()))
+expect("tree make --threads: nothing left in the work folder", (os.listdir(P("mwork1")), os.listdir(P("mwork8"))), ([], []))
+def similar_bytes(threads, work=True):
+    shutil.rmtree(P("madds"), ignore_errors=True); shutil.rmtree(P("mswork"), ignore_errors=True); os.makedirs(P("mswork"))
+    run("--json", "tree", "similar", P("ms.plan.json"), "--target", MT, "--bases", mbj, "--pieces", P("madds"), "--threads", threads, *(["--work", P("mswork")] if work else []))
+    plan = open(P("ms.plan.json"), "rb").read() if os.path.exists(P("ms.plan.json")) else b""
+    adds = {}
+    for root, _, fs in os.walk(P("madds")):
+        for f in fs: adds[os.path.relpath(os.path.join(root, f), P("madds"))] = hashlib.sha256(open(os.path.join(root, f), "rb").read()).hexdigest()
+    return plan, adds, sorted(os.listdir(P("mswork")))
+s1, s8, s0 = similar_bytes("1"), similar_bytes("8"), similar_bytes("8", work=False)
+msp = json.loads(s1[0] or b"{}")
+expect("--threads fixture: tree similar lists files with pieces and with new bytes", (msp.get("with_pieces", 0) >= 20, len(s1[1]) >= 10), (True, True))
+expect("tree similar --threads 8: the same plan as --threads 1, byte for byte", hashlib.sha256(s8[0]).hexdigest(), hashlib.sha256(s1[0]).hexdigest())
+expect("tree similar --threads 8: the same .add.zst files, byte for byte", s8[1], s1[1])
+expect("tree similar --threads 8 with the plan's folder as work: the same plan", hashlib.sha256(s0[0]).hexdigest(), hashlib.sha256(s1[0]).hexdigest())
+expect("tree similar --work: nothing left in it", (s1[2], s8[2]), ([], []))
+expect("tree similar and tree pieces without --work: nothing left in the plan's folder", [n for n in os.listdir(W) if n.startswith((".similar-", ".spill-", ".pieces-", ".tree-", "vgdelta_"))], [])
 
 # ---- 6. refusals
 jsonfile("notlist.json", {"kind": "zip"})
@@ -327,4 +386,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (13 groups)")
+print("tree_make_check: OK (14 groups)")
