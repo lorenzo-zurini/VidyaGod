@@ -302,6 +302,13 @@ for n in ("1", "2"):
     expect("tree similar: a file of padding and fresh bytes gets no base for its padding (run " + n + ")", ([f["path"] for f in pp.get("files", [])], pp.get("no_base")), ([], 1))
     expect("tree similar: a padded base file, renamed, is still the same (run " + n + ")", pp.get("same"), 1)
 
+# ---- 5f3. inputs on the SSD (or tmp) keep the threads asked for: only a file on a spinning disk drops a run to one
+# thread (checked by hand on the library disk; a test machine has no disk to spin)
+_rt = run("--json", "tree", "similar", P("simt.plan.json"), "--target", P("simtarget.zip"), "--bases", simb, "--threads", "8")
+try: _tj = json.loads(_rt.stdout)
+except Exception: _tj = {}
+expect("tree similar --threads 8 on files that do not spin: 8 threads", _tj.get("threads"), 8)
+
 # ---- 5g. tree similar --pieces: a file over 64 MiB (still zpatchable: 2 GiB is the limit, file and bases) made of parts of two old files and new
 # bytes (the tail of one running straight into the head of the other) is skipped without --pieces, listed with it (not zpatchable), and its pieces over the bases (each run of ONE base,
 # split where the joined bases meet) with its new bytes rebuild it exactly, checked here independently of the binary
@@ -403,4 +410,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (15 groups)")
+print("tree_make_check: OK (16 groups)")

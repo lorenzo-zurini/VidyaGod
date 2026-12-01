@@ -39,6 +39,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
+#include <functional>
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -330,11 +332,78 @@ Flat FlatOf(const std::shared_ptr<ByteSource> &S, const std::string &Work, const
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // How many threads a tree command runs: --threads, else one for every core.
+// Whether a file lies on a spinning disk: its mount (the longest mount point above it in /proc/self/mountinfo) is a block
+// device whose queue says rotational (a partition's disk asked through its parent). A FUSE mount, tmpfs, or anything
+// not answering says no: what is not known to seek is read in parallel.
+bool OnSpinningDisk(const std::string &P)
+{
+    std::error_code Ec;
+    const std::string R = std::filesystem::weakly_canonical(P, Ec).string();
+    if (Ec || R.empty()) return false;
+    const auto Unescape = [](const std::string &X) {                    // (mountinfo writes ' ' as \040 and so on)
+        std::string O;
+        for (size_t I = 0; I < X.size(); ++I)
+            if (X[I] == '\\' && I + 3 < X.size() && std::isdigit((unsigned char)X[I + 1])) { O += (char)std::stoi(X.substr(I + 1, 3), nullptr, 8); I += 3; }
+            else O += X[I];
+        return O; };
+    std::ifstream M("/proc/self/mountinfo");
+    std::string L, Src; size_t Best = 0; bool Found = false;
+    while (std::getline(M, L))
+    {
+        std::istringstream S(L); std::string Id, Parent, Dev, Root, Mp;
+        if (!(S >> Id >> Parent >> Dev >> Root >> Mp)) continue;
+        Mp = Unescape(Mp);
+        const bool Under = R == Mp || Mp == "/" || (R.size() > Mp.size() && R.compare(0, Mp.size(), Mp) == 0 && R[Mp.size()] == '/');
+        if (!Under || (Found && Mp.size() < Best)) continue;
+        const size_t Dash = L.find(" - ");
+        if (Dash == std::string::npos) continue;
+        std::istringstream T(L.substr(Dash + 3)); std::string Type, Source;
+        T >> Type >> Source;
+        Best = Mp.size(); Src = Unescape(Source); Found = true;
+    }
+    if (!Found || Src.rfind("/dev/", 0) != 0) return false;
+    const std::string Name = std::filesystem::path(std::filesystem::weakly_canonical(Src, Ec)).filename().string();
+    if (Ec || Name.empty()) return false;
+    const auto Sys = std::filesystem::canonical("/sys/class/block/" + Name, Ec);
+    if (Ec) return false;
+    for (const auto &D : { Sys, Sys.parent_path() })
+    {
+        std::ifstream Q(D / "queue" / "rotational"); int V = -1;
+        if (Q >> V) return V == 1;
+    }
+    return false;
+}
+
+// Every file a command's inputs name: its --target, and each path in its --bases and --target-bytes JSON (a delta's
+// files, a coded record, a description), there or anywhere inside.
+std::vector<std::string> InputFiles(const json &A)
+{
+    std::vector<std::string> Out;
+    std::error_code Ec;
+    const std::function<void(const json &)> Walk = [&](const json &J) {
+        if (J.is_string()) { const std::string X = J.get<std::string>(); if (!X.empty() && X[0] == '/' && std::filesystem::is_regular_file(X, Ec)) Out.push_back(X); }
+        else if (J.is_array() || J.is_object()) for (const auto &E : J) Walk(E); };
+    for (const char *K : { "bases", "target-bytes" })
+        if (A.contains(K)) { try { Walk(json::parse(Slurp(Command::Str(A, K)))); } catch (const std::exception &) {} }
+    if (A.contains("target")) { const std::string T = Command::Str(A, "target"); if (std::filesystem::is_regular_file(T, Ec)) Out.push_back(T); }
+    return Out;
+}
+
+// The threads a tree command runs on: --threads, else every core; ONE when any file it reads lies on a spinning disk,
+// whatever --threads says (parallel readers on one disk only add seeks: two jobs at eight threads each held a hard
+// disk at sixty reads in flight for 100 MB/s together, starving everything else). Copy the inputs to the SSD first.
 unsigned ThreadsOf(const json &A)
 {
     const long long N = Command::Int(A, "threads", 0);
-    if (N > 0) return (unsigned)std::min<long long>(N, 1024);
-    return std::max(1u, std::thread::hardware_concurrency());
+    const unsigned Want = N > 0 ? (unsigned)std::min<long long>(N, 1024) : std::max(1u, std::thread::hardware_concurrency());
+    if (Want == 1) return 1;
+    for (const std::string &F : InputFiles(A))
+        if (OnSpinningDisk(F))
+        {
+            std::fprintf(stderr, "tree: %s lies on a spinning disk: one thread, not %u (copy the inputs to the SSD to use them all)\n", F.c_str(), Want);
+            return 1;
+        }
+    return Want;
 }
 // Fn(i, w) for every i below N, on Threads threads (w: which one, below Threads), taken in the order Order gives (none:
 // 0, 1, 2, …). The first failure stops the others taking more, and is thrown again once all have stopped.
