@@ -309,6 +309,37 @@ try: _tj = json.loads(_rt.stdout)
 except Exception: _tj = {}
 expect("tree similar --threads 8 on files that do not spin: 8 threads", _tj.get("threads"), 8)
 
+# ---- 5f4. an archive packed from many old files (DOOM's extras.wad: 44 of the old release's soundtrack files inside 625
+# MB of new bytes): with --pieces the cover goes past --max to every old file it holds, and pieces are kept though under a
+# tenth of it comes from them; --target-bytes reads the target as bytes JSON
+_m = _r.Random(31)
+olds = [(f"music/T{i:02d}.ogg", _m.randbytes(150000 + 1000 * i)) for i in range(12)]
+zip_store(P("manybase.zip"), olds)
+packed = b"".join(_m.randbytes(400000) + d for _, d in olds) + _m.randbytes(20000000)
+zip_store(P("manytarget.zip"), [("extras.wad", packed)])
+mb = jsonfile("bmany.json", [{"cid": "bafymany", "kind": "zip", "path": P("manybase.zip")}])
+run("--json", "tree", "similar", P("many.plan.json"), "--target-bytes", jsonfile("manyt.json", {"kind": "file", "path": P("manytarget.zip")}),
+    "--bases", mb, "--pieces", P("many.adds"), "--threads", "4")
+mp = json.load(open(P("many.plan.json"))) if os.path.exists(P("many.plan.json")) else {}
+mf = (mp.get("files") or [{}])[0]
+expect("tree similar --pieces: an archive of 12 old files gets pieces over all 12 (--max is the zpatch's 4)",
+       (len(mf.get("bases", [])), mf.get("pieces_bases"), "cid" in mf), (4, 12, True))
+olds_total = sum(len(d) for _, d in olds)
+expect("tree similar --pieces: kept though under a tenth comes from old files, every old file's bytes from its base",
+       (olds_total * 10 < len(packed), mf.get("bytes_from_bases", 0) >= olds_total - 12 * 4096), (True, True))
+madd = subprocess.run(["zstd", "-dc", mf["add"]], capture_output=True).stdout if mf.get("add") else b""
+bycid = {}
+for b in mf.get("bases", []): bycid[b["cid"]] = dict(olds)[b["base"].split("/", 1)[1]]
+out = bytearray(); at = 0; unknown = set()
+for pc in mf.get("pieces", []):
+    if pc[0] == "new": out += madd[at:at + pc[1]]; at += pc[1]
+    elif pc[0] == "zero": out += bytes(pc[1])
+    elif pc[0] in bycid: out += bycid[pc[0]][pc[1]:pc[2]]
+    else: unknown.add(pc[0]); out += bytes(pc[2] - pc[1])
+# (pieces name old files past --max by CID too: those are checked by the binary's own rebuild; here, the 4 listed ones)
+expect("tree similar --pieces: the pieces name more old files than the zpatch's 4", len(unknown) >= 8, True)
+expect("tree similar --pieces: the archive's size from its pieces", len(out), len(packed))
+
 # ---- 5g. tree similar --pieces: a file over 64 MiB (still zpatchable: 2 GiB is the limit, file and bases) made of parts of two old files and new
 # bytes (the tail of one running straight into the head of the other) is skipped without --pieces, listed with it (not zpatchable), and its pieces over the bases (each run of ONE base,
 # split where the joined bases meet) with its new bytes rebuild it exactly, checked here independently of the binary
@@ -410,4 +441,4 @@ for n in ("x.vgtz", "x.vgtz.making"):
 if not a.keep: shutil.rmtree(W, ignore_errors=True)
 if FAIL:
     print("tree_make_check: FAILED"); [print("  " + f) for f in FAIL]; sys.exit(1)
-print("tree_make_check: OK (16 groups)")
+print("tree_make_check: OK (17 groups)")

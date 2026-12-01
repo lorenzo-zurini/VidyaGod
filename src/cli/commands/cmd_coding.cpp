@@ -958,15 +958,20 @@ VG_COMMANDS
         "file's bytes already: the base files covering most of it, chosen greedily (the best, then the one covering most of "
         "what is left), at most --max (4), each adding at least 4 KiB; their CIDs in the order to join them and how much of "
         "the file they cover. \"zpatch\" says whether a zpatch over them can hold it (the file at most 2 GiB, its bases 2 "
-        "GiB together: zstd's window). Files over 64 MiB are listed only with --pieces: with it, every listed file also gets its pieces "
-        "over its bases (the delta matcher's copy runs: [base CID, a, b] | [\"new\", n] | [\"zero\", n]), its new bytes "
-        "written to <pieces>/<path>.add.zst (seekable zstd), checked by rebuilding the file from them and hashing that to "
-        "its CID; kept when a tenth or more of the file comes from its bases. The chunk index is a sorted file in the work "
+        "GiB together: zstd's window). Files over 64 MiB are listed only with --pieces: with it, the cover goes on past --max, up "
+        "to --max-pieces (256) bases each adding 64 KiB (an archive packed from dozens of old files), and every listed file "
+        "gets its pieces over all of them (the delta matcher's copy runs: [base CID, a, b] | [\"new\", n] | [\"zero\", n]; "
+        "\"pieces_bases\" and \"pieces_covered\" when they are more than --max), its new bytes written to "
+        "<pieces>/<path>.add.zst (seekable zstd), checked by rebuilding the file from them and hashing that to its CID; kept "
+        "when 64 KiB or more comes from its bases (whether that beats a zpatch or the file whole is the caller's call). "
+        "--target-bytes reads the target as tree make's bytes JSON (a delta chain's zip). The chunk index is a sorted file in the work "
         "folder (--work, else the plan's folder), read mapped, never held in memory. Base files are chunked, and target files "
         "matched, --threads at a time (default: every core), and base files not at all when no target is left to match; "
         "--chunk-cache keeps their chunks for the next run. The plan is the same whatever the thread count. Writes the plan as JSON.",
         { AsPath(Pos("plan", "the plan to write (JSON)")), AsPath(Opt("target", "the target: a folder or a STORE zip")), AsPath(Opt("bases", "the bases JSON (as tree make's)")),
-          Opt("max", "at most this many bases per file (default 4)", Type::Int), AsPath(Opt("paths", "only these target files (a JSON list of paths)")),
+          Opt("max", "at most this many bases per file (default 4): the zpatch's", Type::Int), AsPath(Opt("paths", "only these target files (a JSON list of paths)")),
+          Opt("max-pieces", "with --pieces, at most this many bases for its pieces (default 256), each past --max adding 64 KiB", Type::Int),
+          AsPath(Opt("target-bytes", "the target as bytes JSON, as tree make's (a delta chain's zip read through it)")),
           AsPath(Opt("pieces", "write each listed file's pieces: its new bytes into this folder")), AsPath(Opt("work", "scratch folder: the chunk index, spills, deltas (default: the plan's folder)")),
           AsPath(Opt("chunk-cache", "keep each base file's chunks here, by its base's CID and path: a chain's later deltas read them, not the file")),
           Opt("threads", "how many files at a time (default: every core)", Type::Int) },
@@ -976,6 +981,7 @@ VG_COMMANDS
             const double T0 = Now();
             const unsigned Threads = ThreadsOf(A);
             const size_t MaxBases = (size_t)std::max<long long>(1, Command::Int(A, "max", 4));
+            const size_t MaxPieceBases = std::max<size_t>(MaxBases, (size_t)std::max<long long>(1, Command::Int(A, "max-pieces", 256)));
             const std::string PlanPath = Command::Str(A, "plan");
             const bool WithPieces = A.contains("pieces");
             const std::string PiecesDir = WithPieces ? Command::Str(A, "pieces") : std::string();
@@ -988,15 +994,16 @@ VG_COMMANDS
             if (HasOnly) { const auto P = json::parse(Slurp(Command::Str(A, "paths"))); if (!P.is_array()) throw Command::BadArgs("--paths is a JSON list"); for (const auto &X : P) Only.insert(X.get<std::string>()); }
             //the targets: a folder's files (each mapped only while it is matched), or a STORE zip's stored members
             std::vector<std::pair<std::string, std::shared_ptr<ByteSource>>> Ts;
-            const std::string Tp = Command::Str(A, "target");
-            if (std::filesystem::is_directory(Tp))
+            const std::string Tp = A.contains("target") ? Command::Str(A, "target") : std::string();
+            if (Tp.empty() && !A.contains("target-bytes")) throw Command::BadArgs("--target or --target-bytes");
+            if (!Tp.empty() && std::filesystem::is_directory(Tp))
             {
                 for (const auto &E : std::filesystem::recursive_directory_iterator(Tp))
                     if (E.is_regular_file() && E.file_size()) Ts.push_back({ std::filesystem::relative(E.path(), Tp).generic_string(), std::make_shared<LazyFile>(E.path().string(), (uint64_t)E.file_size()) });
             }
             else
             {
-                auto Z = Map(Tp);
+                auto Z = A.contains("target-bytes") ? TreeBytes(json::parse(Slurp(Command::Str(A, "target-bytes")))) : Map(Tp);
                 zipscan::WalkCentralDirFull(*Z, [&](const zipscan::CdEntry &E) {
                     const std::string Pn = CleanMemberName(E.utf8Name);
                     const uint64_t D = zipscan::LocalDataOffset(*Z, E.lhOffset);
@@ -1145,26 +1152,34 @@ VG_COMMANDS
                 std::vector<std::pair<uint64_t, uint64_t>> Rng(C.size());
                 for (size_t k = 0; k < C.size(); ++k) Rng[k] = C[k].second & kOneValue ? std::pair<uint64_t, uint64_t>{ 0, 0 } : Holders(C[k].first);   // (padding matches nothing)
                 std::vector<bool> Covered(C.size(), false);
+                //(the first --max picks are what a zpatch joins; with --pieces the cover goes on, up to --max-pieces, while
+                //each next base adds 64 KiB: a game archive packed from dozens of old files, DOOM's extras.wad over 44 of
+                //the old release's soundtrack files, is pieces over all of them)
                 std::vector<uint32_t> Picked; json PickedJ = json::array();
-                uint64_t CoveredBytes = 0, Prefix = 0;
-                while (Picked.size() < MaxBases)
+                uint64_t CoveredBytes = 0, Prefix = 0, ZCovered = 0;
+                while (Picked.size() < (WithPieces ? MaxPieceBases : MaxBases))
                 {
                     std::unordered_map<uint32_t, uint64_t> Gain;
                     for (size_t k = 0; k < C.size(); ++k) if (!Covered[k]) for (uint64_t x = Rng[k].first; x < Rng[k].second; ++x) Gain[IxAt(x).b] += ChunkLen(C[k].second);
                     uint32_t Best = 0; uint64_t G = 0;
                     for (const auto &[b, g] : Gain) if (g > G || (g == G && b < Best)) { Best = b; G = g; }
-                    if (G < 4096) break;
+                    if (G < (Picked.size() < MaxBases ? 4096u : 65536u)) break;
                     for (size_t k = 0; k < C.size(); ++k)
                         if (!Covered[k]) for (uint64_t x = Rng[k].first; x < Rng[k].second; ++x) if (IxAt(x).b == Best) { Covered[k] = true; break; }
                     std::call_once(CidOnce[Best], [&] { Bs[Best].cid = CidOfBytes(*Bs[Best].bytes); });
                     Picked.push_back(Best);
-                    PickedJ.push_back({ {"base", Bs[Best].name}, {"cid", Bs[Best].cid}, {"size", Bs[Best].bytes->size()}, {"covers", G} });
-                    CoveredBytes += G; Prefix += Bs[Best].bytes->size();
+                    CoveredBytes += G;
+                    if (Picked.size() <= MaxBases)
+                    {
+                        PickedJ.push_back({ {"base", Bs[Best].name}, {"cid", Bs[Best].cid}, {"size", Bs[Best].bytes->size()}, {"covers", G} });
+                        Prefix += Bs[Best].bytes->size(); ZCovered += G;
+                    }
                 }
                 if (Picked.empty()) { R0.kind = 2; return; }
                 R0.kind = 3;
-                json F = { {"path", Path}, {"size", T->size()}, {"covered", (double)CoveredBytes / (double)T->size()},
+                json F = { {"path", Path}, {"size", T->size()}, {"covered", (double)ZCovered / (double)T->size()},
                            {"zpatch", T->size() <= (2ull << 30) && Prefix <= (2ull << 30)}, {"bases", std::move(PickedJ)} };
+                if (Picked.size() > MaxBases) { F["pieces_bases"] = Picked.size(); F["pieces_covered"] = (double)CoveredBytes / (double)T->size(); }
                 if (WithPieces)
                 {   //the matcher over the bases back to back; its copy runs split where one base ends and the next begins.
                     //Its scratch named for this file: the files matched at once never share one
@@ -1188,7 +1203,7 @@ VG_COMMANDS
                     if (!Ds) std::fprintf(stderr, "tree similar: %s: no delta over its bases (%s)\n", Path.c_str(), W.c_str());
                     uint64_t Copied = 0;
                     if (Ds) for (const auto &R : Ds->flatRuns()) if (R.kind == vgdelta::KIND_COPY) Copied += R.len;
-                    if (Ds && Copied * 10 >= T->size())
+                    if (Ds && Copied >= 65536)                          // (whether it beats a zpatch or the file whole: the caller's call)
                     {
                         json Pieces = json::array();
                         std::vector<std::shared_ptr<ByteSource>> Rebuilt;
