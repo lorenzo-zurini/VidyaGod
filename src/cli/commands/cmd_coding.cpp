@@ -10,6 +10,7 @@
 #include "viewmode.h"
 #include "treelayer.h"
 #include "vgdelta.h"
+#include "memlimit.h"     // UsableMemory: the matcher budget
 #include "ziplayer.h"
 #include "zipscan.h"
 #include "layerspec.h"
@@ -436,11 +437,11 @@ std::vector<size_t> BiggestFirst(const std::vector<uint64_t> &Sizes)
 }
 // The delta matcher's one big allocation is its base index (8 bytes a slot at 2/3 load for every 256 bytes of base:
 // about a twentieth of the base). Matchers run side by side only while their indexes fit this together (a sixteenth
-// of the machine's memory); one bigger than all of it runs alone.
+// of the memory the process may use: the machine's, or its cgroup's, UsableMemory); one bigger than all of it runs alone.
 struct MatcherBudget
 {
     std::mutex Mu; std::condition_variable Cv; uint64_t Free, Total;
-    MatcherBudget() { const long P = sysconf(_SC_PHYS_PAGES), S = sysconf(_SC_PAGE_SIZE); Total = Free = std::max<uint64_t>(256ull << 20, (P > 0 && S > 0 ? (uint64_t)P * (uint64_t)S : 8ull << 30) / 16); }
+    MatcherBudget() { const uint64_t M = UsableMemory(); Total = Free = std::max<uint64_t>(256ull << 20, (M ? M : 8ull << 30) / 16); }
     struct Held
     {
         MatcherBudget &B; uint64_t W;

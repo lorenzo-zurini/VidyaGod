@@ -22,6 +22,9 @@
 #include "vgipfsapi.h"     // VgSetLogVerbose — the --log flag flips the Go node's verbose trace
 #include <cstdio>          // std::setvbuf for --log stderr (redirect itself is open+dup2)
 #include <cstdlib>         // ::setenv / _putenv_s
+#ifdef __GLIBC__
+#include <malloc.h>          // mallopt: the CLI's fixed mmap threshold
+#endif
 #include <fcntl.h>         // --log: open flags (portable header; O_* on POSIX, _O_* on Windows)
 #ifdef _WIN32
 #include <io.h>            // --log: _open/_dup2/_close
@@ -138,6 +141,14 @@ int main(int argc, char *argv[])
     //(cliapp.h). It runs the command inside the app when one is up on the data dir (its command socket), else here.
     if (CliApp::Wants(argc, argv))
     {
+#ifdef __GLIBC__
+        //A fixed mmap threshold, as the mount's (VidyaGodFS main.cpp): glibc raises its threshold to the size of the first
+        //large block freed, and from then on every decompressed delta block (256 KiB) and read buffer (4 MiB) of a tree
+        //make or a coded container's read went into a thread's heap, which kept its holes: Subnautica's tree make held
+        //3.1 GB of thread heaps (~150 of 64 MiB) beside 1 GB of main heap, verifying its tree in the converter's 8 GB
+        //scope (12-02), and was killed there.
+        mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
         CliApp::Hooks H;
         H.DataDir = [](const std::string &Override) {
             bool Portable = false;
