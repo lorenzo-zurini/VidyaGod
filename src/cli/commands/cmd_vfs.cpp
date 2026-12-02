@@ -442,7 +442,7 @@ VG_COMMANDS
                 if (!E) throw Command::BadArgs("no entry '" + N + "'");
                 if (E->symlink) if (const ZipEntry *T = ResolveZipSymlink(*Ix, *E)) E = T;
                 ZipReader R;
-                Ok(OpenZipEntry(*Ix, *E, R), "open entry");
+                Ok(OpenZipEntry(Ix, *E, R), "open entry");
                 std::string D(E->size, '\0');
                 const int Got = ReadZipEntry(R, D.data(), D.size(), 0);
                 Ok(Got, "read entry");

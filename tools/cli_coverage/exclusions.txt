@@ -224,3 +224,16 @@ MmapByteSource::describe                  # a file's recipe, reached through the
 SliceByteSource::describe                 # as MmapByteSource::describe
 ConcatByteSource::describe                # as MmapByteSource::describe
 vgdelta::DeltaByteSource::describe        # as MmapByteSource::describe: a delta view's recipe
+# ---- deep chains in bounded memory (VidyaGodFS a6dafd7): budgets set from the environment, the rest internal ----
+ZipIndexHandle::*                         # the mount's lazily built, evictable zip index: reached by every mount and read
+ZipIndexBytes                             # accounting inside the index cache (every mount)
+ZipIndexCachedBytes                       # accounting inside the index cache; a test probe (vgfs_tests)
+ZipIndexBudget                            # read from VGFS_INDEX_CACHE_MB at mount start: no command
+SetZipIndexBudget                         # a test hook / VGFS_INDEX_CACHE_MB: no command
+SetZipIndexGraceMs                        # a test hook / VGFS_INDEX_GRACE_MS: no command
+DebugZipIndexBuilds                       # a test probe: how many indexes were built (vgfs_tests)
+DebugZipIndexDrops                        # a test probe: how many indexes were dropped (vgfs_tests)
+vgdelta::DeltaByteSource::release         # gives a delta's flat map pages back after the next version is composed (every mount)
+vgdelta::HeldSegBytes                     # accounting of flat maps held in memory (every mount); a test probe
+vgdelta::SegMemoryBudget                  # read from VGFS_SEG_MEMORY_MB: no command
+vgdelta::SetSegMemoryBudget               # a test hook / VGFS_SEG_MEMORY_MB: no command
