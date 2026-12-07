@@ -203,27 +203,117 @@ struct TreeNames
     }
 };
 
-// The lower-cased paths content Seq[J] provides as the mount sees them (a FILE lands at TARGET/<name>), or nullopt =
-// everything under its TARGET (a DIR, an archive not readable here).
+// The lower-cased paths content Seq[J] provides as the mount sees them — each name through the layer's mounts (its
+// submounts: a TAKE's selections, renamed; else whole at its TARGET; a FILE at TARGET/<name>), less what the layer hides
+// (a re-provided copy's places, what a LEAVE leaves out: both where the mount puts them) — or nullopt = everything under
+// its TARGET (a DIR, an archive not readable here).
 std::optional<std::set<std::string>> Provided(const Fold::Plan &P, const LaunchTree &L, size_t J, TreeNames &Tn)
 {
     const Fold::Item &C = P.Seq[J];
     const std::string T = ToLowerAscii(C.Target);
     const std::string Pre = T.empty() ? std::string() : T + "/";
     if (C.Kind == "DIR" || C.Dir.empty()) return std::nullopt;
-    if (C.Kind == "FILE") return std::set<std::string>{ Pre + ToLowerAscii(std::filesystem::path(C.Payload).filename().string()) };
     const auto It = L.LayerOf.find(J);
+    std::vector<std::string> Hide;
+    std::vector<std::pair<std::string, std::string>> Mounts;               // (inside the layer, its place), lower-cased
+    if (It != L.LayerOf.end() && It->second < L.S.layers.size())
+    {
+        for (const auto &H : L.S.layers[It->second].hide) Hide.push_back(ToLowerAscii(H));
+        for (const auto &[Src, Dst] : L.T.mounts[It->second]) Mounts.push_back({ ToLowerAscii(Src), ToLowerAscii(Dst) });
+    }
+    const auto Shown = [&](const std::string &F) { return std::none_of(Hide.begin(), Hide.end(), [&](const std::string &H) { return F == H || F.rfind(H + "/", 0) == 0; }); };
+    std::set<std::string> Out;
+    if (C.Kind == "FILE")
+    {
+        const std::string Name = ToLowerAscii(std::filesystem::path(C.Payload).filename().string());
+        bool Placed = false;
+        for (const auto &[Src, Dst] : Mounts) if (!Src.empty()) { Placed = true; if (Shown(Dst)) Out.insert(Dst); }   // "its name:a path"
+        if (!Placed && Shown(Pre + Name)) Out.insert(Pre + Name);
+        return Out;
+    }
     const std::set<std::string> *Names = It == L.LayerOf.end() ? nullptr : Tn.LowerOf(L, It->second);
     if (!Names) return std::nullopt;
-    //what the layer hides of itself (a re-provided copy's places, what a LEAVE leaves out) it does not provide: the
-    //layers below show there, as VidyaGodFS mounts it
-    std::vector<std::string> Hide;
-    for (const auto &H : L.S.layers[It->second].hide) Hide.push_back(ToLowerAscii(H));
-    std::set<std::string> Out;
+    if (Mounts.empty()) Mounts.push_back({ std::string(), T });
     for (const auto &N : *Names)
+        for (const auto &[Src, Dst] : Mounts)
+        {
+            std::string F;
+            if (Src.empty()) F = Dst.empty() ? N : Dst + "/" + N;
+            else if (N == Src) F = Dst;
+            else if (N.rfind(Src + "/", 0) == 0) F = Dst.empty() ? N.substr(Src.size() + 1) : Dst + N.substr(Src.size());
+            else continue;
+            if (Shown(F)) Out.insert(F);
+        }
+    return Out;
+}
+
+//A NODE layer's LEAVE (gen 10's TAKE false), judged on what the node it takes holds, composed on its own (its default
+//options, and every bool option on): an entry that leaves out nothing there is a typo, the wrong case of a name that
+//is case-sensitive, the other ARCH, or a false meant for another TAKE; an entry that leaves out a place the package
+//KEEPs (a kept folder, a kept file, a KEEP entry) would hide the user's state there — refused. A file left out inside a
+//kept folder is not: the folder stays kept.
+std::vector<std::string> LeaveFaults(const Fold::Library &Lib, const std::string &Ref, const nlohmann::ordered_json &Leave, TreeNames &Tn)
+{
+    std::vector<std::string> Out;
+    if (!Lib.Find(Ref) || !Leave.is_array()) return Out;
+    std::vector<Fold::Plan> Plans;
+    Plans.push_back(Fold::Resolve(Lib, Ref));
+    Fold::Vars AllOn;
+    for (const auto &[K, D] : Plans[0].Decls.items())
+        if (D.is_object() && D.contains("UI") && D["UI"].is_object() && D["UI"].value("CONTROL", std::string()) == "bool") AllOn[K] = "1";
+    if (!AllOn.empty()) Plans.push_back(Fold::Resolve(Lib, Ref, AllOn));
+    std::vector<LaunchTree> Trees;
+    for (const Fold::Plan &P : Plans) Trees.push_back(LaunchTree::Of(P));
+    for (const auto &E : Leave)
     {
-        const std::string F = Pre + N;
-        if (std::none_of(Hide.begin(), Hide.end(), [&](const std::string &H) { return F == H || F.rfind(H + "/", 0) == 0; })) Out.insert(F);
+        if (!E.is_string()) continue;
+        const std::string A = E.get<std::string>();
+        std::string Fp = A.rfind("FILES/", 0) == 0 ? ToLowerAscii(A.substr(6)) : std::string();   // a path, lower-cased
+        while (!Fp.empty() && Fp.back() == '/') Fp.pop_back();
+        const auto UnderF = [&](std::string X) { X = ToLowerAscii(X); while (!X.empty() && X.back() == '/') X.pop_back(); return X == Fp || X.rfind(Fp + "/", 0) == 0; };
+        bool Hit = false;
+        std::string Kept;
+        for (size_t Pi = 0; Pi < Plans.size(); ++Pi)
+        {
+            const Fold::Plan &P = Plans[Pi];
+            //what the package keeps there: a kept place inside it (or the place itself), or a KEEP entry it names
+            for (const auto &[K, V] : P.Keep.items())
+            {
+                if (V.is_boolean() && !V.get<bool>()) continue;                // (a take-back keeps nothing of the user's)
+                if ((!Fp.empty() && K.rfind("FILES/", 0) == 0 && UnderF(K.substr(6))) || Fold::LeaveCovers(A, "KEEP/" + K, std::string())) Kept = K;
+            }
+            if (Hit) continue;
+            if (!Fp.empty())
+            {
+                const LaunchTree &L = Trees[Pi];
+                for (size_t J = 0; J < P.Seq.size() && !Hit; ++J)
+                {
+                    const Fold::Item &I = P.Seq[J];
+                    if (I.Kind == "EDIT") { Hit = UnderF(I.Target); continue; }
+                    if (const auto Pv = Provided(P, L, J, Tn)) { for (const auto &F : *Pv) if (UnderF(F)) { Hit = true; break; } }
+                    else Hit = I.Target.empty() || UnderF(I.Target) || Fp.rfind(ToLowerAscii(I.Target) + "/", 0) == 0;   // (its names unknown here: it may)
+                }
+                for (const auto &[K, V] : P.Keep.items()) Hit = Hit || (K.rfind("FILES/", 0) == 0 && UnderF(K.substr(6)));
+                continue;
+            }
+            for (const auto &[K, R] : P.Reg) Hit = Hit || Fold::LeaveCovers(A, "REG/" + R.Path + "#" + R.Name, R.Arch.is_string() ? R.Arch.get<std::string>() : std::string());
+            for (const auto &[K, R] : P.RegKeys) Hit = Hit || Fold::LeaveCovers(A, "REG/" + R.second, R.first.is_string() ? R.first.get<std::string>() : std::string());
+            for (const auto &[K, V] : P.Decls.items()) Hit = Hit || Fold::LeaveCovers(A, "VARS/" + K, std::string());
+            for (const auto &[K, V] : P.Env.items()) Hit = Hit || Fold::LeaveCovers(A, "ENV/" + K, std::string());
+            for (const auto &[K, V] : P.Dll.items()) Hit = Hit || Fold::LeaveCovers(A, "DLL/" + K, std::string());
+            for (const auto &[K, V] : P.Keep.items()) Hit = Hit || Fold::LeaveCovers(A, "KEEP/" + K, std::string());
+            const std::function<void(const std::string &, const nlohmann::ordered_json &)> Walk = [&](const std::string &At, const nlohmann::ordered_json &V) {
+                Hit = Hit || Fold::LeaveCovers(A, At, std::string());
+                if (V.is_object()) for (const auto &[F, X] : V.items()) Walk(At + "/" + F, X);
+            };
+            for (const auto &[K, V] : P.Exec.items()) Walk("EXEC/" + K, V);
+        }
+        if (!Kept.empty())
+            Out.push_back("TAKE leaves out '" + A + "' of node '" + Ref + "', which drops what the package KEEPs ('" + Kept + "'): the user's "
+                          "state there would be hidden — leave out the files inside a kept folder, never the kept place");
+        else if (!Hit)
+            Out.push_back("TAKE leaves out '" + A + "' of node '" + Ref + "', which holds nothing there (its default options, or every "
+                          "option on) — a typo, the other ARCH, or a name whose case counts (an option, a variable, an entry)");
     }
     return Out;
 }
@@ -563,6 +653,10 @@ void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<s
                     }
             }
         }
+        //A NODE layer's LEAVE: each entry leaves out something of the node it takes, and nothing that node KEEPs.
+        for (const auto &L : (*N.Json)["LAYERS"])
+            if (L.is_object() && L.contains("NODE") && L.contains("LEAVE") && L["NODE"].is_string())
+                for (const std::string &Why : LeaveFaults(Lib, L["NODE"].get<std::string>(), L["LEAVE"], Wk.Tree)) Res.Errors.push_back(Tag + ": " + Why);
         if ((*N.Json)["LAYERS"].empty()) Res.Warnings.push_back(Tag + ": pointless node (no layers)");
 
         //Per ROW (a variant; a runner root): resolve it — default options, and every bool option on with every

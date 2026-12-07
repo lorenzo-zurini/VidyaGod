@@ -350,6 +350,17 @@ std::string CheckLayer(const ordered_json &L)
                 const size_t Sl = S.find('/');
                 if (!Ns.count(S.substr(0, Sl)) || (Sl != std::string::npos && Sl + 1 >= S.size()))
                     return "a LEAVE entry is an address (FILES/…, REG/…, VARS[/…], ENV[/…], DLL[/…], EXEC[/…], KEEP[/…]): '" + S + "'";
+                //a path stays inside the tree it names: no empty, "." or ".." part, no leading '/' (it becomes a HIDE place)
+                if (const std::string Pth = S.rfind("FILES/", 0) == 0 ? S.substr(6) : S.rfind("KEEP/FILES/", 0) == 0 ? S.substr(11) : std::string(); !Pth.empty() || S == "KEEP/FILES/")
+                {
+                    std::string Tp = Pth; while (!Tp.empty() && Tp.back() == '/') Tp.pop_back();
+                    for (size_t Pa = 0, Pb; Pa <= Tp.size(); Pa = Pb + 1)
+                    {
+                        Pb = Tp.find('/', Pa); if (Pb == std::string::npos) Pb = Tp.size();
+                        const std::string C = Tp.substr(Pa, Pb - Pa);
+                        if (C.empty() || C == "." || C == "..") return "a LEAVE path has an empty, '.' or '..' part: '" + S + "'";
+                    }
+                }
                 if (L.contains("TAKE") && L["TAKE"].is_array())
                     for (const auto &Sel : L["TAKE"])
                     {
@@ -358,7 +369,8 @@ std::string CheckLayer(const ordered_json &L)
                         while (!B.empty() && B.back() == '/') B.pop_back();
                         if (Src.rfind("REG/", 0) == 0 && (B.rfind("REG/32/", 0) == 0 || B.rfind("REG/64/", 0) == 0)) B = "REG/" + B.substr(7);
                         const bool Reg = Src.rfind("REG/", 0) == 0;
-                        const std::string X = Reg ? LowerAscii(Src) : Src, Y = Reg ? LowerAscii(B) : B;
+                        const bool Ci = Reg || Src.rfind("FILES", 0) == 0 || Src.rfind("DLL", 0) == 0 || Src.rfind("KEEP", 0) == 0;   // (any ASCII case)
+                        const std::string X = Ci ? LowerAscii(Src) : Src, Y = Ci ? LowerAscii(B) : B;
                         if (X == Y || X.rfind(Y + (Reg ? "\\" : "/"), 0) == 0 || (Reg && X.rfind(Y + "#", 0) == 0))
                             return "TAKE selects '" + Src + "' inside what LEAVE leaves out ('" + S + "')";
                     }
@@ -853,7 +865,12 @@ struct Mount
     std::vector<std::string> Hide;
 };
 
-bool Under(const std::string &A, const std::string &Base) { return A == Base || A.rfind(Base + "/", 0) == 0; }
+//A at Base or below it, in any ASCII case (as files are matched: a LEAVE spelt "data/v.txt" leaves out "Data/v.txt")
+bool Under(const std::string &A, const std::string &Base)
+{
+    const std::string La = LowerAscii(A), Lb = LowerAscii(Base);
+    return La == Lb || La.rfind(Lb + "/", 0) == 0;
+}
 
 std::vector<Mount> ApplyTake(const std::vector<Mount> &In, const ordered_json &Take)
 {
@@ -881,12 +898,13 @@ std::vector<Mount> ApplyTake(const std::vector<Mount> &In, const ordered_json &T
             while (!Base.empty() && Base.back() == '/') Base.pop_back();
             const bool Contents = !Pair && Base.size() != S.size();
             const ordered_json One = ordered_json::array({ Sel });
-            //what the mount hides, where this selection puts it (a hidden place it does not take is not shown anyway)
+            //what the mount hides, where this selection puts it (a hidden place it does not take is not shown anyway);
+            //spelt below the selection as the selection spells it, so a hide in another case maps like the files it hides
             const auto Hides = [&](const std::string &Within) {
                 std::vector<std::string> H;
                 for (const auto &X : M.Hide)
                     if (Under(X, Within))
-                        if (auto T = Fold::TakeView(One, X)) H.push_back(*T);
+                        if (auto T = Fold::TakeView(One, Within + X.substr(Within.size()))) H.push_back(*T);
                 return H;
             };
             if (A == Base || A.rfind(Base + "/", 0) == 0)                   // the layer lies inside the selection

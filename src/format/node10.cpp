@@ -153,7 +153,17 @@ std::string CheckTake(const ordered_json &T, const std::string &Where)
                 if (R.rfind("32/", 0) != 0 && R.rfind("64/", 0) != 0) return Where + "TAKE '" + K + "': a registry address names its ARCH (REG/32/… or REG/64/…)";
             }
         }
-        if (V.is_boolean()) continue;                                      // true takes it, false leaves it out (25.2)
+        if (V.is_boolean())                                                // true takes it, false leaves it out (25.2)
+        {
+            //a false is a path as any other: it becomes a NODE layer's LEAVE and a mount's hidden place
+            if (!V.get<bool>() && S != std::string::npos && K.compare(S + 1, 6, "FILES/") == 0)
+            {
+                const std::string P = K.substr(S + 7);
+                if (const std::string Why = PathFault(P); !Why.empty()) return Where + "TAKE '" + K + "': " + Why;
+                std::string U; if (!Unescape(P, U)) return Where + "TAKE '" + K + "': a bad escape";
+            }
+            continue;
+        }
         if (V.is_array())                                                  // placed at several places: each a place, or {WHEN, AT}
         {
             if (V.size() < 2) return Where + "TAKE '" + K + "': a list of places has two or more (one is written as itself)";
@@ -233,6 +243,12 @@ std::string Served(const std::string &G9)
     return O;
 }
 
+std::string Folded(std::string S)
+{
+    for (auto &C : S) C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
+    return S;
+}
+
 //A gen 10 TAKE address strictly below another of the same node: a file in a folder, a registry key's subkey or value
 //(of either ARCH), a part of an entry ("" is the node whole: everything is below it).
 bool Below(const std::string &A, const std::string &Of)
@@ -242,13 +258,12 @@ bool Below(const std::string &A, const std::string &Of)
     if (Of.rfind("REG/", 0) == 0)
     {   //(any ARCH: a gen 9 take of a key is of every ARCH, so what is left out of one is below it)
         const auto NoArch = [](const std::string &X) { return X.size() > 7 && (X.compare(4, 3, "32/") == 0 || X.compare(4, 3, "64/") == 0) ? "REG/" + X.substr(7) : X; };
-        std::string La = NoArch(A), Lo = NoArch(Of);
+        const std::string La = Folded(NoArch(A)), Lo = Folded(NoArch(Of));
         if (La.size() <= Lo.size()) return false;
-        for (auto &C : La) C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
-        for (auto &C : Lo) C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
         return La.compare(0, Lo.size(), Lo) == 0 && (La[Lo.size()] == '\\' || La[Lo.size()] == '#');
     }
-    return A.compare(0, Of.size(), Of) == 0 && A[Of.size()] == '/';
+    if (Of.rfind("VARS", 0) == 0 || Of.rfind("ENV", 0) == 0 || Of.rfind("EXEC", 0) == 0) return A.compare(0, Of.size(), Of) == 0 && A[Of.size()] == '/';
+    return Folded(A).compare(0, Of.size(), Folded(Of)) == 0 && A[Of.size()] == '/';   // (files and DLL names: any ASCII case)
 }
 
 //A false entry's address as a NODE layer's LEAVE names it: a path unescaped, a registry address with its ARCH kept (a
@@ -490,6 +505,28 @@ std::string Check(const ordered_json &J)
                 bool Root = false;
                 if (V.is_array()) { for (const auto &E : V) Root |= AtRoot(E); } else Root = AtRoot(V);
                 if (Root) Whole.insert(K);
+            }
+        //A false leaves its address out of a broader entry of the same node in the same TAKE (a WHEN subtree's TAKE is
+        //its own); one that no broader entry covers would leave out nothing — refused, as a typo would be. A copy at a
+        //place of its own competes with nothing, so it covers no false.
+        for (const ordered_json *T : Takes)
+            for (const auto &[K, V] : T->items())
+            {
+                const size_t S = K.find('/');
+                if (V != false || S == std::string::npos) continue;
+                const std::string C = K.substr(0, S), A = K.substr(S + 1);
+                bool Covered = false;
+                for (const auto &[K2, V2] : T->items())
+                {
+                    if (V2 == false || K2 == "." || K2.substr(0, K2.find('/')) != C) continue;
+                    if (K2.find('/') != std::string::npos) { Covered = Covered || Below(A, K2.substr(S + 1)); continue; }
+                    bool Here = false;                                          // a whole take where the node's files go
+                    if (V2.is_array()) { for (const auto &E : V2) Here |= AtRoot(E); } else Here = AtRoot(V2);
+                    Covered = Covered || Here;
+                }
+                if (!Covered)
+                    return "TAKE '" + K + "': false leaves out what no broader entry of this TAKE takes (a node taken whole where its "
+                           "files go, or a folder or key above it; a WHEN subtree's TAKE is its own) — it would leave out nothing";
             }
         for (const ordered_json *T : Takes)
             for (const auto &[K, V] : T->items())

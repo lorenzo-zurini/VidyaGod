@@ -361,7 +361,7 @@ def leave_match(sel, addr, arch=""):
     """A NODE layer's LEAVE (gen 10's TAKE false, 25.2): does the entry sel leave out addr? A file or a folder
     (FILES/<path>: it and all below it), a registry key (REG/[<arch>/]<key>: it, its subkeys and its values) or value
     (REG/[<arch>/]<key>#<value>: itself alone; without an arch, every arch), an entry of a fact or a part of one, a kept
-    address (KEEP/…). The registry ignores case; anything else matches exactly, as TAKE does."""
+    address (KEEP/…). Files, the registry and DLL names ignore ASCII case; an option, a variable, an entry match exactly."""
     sel = sel.rstrip("/")
     if not sel:
         return False
@@ -384,6 +384,8 @@ def leave_match(sel, addr, arch=""):
         return not k or reg_under(k, addr[4:])
     if sel.startswith("KEEP/REG/"):
         return addr.startswith("KEEP/REG/") and reg_under(sel[9:], addr[9:])
+    if sel.startswith(("FILES", "DLL", "KEEP")):          # files and DLL names ignore ASCII case
+        sel, addr = sel.translate(_LO), addr.translate(_LO)
     return addr == sel or addr.startswith(sel + "/")
 
 
@@ -1618,10 +1620,12 @@ def fixtures():
                    "t": N([{"NODE": "base", "TAKE": [["FILES/C:/g", "FILES/D:/h"], "VARS"], "LEAVE": ["FILES/C:/g/w.txt", "VARS/o"]}]),
                    "pl": N([{"NODE": "mid", "TARGET": "FILES/inst", "LEAVE": ["FILES/C:/g/data", "KEEP/REG/HKCU\\K"]}]),
                    "two": N([{"NODE": "base", "LEAVE": ["FILES/C:/g/v.txt", "VARS/o"]}, {"NODE": "base"}]),
+                   # files and kept files in any ASCII case
+                   "cs": N([{"NODE": "base", "LEAVE": ["FILES/c:/G/V.TXT", "KEEP/files/C:/g/SAVE"]}]),
                    # two takes alike but for their LEAVE are two occurrences, never one
                    "same": N([{"NODE": "base", "TAKE": ["FILES", "VARS"], "LEAVE": ["FILES/C:/g/v.txt", "VARS/o"]},
                               {"NODE": "base", "TAKE": ["FILES", "VARS"]}])},
-         [("w", {}, []), ("t", {}, []), ("pl", {}, []), ("two", {}, []), ("same", {}, [])]),
+         [("w", {}, []), ("t", {}, []), ("pl", {}, []), ("two", {}, []), ("same", {}, []), ("cs", {}, [])]),
     ]
 
 

@@ -392,16 +392,18 @@ VG_COMMANDS
         }, {} });
 
     Command::Register({
-        "fold path", "the path rules: a guest path into a layout, back to anchors, under a TARGET, through a TAKE",
+        "fold path", "the path rules: a guest path into a layout, back to anchors, under a TARGET, through a TAKE or a LEAVE",
         "One of Fold's path rules on a string: --drives maps a guest path into a runner's layout (its DRIVES); "
         "--anchors re-spells a value a run wrote by its most specific anchor; --under places a relative path under a "
-        "NODE layer's TARGET; --take applies one TAKE to an address (nothing: not taken).",
+        "NODE layer's TARGET; --take applies one TAKE to an address (nothing: not taken); --leave says whether one entry of a "
+        "NODE layer's LEAVE (gen 10's TAKE false) leaves the address out (--arch: the registry address's bitness).",
         { Pos("path", "the path, value or address"), WithSample(Opt("drives", "{\"C:\": \"%PrefixRoot%/drive_c\", …} (JSON)", Type::Json), "{\"C:\":\"%PrefixRoot%/drive_c\"}"),
           WithSample(Opt("anchors", "{\"%ProgramFiles32%\": \"C:\\\\Program Files (x86)\", …} (JSON)", Type::Json), "{\"%ProgramFiles32%\":\"C:\\\\Program Files (x86)\"}"), Opt("under", "a TARGET prefix"),
-          WithSample(Opt("take", "a TAKE (JSON)", Type::Json), "\"FILES/a\" or [\"FILES/a\",\"FILES/z\"]") },
+          WithSample(Opt("take", "a TAKE (JSON)", Type::Json), "\"FILES/a\" or [\"FILES/a\",\"FILES/z\"]"),
+          Opt("leave", "one LEAVE entry (an address: FILES/…, REG/[<arch>/]…, VARS/…)"), Opt("arch", "32 or 64: the bitness of a registry address") },
         { "fold path 'C:/Games/x.exe' --drives '{\"C:\":\"%PrefixRoot%/drive_c\"}'", "fold path 'data/x.dat' --under 'C:/Games/AoE2'",
-          "fold path 'FILES/a/b.txt' --take '[\"FILES/a\", \"FILES/z\"]'" },
-        { "Fold::ToLayout", "Fold::ToAnchors", "Fold::PlaceUnder", "Fold::TakeView" }, Needs::Config, false,
+          "fold path 'FILES/a/b.txt' --take '[\"FILES/a\", \"FILES/z\"]'", "fold path 'FILES/%GameDir%/Data/v.txt' --leave 'FILES/%GameDir%/data'" },
+        { "Fold::ToLayout", "Fold::ToAnchors", "Fold::PlaceUnder", "Fold::TakeView", "Fold::LeaveCovers" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const std::string P = Command::Str(A, "path");
             json Out = {{"path", P}};
@@ -414,7 +416,8 @@ VG_COMMANDS
             }
             if (A.contains("under")) Out["placed"] = Fold::PlaceUnder(P, Command::Str(A, "under"));
             if (A.contains("take")) { const auto V = Fold::TakeView(JsonArg(A, "take"), P); Out["taken"] = V ? json(*V) : json(nullptr); }
-            if (Out.size() == 1) throw Command::BadArgs("give one of --drives, --anchors, --under, --take");
+            if (A.contains("leave")) Out["left_out"] = Fold::LeaveCovers(Command::Str(A, "leave"), P, A.contains("arch") ? Command::Str(A, "arch") : std::string());
+            if (Out.size() == 1) throw Command::BadArgs("give one of --drives, --anchors, --under, --take, --leave");
             return Out;
         }, {} });
 

@@ -288,10 +288,12 @@ TEST(node10_the_own_state_goes_where_the_take_puts_it)
 //most specific entry decides; MW4 Mercenaries' MekTek base takes Point Release 1 whole but its VariantsMercs.txt, which
 //lies in a kept folder where a removal would reach the user's state). Lowered: the NODE layer's LEAVE, gen 9 addresses
 //(a path unescaped, a registry address keeping its ARCH). A node taken whole at a place of its own competes with nothing
-//and leaves nothing out; a take inside a leave-out is a layer of its own; a false with nothing broader is nothing (the
-//reference resolver's reading); a false in a WHEN subtree is that subtree's alone; one after "." counts the same. Teeth:
-//refuse false again; drop LEAVE; keep the escape; give the own-place copy a LEAVE; merge the take inside a leave-out into
-//the run around it; read the falses on one side of "." only.
+//and leaves nothing out; a take inside a leave-out is a layer of its own; a false in a WHEN subtree is that subtree's
+//alone; one after "." counts the same. A false that no broader entry of its TAKE covers would leave out nothing and is
+//refused (a typo, a false in a subtree aimed at the node's main TAKE, the other ARCH); so is a false path that is not a
+//path (an escape of '/', a ".." part). Teeth: refuse false again; drop LEAVE; keep the escape; give the own-place copy a
+//LEAVE; merge the take inside a leave-out into the run around it; read the falses on one side of "." only; accept an
+//uncovered false; skip the path checks.
 TEST(node10_a_take_false_leaves_out_what_a_broader_take_brings)
 {
     std::string Err;
@@ -306,22 +308,29 @@ TEST(node10_a_take_false_leaves_out_what_a_broader_take_brings)
         "bafyX/REG/32/HKLM\\K":false,"bafyX/VARS/o":false,"bafyX/EXEC/Game/ARGS":false}})J");
     CHECK_EQ(Ls, json::parse(R"J([{"NODE":"bafyX","LEAVE":["FILES/%GameDir%/RESOURCE/V/100%%.txt","FILES/%GameDir%/d","REG/32/HKLM\\K","VARS/o","EXEC/Game/ARGS"]}])J"));
     for (const auto &L : Ls) CHECK(Layer(L).empty());
-    //a whole copy at a place of its own leaves nothing out; one taken where its files go does (under its condition)
-    Ls = Low(R"J({"TAKE":{"bafyX":"FILES/%GameDir%/_archive","bafyX/FILES/a":false}})J");
-    CHECK_EQ(Ls, json::parse(R"J([{"NODE":"bafyX","TARGET":"FILES/%GameDir%/_archive"}])J"));
+    //a whole copy at a place of its own leaves nothing out (the false is its address take's); one taken where its files
+    //go does (under its condition)
+    Ls = Low(R"J({"TAKE":{"bafyX":"FILES/%GameDir%/_archive","bafyX/FILES/a":true,"bafyX/FILES/a/b":false}})J");
+    CHECK_EQ(Ls, json::parse(R"J([{"NODE":"bafyX","TARGET":"FILES/%GameDir%/_archive"},{"NODE":"bafyX","TAKE":[["FILES/a","FILES/a"]],"LEAVE":["FILES/a/b"]}])J"));
+    CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":"FILES/%GameDir%/_archive","bafyX/FILES/a":false}})J")).empty());
     Ls = Low(R"J({"TAKE":{"bafyX":{"WHEN":"%v%==1"},"bafyX/FILES/a":false}})J");
     CHECK_EQ(Ls, json::parse(R"J([{"NODE":"bafyX","LEAVE":["FILES/a"],"WHEN":"%v%==1"}])J"));
     //by address: a false below a taken folder; a take inside it a layer of its own; a false below nothing taken is nothing
-    Ls = Low(R"J({"TAKE":{"bafyX/FILES/a":true,"bafyX/FILES/a/b":false,"bafyX/FILES/a/b/c":true,"bafyX/FILES/z":false,"bafyX/FILES/e":true}})J");
+    Ls = Low(R"J({"TAKE":{"bafyX/FILES/a":true,"bafyX/FILES/a/b":false,"bafyX/FILES/a/b/c":true,"bafyX/FILES/e":true}})J");
     CHECK_EQ(Ls, json::parse(R"J([{"NODE":"bafyX","TAKE":[["FILES/a","FILES/a"]],"LEAVE":["FILES/a/b"]},{"NODE":"bafyX","TAKE":[["FILES/a/b/c","FILES/a/b/c"]]},
         {"NODE":"bafyX","TAKE":[["FILES/e","FILES/e"]]}])J"));
     for (const auto &L : Ls) CHECK(Layer(L).empty());
-    Ls = Low(R"J({"TAKE":{"bafyX/REG/32/HKLM\\K":true,"bafyX/REG/32/HKLM\\K\\S":false,"bafyX/REG/64/HKLM\\K#v":false,"bafyX/REG/32/HKLM\\KK":false}})J");
-    CHECK_EQ(Ls, json::parse(R"J([{"NODE":"bafyX","TAKE":["REG/HKLM\\K"],"LEAVE":["REG/32/HKLM\\K\\S","REG/64/HKLM\\K#v"]}])J"));   // (a sibling key is not below)
-    CHECK_EQ(Low(R"J({"TAKE":{"bafyX/FILES/a":false,"bafyX":false}})J"), json::array());
-    CHECK_EQ(Low(R"J({"TAKE":{"bafyY":true,"bafyX/FILES/a":false}})J"), json::parse(R"J([{"NODE":"bafyY"}])J"));
+    Ls = Low(R"J({"TAKE":{"bafyX/REG/32/HKLM\\K":true,"bafyX/REG/32/HKLM\\K\\S":false,"bafyX/REG/64/HKLM\\K#v":false,"bafyX/FILES/D":true,"bafyX/FILES/d/x":false}})J");
+    CHECK_EQ(Ls, json::parse(R"J([{"NODE":"bafyX","TAKE":["REG/HKLM\\K",["FILES/D","FILES/D"]],"LEAVE":["REG/32/HKLM\\K\\S","REG/64/HKLM\\K#v","FILES/d/x"]}])J"));   // (any case, any arch)
+    //a false nothing broader in its TAKE covers: refused (and the paths it names are paths)
+    for (const char *Bad : { R"J({"TAKE":{"bafyX/FILES/a":true,"bafyX/FILES/z":false}})J", R"J({"TAKE":{"bafyX/REG/32/HKLM\\K":true,"bafyX/REG/32/HKLM\\KK":false}})J",
+                             R"J({"TAKE":{"bafyX/REG/32/HKLM\\K":true,"bafyX/REG/64/HKLM\\K":false}})J", R"J({"TAKE":{"bafyX/FILES/a":false,"bafyX":false}})J",
+                             R"J({"TAKE":{"bafyY":true,"bafyX/FILES/a":false}})J", R"J({"TAKE":{"bafyX":true},"WHEN":{"%v%==1":{"TAKE":{"bafyX/FILES/b":false}}}})J",
+                             R"J({"TAKE":{"bafyX":true,"bafyX/FILES/a%2Fb":false}})J", R"J({"TAKE":{"bafyX":true,"bafyX/FILES/a/../../etc":false}})J",
+                             R"J({"TAKE":{"bafyX/FILES/q":true,"bafyX/FILES/a%2Fb":false}})J" })
+        CHECK(!Node10::Check(json::parse(Bad)).empty());
     //a WHEN subtree's TAKE is its own; "." splits the entries, never what a false covers
-    Ls = Low(R"J({"TAKE":{"bafyX":true},"WHEN":{"%v%==1":{"TAKE":{"bafyY":true,"bafyY/FILES/a":false,"bafyX/FILES/b":false}}}})J");
+    Ls = Low(R"J({"TAKE":{"bafyX":true},"WHEN":{"%v%==1":{"TAKE":{"bafyY":true,"bafyY/FILES/a":false}}}})J");
     CHECK_EQ(Ls, json::parse(R"J([{"NODE":"bafyX"},{"NODE":"bafyY","LEAVE":["FILES/a"],"WHEN":"%v%==1"}])J"));
     Ls = Low(R"J({"TAKE":{".":true,"bafyX":true,"bafyX/FILES/a":false},"FILES":{"x":[1,"bafyF"]}})J");
     CHECK_EQ(Ls.size(), (size_t)2);
@@ -336,6 +345,8 @@ TEST(node10_a_take_false_leaves_out_what_a_broader_take_brings)
     CHECK(!Layer(json::parse(R"J({"NODE":"bafyX","TAKE":[["FILES/a/b/c","FILES/q"]],"LEAVE":["FILES/a/b"]})J")).empty());
     CHECK(!Layer(json::parse(R"J({"NODE":"bafyX","TAKE":["REG/HKLM\\K\\S"],"LEAVE":["REG/64/hklm\\k"]})J")).empty());
     CHECK(!Layer(json::parse(R"J({"ZIP":"a.zip","LEAVE":["FILES/a"]})J")).empty());
+    CHECK(!Layer(json::parse(R"J({"NODE":"bafyX","LEAVE":["FILES/a/../../etc"]})J")).empty());
+    CHECK(!Layer(json::parse(R"J({"NODE":"bafyX","TAKE":[["FILES/A/b","FILES/q"]],"LEAVE":["FILES/a"]})J")).empty());   // (any case)
     CHECK(Layer(json::parse(R"J({"NODE":"bafyX","LEAVE":["VARS","KEEP/REG/HKCU\\K#v"]})J")).empty());
 }
 
@@ -452,35 +463,78 @@ TEST(node10_a_left_out_address_is_out_of_the_fold_and_hidden_in_the_mount)
     for (const auto &I : P3.Seq) CHECK(!(I.Kind == "EDIT" && I.Target.find("V.txt") != std::string::npos));
 }
 
-//The validator reads a launch as the mount makes it: a layer does not provide what it hides. An end's own edit of a
-//file, then a node taken after it whole but that file: the edit is not beneath anything (it is the only writer of that
-//file); the same end without the false is refused for it. Teeth: let a hidden file count as provided.
-TEST(node10_validate_reads_a_left_out_file_as_not_provided)
+//Files and DLL names are matched in any ASCII case, as the file system, the validator and the reference resolver match
+//them (VidyaGodFS's hide too): a false spelt "data/v.txt" leaves out "Data/v.txt" with its edit and its KEEP, and
+//"DLL/d3d9" the override "D3D9"; through a TAKE, the hide is spelt as the take spells the folder. Teeth: match a FILES
+//or DLL leave-out exactly (the edit and the KEEP stay, the DLL stays); map a hide spelt in another case through a take.
+TEST(node10_a_take_false_matches_file_and_dll_names_in_any_case)
+{
+    Lib10 L("leavecase");
+    const std::string Base = L.Add("Base", json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/Data/v.txt":[1,"bafyV"],"%GameDir%/Data/v.txt#TEXT":{"MODE":"Overwrite","VALUE":"k=1"},
+        "%GameDir%/Data/w.txt":[1,"bafyW"],"%GameDir%/a.exe":[1,"bafyA"]},"DLL":{"D3D9":"native"},"KEEP":{"FILES/%GameDir%/Data/v.txt":true}})J"));
+    const std::string End = L.Add("End", { {"LABEL", "End"}, {"TAKE", { {Base, true}, {Base + "/FILES/%GameDir%/data/v.txt", false}, {Base + "/DLL/d3d9", false} }} });
+    const Fold::Plan P = Fold::Resolve(L.Lib, End);
+    for (const auto &I : P.Seq) CHECK(I.Kind != "EDIT");
+    CHECK(P.Keep.empty());
+    CHECK(P.Dll.empty());
+    const auto Ops = NodeLower::ContentOps(P);
+    const json *B = OpOf(Ops, P, Base);
+    CHECK(B && (*B)["HIDE"] == json::parse(R"J(["%GameDir%/data/v.txt"])J"));
+    const std::string Part = L.Add("Part", { {"LABEL", "Part"}, {"TAKE", { {Base + "/FILES/%GameDir%/Data", "FILES/%GameDir%/dd"}, {Base + "/FILES/%GameDir%/data/v.txt", false} }} });
+    const Fold::Plan P2 = Fold::Resolve(L.Lib, Part);
+    const auto Ops2 = NodeLower::ContentOps(P2);
+    const json *B2 = OpOf(Ops2, P2, Base);
+    CHECK(B2 && (*B2)["HIDE"] == json::parse(R"J(["%GameDir%/dd/v.txt"])J"));
+    for (const auto &I : P2.Seq) CHECK(I.Kind != "EDIT");
+}
+
+//The validator reads a launch as the mount makes it, and judges each leave-out on the node it takes.
+// * A layer does not provide what it hides, and provides its files where its mounts put them: an end's own edit of a
+//   file, then a node taken after it whole but that file, is not beneath anything; the same end without the false is
+//   refused for it — through a TAKE that renames the folder too.
+// * A false that leaves out nothing there (a typo; an option's name in the wrong case) is refused; so is one that
+//   leaves out a place the package KEEPs (a kept folder); a file left out inside a kept folder is not (MW4 Mercenaries).
+//Teeth: let a hidden file count as provided; read names under the layer's own target, not its mounts; accept an entry
+//that matches nothing; accept leaving out a kept folder; refuse a file inside a kept folder.
+TEST(node10_validate_reads_a_left_out_file_as_the_mount_does)
 {
     const fs::path D = Fresh("leaveval");
-    const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/f.txt":[1,"bafyF"],"%GameDir%/g.txt":[1,"bafyG"]}})J");
+    const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/f.txt":[1,"bafyF"],"%GameDir%/g.txt":[1,"bafyG"],"%GameDir%/Saves/s.sav":[1,"bafyS"],
+        "%GameDir%/d/x.txt":[1,"bafyX"],"%GameDir%/d/y.txt":[1,"bafyY"]},"VARS":{"o":{"DEFAULT":"1"}},"KEEP":{"FILES/%GameDir%/Saves/":true}})J");
     const std::string BaseCid = CidOf(Write(D / "Base.json", Base));
-    const auto End = [&](bool Leave) {
-        json T = { {".", true}, {BaseCid, true} };
-        if (Leave) T[BaseCid + "/FILES/%GameDir%/f.txt"] = false;
-        return json{ {"LABEL", Leave ? "Left" : "Whole"}, {"VARIANT", "1"}, {"TAKE", T},
-                     {"FILES", { {"%GameDir%/f.txt#TEXT", { {"MODE", "Overwrite"}, {"VALUE", "x"} }} }},
-                     {"EXEC", { {Leave ? "Left v1" : "Whole v1", { {"HOST", "win32"}, {"EXE", "%GameDir%/g.txt"} }} }} };
+    std::map<std::string, std::string> Cids;
+    const auto End = [&](const std::string &Name, json Take, const std::string &Edit) {
+        json N = { {"LABEL", Name}, {"VARIANT", "1"}, {"TAKE", std::move(Take)} };
+        if (!Edit.empty()) N["FILES"] = { {Edit + "#TEXT", { {"MODE", "Overwrite"}, {"VALUE", "x"} }} };
+        N["EXEC"] = { {Name + " v1", { {"HOST", "win32"}, {"EXE", "%GameDir%/g.txt"} }} };
+        Cids[Name] = CidOf(Write(D / (Name + ".json"), N));
     };
-    Write(D / "Left.json", End(true));
-    Write(D / "Whole.json", End(false));
+    const auto T = [&](std::initializer_list<std::pair<std::string, json>> E) { json J = json::object(); for (const auto &[K, V] : E) J[K] = V; return J; };
+    End("Left", T({ {".", true}, {BaseCid, true}, {BaseCid + "/FILES/%GameDir%/f.txt", false} }), "%GameDir%/f.txt");
+    End("Whole", T({ {".", true}, {BaseCid, true} }), "%GameDir%/f.txt");
+    End("Moved", T({ {".", true}, {BaseCid + "/FILES/%GameDir%/d", "FILES/%GameDir%/dd"} }), "%GameDir%/dd/x.txt");
+    End("MovedLeft", T({ {".", true}, {BaseCid + "/FILES/%GameDir%/d", "FILES/%GameDir%/dd"}, {BaseCid + "/FILES/%GameDir%/d/x.txt", false} }), "%GameDir%/dd/x.txt");
+    End("Typo", T({ {BaseCid, true}, {BaseCid + "/FILES/%GameDir%/nothere.txt", false} }), "");
+    End("Option", T({ {BaseCid, true}, {BaseCid + "/VARS/O", false} }), "");
+    End("Kept", T({ {BaseCid, true}, {BaseCid + "/FILES/%GameDir%/saves", false} }), "");
+    End("InKept", T({ {BaseCid, true}, {BaseCid + "/FILES/%GameDir%/Saves/s.sav", false}, {BaseCid + "/VARS/o", false} }), "");
     NodeIndex Idx;
     ManifestModel::ScanBundleNodes(D, Idx);
     ManifestModel::DeriveFacts(Idx);
     std::vector<std::string> E, W;
     Validate::Nodes(Idx, E, W);
-    const auto Covered = [&](const std::string &Label) {
-        for (const auto &X : E) if (X.find("lies beneath") != std::string::npos && X.find(Label) != std::string::npos) return true;
+    const auto Has = [&](const std::string &Name, const std::string &What) {
+        for (const auto &X : E) if (X.find("'" + Cids[Name] + "'") != std::string::npos && X.find(What) != std::string::npos) return true;
         return false;
     };
-    int N = 0;
-    for (const auto &X : E) if (X.find("lies beneath") != std::string::npos) ++N;
-    CHECK_EQ(N, 1);
-    CHECK(Covered("Whole") || Covered(CidOf(End(false).dump())));
+    CHECK(!Has("Left", "lies beneath"));
+    CHECK(Has("Whole", "lies beneath"));
+    CHECK(Has("Moved", "lies beneath"));
+    CHECK(!Has("MovedLeft", "lies beneath"));
+    CHECK(Has("Typo", "holds nothing there"));
+    CHECK(Has("Option", "holds nothing there"));
+    CHECK(Has("Kept", "KEEPs"));
+    CHECK(!Has("InKept", "KEEPs") && !Has("InKept", "holds nothing"));
+    for (const char *N : { "Left", "MovedLeft" }) CHECK(!Has(N, "holds nothing") && !Has(N, "KEEPs"));
     fs::remove_all(D);
 }

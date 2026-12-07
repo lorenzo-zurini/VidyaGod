@@ -115,6 +115,9 @@ std::string ToAnchors(const std::string &Value, const std::map<std::string, std:
 
 //A relative path placed under a NODE layer's TARGET (anchored paths — a drive, a %Anchor% — stay where they are).
 std::string PlaceUnder(const std::string &Path, const std::string &Prefix);
+//Does one entry of a NODE layer's LEAVE (gen 10's TAKE false) leave out Addr (in the taken node's coordinates)? Arch:
+//the bitness a registry address is written for ("" = any).
+bool LeaveCovers(const std::string &Entry, const std::string &Addr, const std::string &Arch);
 //What one TAKE keeps of an address, left-stripped and renamed; nullopt = not taken.
 std::optional<std::string> TakeView(const json &Take, const std::string &Addr);
 //A FILES address of an occurrence through its whole view (Item::View: each step's LEAVE and TAKE, then its placement):

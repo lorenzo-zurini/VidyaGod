@@ -163,7 +163,8 @@ std::optional<std::string> Taken(const json &Take, const std::string &Addr)
 //it), a registry key (REG/[<arch>/]<key>: the key, its subkeys and its values; REG/[<arch>/]<key>#<value>: that value
 //alone; without an arch, every arch), an entry of a fact (VARS/<name>, ENV/<name>, DLL/<name>, EXEC/<label>[/<field>…])
 //or a kept address (KEEP/<address>). Arch: the bitness a registry address is written for ("" when there is none: any).
-//The registry ignores case; every other address matches as TAKE matches it, exactly.
+//Files, the registry and DLL names ignore ASCII case, as the file system, the validator and the reference resolver do
+//(a hide in VidyaGodFS is matched without case too); an option, a variable and an entry are their names exactly.
 bool LeaveMatch(std::string Sel, const std::string &Addr, const std::string &Arch)
 {
     while (!Sel.empty() && Sel.back() == '/') Sel.pop_back();
@@ -188,7 +189,9 @@ bool LeaveMatch(std::string Sel, const std::string &Addr, const std::string &Arc
     }
     if (Sel.compare(0, 9, "KEEP/REG/") == 0)
         return Addr.compare(0, 9, "KEEP/REG/") == 0 && RegUnder(Sel.substr(9), Addr.substr(9));
-    return Addr == Sel || Addr.compare(0, Sel.size() + 1, Sel + "/") == 0;
+    const bool Ci = Sel.compare(0, 5, "FILES") == 0 || Sel.compare(0, 3, "DLL") == 0 || Sel.compare(0, 4, "KEEP") == 0;
+    const std::string S = Ci ? Lower(Sel) : Sel, A = Ci ? Lower(Addr) : Addr;
+    return A == S || A.compare(0, S.size() + 1, S + "/") == 0;
 }
 
 bool LeaveHas(const json &Leave, const std::string &Addr, const std::string &Arch)
@@ -776,6 +779,7 @@ void Phase1Walk(const Library &Lib, const std::string &Cid, const View &V, std::
 
 std::string PlaceUnder(const std::string &Path, const std::string &Prefix) { return Place(Path, Prefix); }
 std::optional<std::string> TakeView(const json &Take, const std::string &Addr) { return Taken(Take, Addr); }
+bool LeaveCovers(const std::string &Entry, const std::string &Addr, const std::string &Arch) { return LeaveMatch(Entry, Addr, Arch); }
 
 std::optional<std::string> ThroughView(const json &View, std::string Addr)
 {
