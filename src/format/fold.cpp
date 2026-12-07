@@ -384,6 +384,13 @@ public:
     Composer(const Library &L, const Vars &Wv, bool ExecOnly, const std::set<std::string> *Members, const std::set<std::string> *Selected)
         : Lib(L), Wv(Wv), ExecOnly(ExecOnly), Members(Members), Selected(Selected) {}
 
+    //A layer WHEN, read against the variables (and recorded: the variables it names are what phase 1's fixpoint compares)
+    bool Holds(const json &Expr, const VarSubst::Presence &Pres)
+    {
+        if (Expr.is_string()) WhensRead.insert(Expr.get<std::string>());
+        return When(Expr, Wv, Pres);
+    }
+
     //A WHEN naming a node CID reads the FINAL composition (phase 0's members) or a part selected for the launch.
     bool Present(const std::string &Cid) const { return (Members && Members->count(Cid)) || (Selected && Selected->count(Cid)); }
 
@@ -587,7 +594,7 @@ public:
         const VarSubst::Presence Pres = [this](const std::string &C) { return Present(C); };
         //A part whose INTO does not hold here is not applied at all, not partly, and is not in the composition.
         for (const json *In : IntoLayers(Layers))
-            if (In->contains("WHEN") && !When((*In)["WHEN"], Wv, Pres)) { Events.push_back({ "into-off", Cid }); Memo[Key] = {}; return {}; }
+            if (In->contains("WHEN") && !Holds((*In)["WHEN"], Pres)) { Events.push_back({ "into-off", Cid }); Memo[Key] = {}; return {}; }
         //A part's FOOTPRINT (23 §23.4): its INTO layers' TAKEs place its files, in layer order (the first innermost).
         {
             const auto Ins = IntoLayers(Layers);
@@ -602,7 +609,7 @@ public:
         for (int I = 0; I < static_cast<int>(Layers.size()); ++I)
         {
             const json &L = Layers[I];
-            if (L.contains("WHEN") && !When(L["WHEN"], Wv, Pres)) continue;
+            if (L.contains("WHEN") && !Holds(L["WHEN"], Pres)) continue;
             const std::string T = TypeOf(L);
             if (T.empty()) { Error = "node " + Cid + " layer " + std::to_string(I) + " has no single type key"; continue; }
             if (T == "NODE")
@@ -626,7 +633,7 @@ public:
                 IntoChecks.push_back({ Cid, &L["INTO"] });
                 if (!ExecOnly) Res = Combine(std::move(Res), { Slot{ T, &L, I, Key, Cid, E->Dir, Prefix, Through, Depth, {}, {} } }, Key, true);
             }
-            else if (!ExecOnly || T == "EXEC")
+            else if (!ExecOnly || T == "EXEC" || T == "VARS")          // (the declarations: what the layer WHENs read, settled)
                 Res = Combine(std::move(Res), { Slot{ T, &L, I, Key, Cid, E->Dir, Prefix, Through, Depth, {}, {} } }, Key, true);
         }
         Memo[Key] = Res;
@@ -646,6 +653,7 @@ public:
     std::vector<std::pair<std::string, std::string>> Order;                  // (occurrence key, cid), first composition order
     std::vector<std::pair<std::string, const json *>> IntoChecks;            // (part, its INTO members)
     std::vector<std::pair<std::string, std::string>> Events;
+    std::set<std::string> WhensRead;                                         // every layer WHEN evaluated
     std::string Error;
 
 private:
@@ -942,6 +950,39 @@ std::string ToAnchors(const std::string &Value, const std::map<std::string, std:
     return Out;
 }
 
+namespace {
+//The variables a condition names (%name% or %name:format%).
+std::set<std::string> VarsNamed(const std::string &E)
+{
+    std::set<std::string> Out;
+    for (size_t A = E.find('%'); A != std::string::npos; )
+    {
+        const size_t B = E.find('%', A + 1);
+        if (B == std::string::npos) break;
+        if (B == A + 1) { A = B; continue; }                          // "%%": the second '%' may open a name
+        const std::string T = E.substr(A + 1, B - A - 1);
+        Out.insert(T.substr(0, T.find(':')));
+        A = E.find('%', B + 1);
+    }
+    return Out;
+}
+
+//The declarations a composition folds to (the fold's VARS, as ResolveImpl's fold writes P.Decls).
+json DeclsOf(const std::vector<Slot> &Res)
+{
+    json D = json::object();
+    for (const Slot &S : Res)
+    {
+        if (S.Kind != "VARS" || !(*S.Layer)["VARS"].is_object()) continue;
+        const std::set<std::string> Exc(S.Exc.begin(), S.Exc.end());
+        for (const auto &[N, X] : (*S.Layer)["VARS"].items())
+            if (!Exc.count("VARS/" + N))
+                if (const auto A = MapFact(S.Through, "VARS/" + N)) Put(D, A->substr(A->find('/') + 1), X);
+    }
+    return D;
+}
+} // namespace
+
 static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars &Instance, const Vars &Builtins,
                         const std::vector<std::string> &Grafts, bool ExecOnly, const std::vector<std::string> *Selection = nullptr)
 {
@@ -955,7 +996,6 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
     for (const auto &G : Grafts) Phase1Walk(Lib, G, nullptr, Seen, Decls1);
     Vars Wv = Builtins;
     for (const auto &[K, V] : ResolveVars(Decls1, Builtins, Instance)) Wv[K] = V;
-    P.WhenVars = Wv;
     // phase 0 + composition: a WHEN naming a node CID reads the FINAL composition — composed again until its members
     // are stable; members that come back are conditions contradicting each other (refused)
     const std::vector<std::string> &Sel = Selection ? *Selection : Grafts;
@@ -965,30 +1005,60 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
     std::unique_ptr<Composer> X;
     std::vector<Slot> Res;
     constexpr int MembershipRounds = 64;   // the fixpoint's bound (12 §12.1): beyond it, refused (resolve.py MEMBERSHIP_ROUNDS)
-    bool Settled = false;
-    for (int Round = 0; Round < MembershipRounds; ++Round)
+    //The variables a layer WHEN reads are the FINAL ones: those the composed declarations resolve to, every applied
+    //part's included, gated or not (HoMM3's HD Mod graft turns off its end's own ddraw redirect, on Complete only).
+    //Phase 1's are the first guess; composed with them, the declarations folded give the final values; while a
+    //variable a layer WHEN read has another value there, it is composed again with those. Values that never settle (a
+    //declaration that is on only while its own condition is off) are refused, naming the variables.
+    std::vector<Vars> VarsBefore;
+    for (int VarRound = 0;; ++VarRound)
     {
-        X = std::make_unique<Composer>(Lib, Wv, ExecOnly, &Members, &Selected);
-        Res = X->Compose(Root, nullptr, std::string());
-        //Parts follow the end, each after what it goes into (ApplyGrafts' order: a part after its target, siblings by CID).
-        for (const auto &G : Grafts) Res = X->Combine(std::move(Res), X->Compose(G, nullptr, std::string()), OccKey(G, nullptr, std::string()), true);
-        std::set<std::string> Got;
-        for (const auto &[C, N] : X->Count) Got.insert(C);
-        if (Got == Members) { Settled = true; break; }
-        if (std::find(Before.begin(), Before.end(), Got) != Before.end())
+        Members.clear(); Before.clear();
+        bool Settled = false;
+        for (int Round = 0; Round < MembershipRounds; ++Round)
         {
-            std::string Diff;
-            std::vector<std::string> Sym;
-            std::set_symmetric_difference(Got.begin(), Got.end(), Members.begin(), Members.end(), std::back_inserter(Sym));
-            for (const auto &C : Sym) Diff += (Diff.empty() ? "" : ", ") + C;
-            P.Error = "the conditions naming nodes contradict each other: " + Diff;
-            Settled = true;
+            X = std::make_unique<Composer>(Lib, Wv, ExecOnly, &Members, &Selected);
+            Res = X->Compose(Root, nullptr, std::string());
+            //Parts follow the end, each after what it goes into (ApplyGrafts' order: a part after its target, siblings by CID).
+            for (const auto &G : Grafts) Res = X->Combine(std::move(Res), X->Compose(G, nullptr, std::string()), OccKey(G, nullptr, std::string()), true);
+            std::set<std::string> Got;
+            for (const auto &[C, N] : X->Count) Got.insert(C);
+            if (Got == Members) { Settled = true; break; }
+            if (std::find(Before.begin(), Before.end(), Got) != Before.end())
+            {
+                std::string Diff;
+                std::vector<std::string> Sym;
+                std::set_symmetric_difference(Got.begin(), Got.end(), Members.begin(), Members.end(), std::back_inserter(Sym));
+                for (const auto &C : Sym) Diff += (Diff.empty() ? "" : ", ") + C;
+                P.Error = "the conditions naming nodes contradict each other: " + Diff;
+                Settled = true;
+                break;
+            }
+            Before.push_back(Members);
+            Members = std::move(Got);
+        }
+        if (!Settled) P.Error = "the conditions naming nodes did not settle in " + std::to_string(MembershipRounds) + " rounds";
+        if (!P.Error.empty()) break;
+        Vars Final = Builtins;
+        for (const auto &[K, V] : ResolveVars(DeclsOf(Res), Builtins, Instance)) Final[K] = V;
+        std::set<std::string> Read;
+        for (const std::string &E : X->WhensRead) for (const std::string &N : VarsNamed(E)) Read.insert(N);
+        std::string Moved;
+        for (const std::string &N : Read)
+        {
+            const auto A = Wv.find(N), B = Final.find(N);
+            if ((A == Wv.end()) != (B == Final.end()) || (A != Wv.end() && A->second != B->second)) Moved += (Moved.empty() ? "" : ", ") + N;
+        }
+        if (Moved.empty()) break;
+        if (std::find(VarsBefore.begin(), VarsBefore.end(), Final) != VarsBefore.end() || VarRound + 1 >= MembershipRounds)
+        {
+            P.Error = "the variables layer conditions read never settle (a declaration on only while its own condition is off): " + Moved;
             break;
         }
-        Before.push_back(Members);
-        Members = std::move(Got);
+        VarsBefore.push_back(Wv);
+        Wv = std::move(Final);
     }
-    if (!Settled) P.Error = "the conditions naming nodes did not settle in " + std::to_string(MembershipRounds) + " rounds";
+    P.WhenVars = Wv;
     P.Parts = Grafts;
     if (P.Error.empty()) P.Error = X->Error;
     for (const auto &[Part, In] : X->IntoChecks)                           // INTO judged on the final composition

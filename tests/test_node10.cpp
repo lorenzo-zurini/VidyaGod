@@ -542,3 +542,35 @@ TEST(node10_validate_reads_a_left_out_file_as_the_mount_does)
     for (const char *N : { "Left", "MovedLeft", "Lang" }) CHECK(!Has(N, "holds nothing") && !Has(N, "KEEPs"));   // (Lang: behind an enum choice)
     fs::remove_all(D);
 }
+
+//A layer WHEN reads the FINAL variables, after every applied part's declarations, gated ones included (HoMM3: the HD Mod
+//graft sets the end's h3_ddraw_redirect to 0 on Complete only, and the end's own BinaryPatch of Heroes3.exe under
+//"%h3_ddraw_redirect%==1" stayed, read with the end's default). Without the graft, or on another game, the patch is
+//there; the EXEC-only resolve gates entries alike; a declaration a TAKE leaves out stays out; a declaration on only
+//while its own condition is off never settles and is refused. Teeth: read only phase 1's ungated declarations; compare
+//no variable; never refuse the loop; leave the declarations out of the EXEC-only resolve; fold them past their view.
+TEST(node10_a_layer_when_reads_the_final_variables_a_graft_sets)
+{
+    Lib10 L("whenfinal");
+    const std::string End = L.Add("End", json::parse(R"J({"LABEL":"End","VARIANT":"English","FILES":{"%GameDir%/Heroes3.exe":[4,"bafyH"]},
+        "VARS":{"h3_ddraw_redirect":{"DEFAULT":"1"},"h3_game":{"DEFAULT":"complete"}},
+        "EXEC":{"End v1":{"HOST":"win32","EXE":"%GameDir%/Heroes3.exe"}},
+        "WHEN":{"%h3_ddraw_redirect%==1":{"FILES":{"%GameDir%/Heroes3.exe#BYTES:0x10":{"MODE":"Replace","OFFSET":"0x10","EXPECT":"00","REPLACE":"01"}},
+                                           "EXEC":{"Redirect check":{"HOST":"win32","EXE":"%GameDir%/Heroes3.exe"}}}}})J"));
+    const std::string Hd = L.Add("HD", { {"LABEL", "HD"}, {"INTO", json::array({ End })},
+        {"WHEN", { {"%h3_game%==complete", { {"VARS", { {"h3_ddraw_redirect", { {"DEFAULT", "0"} }} }} }} }} });
+    const auto Patched = [](const Fold::Plan &P) { for (const auto &I : P.Seq) if (I.Kind == "EDIT" && I.Target == "%GameDir%/Heroes3.exe") return true; return false; };
+    const Fold::Plan With = Fold::Resolve(L.Lib, End, {}, {}, { Hd });
+    CHECK(With.Error.empty());
+    CHECK(!Patched(With));
+    CHECK_EQ(With.WhenVars.count("h3_ddraw_redirect") ? With.WhenVars.at("h3_ddraw_redirect") : std::string(), std::string("0"));
+    CHECK(Patched(Fold::Resolve(L.Lib, End)));
+    CHECK(Patched(Fold::Resolve(L.Lib, End, { {"h3_game", "sod"} }, {}, { Hd })));
+    //the entries are gated alike (the EXEC-only resolve composes the declarations too)
+    CHECK(Fold::ResolveEntries(L.Lib, End).Exec.contains("Redirect check"));
+    //a declaration a TAKE leaves out is out of the final variables too: the patch's condition does not hold
+    const std::string Bare = L.Add("Bare", { {"LABEL", "Bare"}, {"VARIANT", "Bare"}, {"TAKE", { {End, true}, {End + "/VARS/h3_ddraw_redirect", false} }} });
+    CHECK(!Patched(Fold::Resolve(L.Lib, Bare)));
+    const std::string Osc = L.Add("Osc", json::parse(R"J({"LABEL":"Osc","VARIANT":"1","VARS":{"a":{"DEFAULT":"1"}},"WHEN":{"%a%==1":{"VARS":{"a":{"DEFAULT":"0"}}}}})J"));
+    CHECK(Fold::Resolve(L.Lib, Osc).Error.find("never settle") != std::string::npos);
+}

@@ -490,25 +490,42 @@ class Resolver:
         already in the composition), and the facts fold over the result."""
         instance, builtins = dict(instance or {}), dict(builtins or {})
         wv = dict(builtins); wv.update(self.phase1(root, builtins, instance, grafts))
-        self.wv = wv
         self.selected = set(selection if selection is not None else grafts)
-        members, seen = frozenset(), []
-        for _ in range(MEMBERSHIP_ROUNDS):
-            self._members = members
-            self.events, self.order, self.count, self.memo, self._into_checks = [], [], {}, {}, []
-            self.error = ""
-            res = self._compose(root, None, "", ())
-            for g in grafts:                               # parts after the end, each after what it goes into
-                res = self._combine(res, self._compose(g, None, "", ()), self._occ(g, None, ""), True)
-            got = frozenset(self.count)
-            if got == members:
+        # The variables a layer WHEN reads are the FINAL ones (the composed declarations resolved, every applied part's
+        # included, gated or not): phase 1's are the first guess; composed again while a variable a layer WHEN read
+        # resolves to another value; values that never settle are refused (fold.cpp ResolveImpl).
+        vars_before, var_round = [], 0
+        while True:
+            self.wv = wv
+            members, seen = frozenset(), []
+            for _ in range(MEMBERSHIP_ROUNDS):
+                self._members = members
+                self.events, self.order, self.count, self.memo, self._into_checks = [], [], {}, {}, []
+                self.error = ""
+                self._whens = set()
+                res = self._compose(root, None, "", ())
+                for g in grafts:                               # parts after the end, each after what it goes into
+                    res = self._combine(res, self._compose(g, None, "", ()), self._occ(g, None, ""), True)
+                got = frozenset(self.count)
+                if got == members:
+                    break
+                if got in seen:
+                    self.error = "the conditions naming nodes contradict each other: " + ", ".join(sorted(got ^ members))
+                    break
+                seen.append(members); members = got
+            else:
+                self.error = f"the conditions naming nodes did not settle in {MEMBERSHIP_ROUNDS} rounds"
+            if self.error:
                 break
-            if got in seen:
-                self.error = "the conditions naming nodes contradict each other: " + ", ".join(sorted(got ^ members))
+            final = dict(builtins); final.update(resolve_vars(self._decls_of(res), builtins, instance))
+            read = sorted({m.split(":", 1)[0] for e in self._whens for m in re.findall(r"%([^%]+)%", e)})
+            moved = [n for n in read if (n in wv) != (n in final) or wv.get(n) != final.get(n)]
+            if not moved:
                 break
-            seen.append(members); members = got
-        else:
-            self.error = f"the conditions naming nodes did not settle in {MEMBERSHIP_ROUNDS} rounds"
+            if final in vars_before or var_round + 1 >= MEMBERSHIP_ROUNDS:
+                self.error = "the variables layer conditions read never settle (a declaration on only while its own condition is off): " + ", ".join(moved)
+                break
+            vars_before.append(wv); wv = final; var_round += 1
         self.slots = res
         for cid, node_layers in self._into_checks:            # INTO judged on the final composition
             if not any(m in self.count or m in self.selected for m in node_layers):
@@ -516,6 +533,29 @@ class Resolver:
         plan = self._fold(instance, builtins)
         plan["parts"] = list(grafts)
         return plan
+
+    def _holds(self, expr):
+        """A layer WHEN, read against the variables (and recorded: the variables it names are what the fixpoint compares)."""
+        if isinstance(expr, str):
+            self._whens.add(expr)
+        return when(expr, self.wv, self._present)
+
+    def _decls_of(self, res):
+        """The declarations a composition folds to (as _fold folds VARS)."""
+        decls = {}
+        for x in res:
+            if x["kind"] != "VARS":
+                continue
+            exc = set(x.get("exc", ()))
+            for n, d in x["layer"]["VARS"].items():
+                if "VARS/" + n in exc:
+                    continue
+                a = self._map_fact(x["view"], "VARS/" + n)
+                if a is None:
+                    continue
+                n = a.split("/", 1)[1]
+                decls.pop(n, None); decls[n] = d
+        return decls
 
     def _present(self, cid):
         return cid in self._members or cid in self.selected
@@ -672,7 +712,7 @@ class Resolver:
             self.events.append(("missing", cid)); return []
         node, bdir = self.nodes[cid]
         Ls = node["LAYERS"]
-        if any("WHEN" in L and not when(L["WHEN"], self.wv, self._present) for L in into_layers(Ls)):
+        if any("WHEN" in L and not self._holds(L["WHEN"]) for L in into_layers(Ls)):
             self.events.append(("into-off", cid)); self.memo[occ] = []; return []
         for L in reversed(into_layers(Ls)):
             if "TAKE" in L:
@@ -682,7 +722,7 @@ class Resolver:
         self.count[cid] = self.count.get(cid, 0) + 1
         res = []
         for i, L in enumerate(Ls):
-            if "WHEN" in L and not when(L["WHEN"], self.wv, self._present):
+            if "WHEN" in L and not self._holds(L["WHEN"]):
                 continue
             t = type_of(L)
             if t == "NODE":
@@ -1626,6 +1666,14 @@ def fixtures():
                    "same": N([{"NODE": "base", "TAKE": ["FILES", "VARS"], "LEAVE": ["FILES/C:/g/v.txt", "VARS/o"]},
                               {"NODE": "base", "TAKE": ["FILES", "VARS"]}])},
          [("w", {}, []), ("t", {}, []), ("pl", {}, []), ("two", {}, []), ("same", {}, []), ("cs", {}, [])]),
+        # a layer WHEN reads the FINAL variables: a part's gated declaration turns off its end's own edit (HoMM3's HD Mod
+        # and the ddraw redirect, on Complete only); off on another game; one that never settles is refused
+        ("when-final", {"e": N([{"VARS": {"r": {"DEFAULT": "1"}, "g": {"DEFAULT": "complete"}}},
+                                {"EDIT": [{"MODE": "Replace", "OFFSET": "0x10", "EXPECT": "00", "REPLACE": "01"}], "TARGET": "FILES/C:/g/x.exe", "WHEN": "%r%==1"},
+                                {"DLL": {"ddraw": "n"}, "WHEN": "%r%==1"}], VARIANT="1"),
+                        "hd": N([{"INTO": ["e"]}, {"VARS": {"r": {"DEFAULT": "0"}}, "WHEN": "%g%==complete"}]),
+                        "osc": N([{"VARS": {"a": {"DEFAULT": "1"}}}, {"VARS": {"a": {"DEFAULT": "0"}}, "WHEN": "%a%==1"}], VARIANT="1")},
+         [("e", {}, ["hd"]), ("e", {}, []), ("e", {"g": "sod"}, ["hd"]), ("osc", {}, [])]),
     ]
 
 
