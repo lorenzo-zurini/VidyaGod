@@ -466,6 +466,21 @@ TEST(cidcache_a_wrong_verdict_holds_only_for_the_build_that_made_it)
     fs::remove_all(D); fs::remove_all(Cache);
 }
 
+//A tree whose table is over the limit is an error, never read as the store zip it also is (whose stored members its
+//lines' files are not): Dishonored's 274 MB base tree (12-07) fell back to that, every file its lines made went
+//unmade, and its gate passed. Teeth: without the check, the zip's stored TREE.txt is "made" as a plain member.
+TEST(cidcache_a_tree_over_its_table_limit_is_an_error_not_a_zip)
+{
+    const fs::path D = Fresh("bigtree"), Cache = Fresh("bigtreecache");
+    std::string Table = "VGTREE 2\nnew\ta.bin\t1\t" + CidOf("a") + "\t-\n";
+    Table.resize((256u << 20) + 4096, '#');
+    const std::string CT = CidOf(Table);
+    StoreZip(D / "t.vgtz", { {"TREE.txt", Table} });
+    const auto F = CidCache::Folder(D, Cache);
+    CHECK(std::none_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == CT; }));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
 //Completeness (27.3): a package's files are made by its own storage or by the packages of what it takes from; a file
 //nothing makes is an error naming it, and one made only by a package it does not take from is one too. Teeth: count
 //only the package's own folder; follow the packages of nodes it does not take from; report a file that is made.

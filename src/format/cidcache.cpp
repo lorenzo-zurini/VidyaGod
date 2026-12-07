@@ -248,6 +248,17 @@ bool Produce(const fs::path &P, const std::string &Name, std::vector<Produced> &
     auto Z = BuildZipIndex(Src, P.string());
     if (!Z) return true;                                                  // not a zip after all: a plain file
     std::string T;
+    //A tree whose table is over the limit does not read: an error, never a fall back to its zip's stored members (which
+    //made none of its lines' files: Dishonored's 274 MB base tree, 12-07, left every later build's unchanged files made
+    //by nothing, and passed its gate). The converter splits such a tree into parts under the limits.
+    if (P.extension() == ".vgtz")
+        if (const auto It = Z->byName.find("TREE.txt"); It != Z->byName.end() && It->second.size > kMaxTable)
+        {
+            Out.resize(1); Op.clear();
+            Err = "its table is " + std::to_string(It->second.size) + " bytes, over the " + std::to_string(kMaxTable)
+                + " a tree may hold (split the tree into parts)";
+            return false;
+        }
     if (P.extension() == ".vgtz" && ReadMember(Z, "TREE.txt", T, kMaxTable) && T.rfind("VGTREE 2\n", 0) == 0)
     {
         if (TreeLines(T, Z, Name, Out, Op, Err)) return true;
