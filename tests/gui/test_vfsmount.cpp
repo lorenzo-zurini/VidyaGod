@@ -315,6 +315,27 @@ private slots:
                  "a KEEP dir's durable source is UserDataPath/<Target>, a NAMED sibling of the instance config");
     }
 
+    // A dry run of an instance never played: USERDATA has no kept folder and none is made, yet the game sees the folder
+    // (empty, read-only; its writes copy up into the writelayer). Bloodborne's Lantern runner copies its default
+    // lantern.ini into its kept folder before making it, and failed in a dry run without it (12-07).
+    void a_dry_run_still_shows_a_kept_folder_never_made()
+    {
+        ContainerParams CP = Make();
+        CP.SubComponentsArray = json::array({ DirLayer("content", "game") });
+        CP.KeepDirs = { {"game/lantern", "Lantern data", true} };
+        CP.DryRun = true;
+
+        const json Spec = VfsMount::BuildLayerSpec(CP);
+        const int K = IndexOfTarget(Spec, "game/lantern");
+        QVERIFY2(K >= 0, "a dry run must still give the game its kept folder");
+        QVERIFY2(!Spec["layers"][K].value("rw", true), "a dry run writes nothing through to a kept folder");
+        const std::filesystem::path Src = Spec["layers"][K].value("source", std::string());
+        QVERIFY2(Src.string().find("TEMP") != std::string::npos, "the empty folder is the session's, in TEMP");
+        QVERIFY2(std::filesystem::is_directory(Src), "the empty folder exists, or the layer mounts nothing");
+        QVERIFY2(std::filesystem::is_empty(Src), "the empty folder is empty");
+        QVERIFY2(!std::filesystem::exists(CP.UserDataPath / "Lantern data"), "a dry run makes no kept folder in USERDATA");
+    }
+
     // ---- the writable branch ----
 
     void the_write_layer_is_ephemeral_by_default()

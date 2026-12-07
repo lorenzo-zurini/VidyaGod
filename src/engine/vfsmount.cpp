@@ -333,11 +333,18 @@ nlohmann::ordered_json VfsMount::BuildLayerSpec(struct ContainerParams &Containe
     //instance config, never the instance-dir root — so instance.json is never inside a game-writable mount.
     //A dry run keeps nothing: the kept folders are read, not written through (the game's writes copy up into the
     //writelayer, which goes with the runtime).
-    //A dry run of an instance never played has no kept folder yet: there is nothing to read, and none is made for it.
+    //A dry run of an instance never played has no kept folder yet: nothing is made in USERDATA for it, but the game
+    //still sees the folder, empty (an empty read-only folder in the session's TempPath; its writes copy up into the
+    //writelayer). A declared kept folder exists from the first launch in every mode: Bloodborne's Lantern runner
+    //copies its default lantern.ini into it before making it, and a dry run without the folder failed there (12-07).
     for (const PersistTarget &D : ContainerParams.KeepDirs)
     {
-        const std::filesystem::path Kept = ContainerParams.UserDataPath / D.Target;
-        if (std::error_code Ec; ContainerParams.DryRun && !std::filesystem::is_directory(Kept, Ec)) continue;
+        std::filesystem::path Kept = ContainerParams.UserDataPath / D.Target;
+        if (std::error_code Ec; ContainerParams.DryRun && !std::filesystem::is_directory(Kept, Ec))
+        {
+            Kept = ContainerParams.TempPath / "dry-run-kept" / D.Target;
+            std::filesystem::create_directories(Kept, Ec);
+        }
         Layers.push_back({{"type", "dir"}, {"source", Kept.string()}, {"target", D.Path}, {"rw", !ContainerParams.DryRun}});
     }
 
