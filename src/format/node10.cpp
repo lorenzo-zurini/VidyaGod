@@ -153,7 +153,7 @@ std::string CheckTake(const ordered_json &T, const std::string &Where)
                 if (R.rfind("32/", 0) != 0 && R.rfind("64/", 0) != 0) return Where + "TAKE '" + K + "': a registry address names its ARCH (REG/32/… or REG/64/…)";
             }
         }
-        if (V.is_boolean()) { if (!V.get<bool>()) return Where + "TAKE '" + K + "': leaving out under a broader take (false) is not built yet"; continue; }
+        if (V.is_boolean()) continue;                                      // true takes it, false leaves it out (25.2)
         if (V.is_array())                                                  // placed at several places: each a place, or {WHEN, AT}
         {
             if (V.size() < 2) return Where + "TAKE '" + K + "': a list of places has two or more (one is written as itself)";
@@ -233,24 +233,72 @@ std::string Served(const std::string &G9)
     return O;
 }
 
+//A gen 10 TAKE address strictly below another of the same node: a file in a folder, a registry key's subkey or value
+//(of either ARCH), a part of an entry ("" is the node whole: everything is below it).
+bool Below(const std::string &A, const std::string &Of)
+{
+    if (Of.empty()) return !A.empty();
+    if (A.size() <= Of.size()) return false;
+    if (Of.rfind("REG/", 0) == 0)
+    {   //(any ARCH: a gen 9 take of a key is of every ARCH, so what is left out of one is below it)
+        const auto NoArch = [](const std::string &X) { return X.size() > 7 && (X.compare(4, 3, "32/") == 0 || X.compare(4, 3, "64/") == 0) ? "REG/" + X.substr(7) : X; };
+        std::string La = NoArch(A), Lo = NoArch(Of);
+        if (La.size() <= Lo.size()) return false;
+        for (auto &C : La) C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
+        for (auto &C : Lo) C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
+        return La.compare(0, Lo.size(), Lo) == 0 && (La[Lo.size()] == '\\' || La[Lo.size()] == '#');
+    }
+    return A.compare(0, Of.size(), Of) == 0 && A[Of.size()] == '/';
+}
+
+//A false entry's address as a NODE layer's LEAVE names it: a path unescaped, a registry address with its ARCH kept (a
+//leave-out of one arch leaves the other's key), anything else as written.
+bool LeaveAddress(const std::string &Addr, std::string &Out)
+{
+    if (Addr.rfind("FILES/", 0) != 0) { Out = Addr; return true; }
+    std::string P; if (!Unescape(Addr.substr(6), P)) return false;
+    Out = "FILES/" + P;
+    return true;
+}
+
 //One branch set (a node's own, or a WHEN subtree's) as gen 9 layers, appended to Out, each carrying When when given
-bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, const std::string &File, ordered_json &Out, std::string &Err, const ordered_json *Take, bool Own = true)
+//(Tree: the whole TAKE the entries in Take come from, when "." splits it)
+bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, const std::string &File, ordered_json &Out, std::string &Err, const ordered_json *Take, bool Own = true, const ordered_json *Tree = nullptr)
 {
     const auto Push = [&](ordered_json L) { if (!When.empty()) L["WHEN"] = When; Out.push_back(std::move(L)); };
     //TAKE: one NODE layer per run of entries of one node (whole, or the addresses it takes, each kept where it is or
     //placed), in written order (Take: the entries this call lowers; the node's own "." splits them, Lower)
     if (Take && !Take->empty())
     {
+        //What the tree's TAKE leaves out (false, 25.2), by node: the most specific entry of a node decides, so a false
+        //leaves its address out of every broader entry of the same node in the same TAKE (Tree: the whole of it, both
+        //sides of its "."): a NODE layer's LEAVE. Nothing broader: it leaves out what nothing takes, and is nothing. A
+        //node taken whole at a place of its own is another copy, and competes with nothing (Development 12-01): its
+        //layer leaves nothing out.
+        std::map<std::string, std::vector<std::string>> Falses;          // node -> its false addresses (gen 10)
+        for (const auto &[K, V] : (Tree ? *Tree : *Take).items())
+            if (V.is_boolean() && !V.get<bool>() && K.find('/') != std::string::npos) Falses[K.substr(0, K.find('/'))].push_back(K.substr(K.find('/') + 1));
+        std::vector<std::string> CurAddrs;                                // the run's addresses (gen 10)
         std::string Cur; ordered_json CurTake = ordered_json::array(); std::string CurWhen; bool Open = false, Whole = false; std::string Target;
+        bool Failed = false;
         const auto Flush = [&]() {
             if (!Open) return;
             ordered_json L = { {"NODE", Cur} };
             if (!Whole) L["TAKE"] = CurTake;
             if (!Target.empty()) L["TARGET"] = Target;
+            ordered_json Leave = ordered_json::array();
+            if (const auto F = Falses.find(Cur); F != Falses.end() && (!Whole || Target.empty()))
+                for (const std::string &A : F->second)
+                {
+                    if (!Whole && std::none_of(CurAddrs.begin(), CurAddrs.end(), [&](const std::string &T) { return Below(A, T); })) continue;
+                    std::string G; if (!LeaveAddress(A, G)) { Err = "TAKE '" + Cur + "/" + A + "': a bad escape"; Failed = true; }
+                    if (std::find(Leave.begin(), Leave.end(), ordered_json(G)) == Leave.end()) Leave.push_back(G);
+                }
+            if (!Leave.empty()) L["LEAVE"] = std::move(Leave);
             if (!CurWhen.empty()) L["WHEN"] = When.empty() ? CurWhen : "(" + When + ")&&(" + CurWhen + ")";
             else if (!When.empty()) L["WHEN"] = When;
             Out.push_back(std::move(L));
-            Open = false; CurTake = ordered_json::array(); Whole = false; Target.clear(); CurWhen.clear();
+            Open = false; CurTake = ordered_json::array(); Whole = false; Target.clear(); CurWhen.clear(); CurAddrs.clear();
         };
         //a list of places: the same take once per place, each its own NODE layer (in the list's order)
         std::vector<std::pair<std::string, const ordered_json *>> Entries; std::vector<bool> Fresh;
@@ -263,15 +311,26 @@ bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, cons
         {
             const std::string &K = Entries[Ei].first; const ordered_json &V = *Entries[Ei].second;
             if (K == ".") continue;
+            if (V.is_boolean() && !V.get<bool>()) continue;                  // a leave-out: the LEAVE of the node's layers
             if (Fresh[Ei]) Flush();
             const size_t S = K.find('/');
             const std::string C = K.substr(0, S);
             const std::string Addr = S == std::string::npos ? std::string() : K.substr(S + 1);
             const std::string W = V.is_object() ? Str(V["WHEN"]) : std::string();
             const std::string At = V.is_string() ? V.get<std::string>() : V.is_object() ? Str(V.value("AT", ordered_json())) : std::string();
+            //an address taken inside what the same node's TAKE leaves out (the most specific entry decides) is a layer
+            //of its own: the run around it leaves the outer address out, and this brings it back
+            const auto F = Falses.find(C);
+            const bool Inside = !Addr.empty() && F != Falses.end() && std::any_of(F->second.begin(), F->second.end(), [&](const std::string &A) { return Below(Addr, A); });
             //a run continues while the node, its condition and its kind (whole or by address) stay the same
-            if (!Open || C != Cur || W != CurWhen || Whole || Addr.empty()) Flush();
+            if (!Open || C != Cur || W != CurWhen || Whole || Addr.empty() || Inside) Flush();
+            if (Open && !CurAddrs.empty())
+            {   //(a run holding an address inside a leave-out holds nothing else)
+                const auto Fc = Falses.find(Cur);
+                if (Fc != Falses.end() && std::any_of(Fc->second.begin(), Fc->second.end(), [&](const std::string &A) { return Below(CurAddrs.front(), A); })) Flush();
+            }
             Open = true; Cur = C; CurWhen = W;
+            if (!Addr.empty()) CurAddrs.push_back(Addr);
             if (Addr.empty()) { Whole = true; if (!At.empty() && At != "FILES") Target = At; continue; }
             std::string G9 = Addr;
             if (G9.rfind("REG/", 0) == 0) G9 = "REG/" + G9.substr(7);                      // gen 9: a key, every ARCH
@@ -290,6 +349,7 @@ bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, cons
             }
         }
         Flush();
+        if (Failed) return false;
     }
     if (!Own) return true;
     //FILES, in the order of 25.3's meaning: first what the node removes from what its parents gave (null: a file or a
@@ -425,7 +485,7 @@ std::string Check(const ordered_json &J)
             return A.empty() || A == "FILES"; };
         std::set<std::string> Whole;
         for (const ordered_json *T : Takes) for (const auto &[K, V] : T->items())
-            if (K.find('/') == std::string::npos && K != ".")
+            if (K.find('/') == std::string::npos && K != "." && V != false)      // (a whole false is nothing)
             {
                 bool Root = false;
                 if (V.is_array()) { for (const auto &E : V) Root |= AtRoot(E); } else Root = AtRoot(V);
@@ -435,7 +495,7 @@ std::string Check(const ordered_json &J)
             for (const auto &[K, V] : T->items())
             {
                 const size_t S = K.find('/');
-                if (S == std::string::npos) continue;
+                if (S == std::string::npos || V == false) continue;            // a leave-out is no take (25.2)
                 if (Whole.count(K.substr(0, S))) return "TAKE '" + K + "': a node taken whole and an address of it too is not built yet";
                 const std::string At = V.is_string() ? V.get<std::string>() : V.is_object() && V.contains("AT") ? V["AT"].get<std::string>() : std::string();
                 if (At == "FILES") return "TAKE '" + K + "': an address is placed at a path under FILES, not FILES itself";
@@ -472,14 +532,15 @@ ordered_json Lower(const ordered_json &J, const std::string &File, std::string &
     //is composed first, what after it last; no "." puts every TAKE entry first (25.2)
     ordered_json Before = ordered_json::object(), After = ordered_json::object();
     if (J.contains("TAKE")) { bool Past = false; for (const auto &[K, V] : J["TAKE"].items()) { if (K == ".") { Past = true; continue; } (Past ? After : Before)[K] = V; } }
-    if (!LowerBranches(J, std::string(), -1, File, Ls, Err, &Before)) return nullptr;
+    const ordered_json *Tree = J.contains("TAKE") ? &J["TAKE"] : nullptr;   // (a false on either side of "." is the whole TAKE's)
+    if (!LowerBranches(J, std::string(), -1, File, Ls, Err, &Before, true, Tree)) return nullptr;
     if (J.contains("WHEN"))
     {
         int W = 0;
         for (const auto &[C, T] : J["WHEN"].items())
             if (!LowerBranches(T, C, W++, File, Ls, Err, T.contains("TAKE") ? &T["TAKE"] : nullptr)) { Err = "WHEN '" + C + "': " + Err; return nullptr; }
     }
-    if (!After.empty() && !LowerBranches(J, std::string(), -1, File, Ls, Err, &After, /*Own=*/false)) return nullptr;
+    if (!After.empty() && !LowerBranches(J, std::string(), -1, File, Ls, Err, &After, /*Own=*/false, Tree)) return nullptr;
     Out["LAYERS"] = std::move(Ls);
     return Out;
 }

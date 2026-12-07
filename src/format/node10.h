@@ -13,7 +13,9 @@
 //
 // The engine folds gen 9 layers. A gen 10 node is LOWERED into them once, where it is read (ManifestModel::ParseNode),
 // so composition (TAKE as NODE layers, the history rule, grafts) is gen 9's by construction:
-//   * TAKE entries   -> NODE layers, in written order (an entry's AT: its place; a {WHEN} entry: the layer's WHEN);
+//   * TAKE entries   -> NODE layers, in written order (an entry's AT: its place; a {WHEN} entry: the layer's WHEN); a
+//                       false entry leaves its address out of every broader entry of the same node in the same TAKE:
+//                       the LEAVE of their layers (a take inside it is a layer of its own);
 //   * FILES          -> CIDS content layers (files by CID, one per variable-rooted folder: %GameDir%, …, read from the
 //                       node's file at launch), then the
 //                       removals (null) and the edits (<file>#<ENC>:<unit>, the gen 9 op whole) as EDIT layers in

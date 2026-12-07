@@ -177,7 +177,7 @@ std::string CheckLayer(const ordered_json &L)
         {"CODED", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "NAME", "SIDES", "DECODED"}},
         {"VIEW",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "SIDES"}},
         {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"CIDS", {"TARGET", "SUB", "PART"}},
-        {"NODE",  {"TAKE", "TARGET"}}, {"EDIT", {"TARGET"}}, {"REG", {"ARCH", "KEY"}},
+        {"NODE",  {"TAKE", "TARGET", "LEAVE"}}, {"EDIT", {"TARGET"}}, {"REG", {"ARCH", "KEY"}},
         {"VARS", {}}, {"ENV", {}}, {"DLL", {}}, {"EXEC", {}}, {"KEEP", {}}, {"INTO", {"TAKE", "RECOMMENDED"}},
     };
     for (const auto &[K, V] : L.items())
@@ -336,6 +336,34 @@ std::string CheckLayer(const ordered_json &L)
         if (!P.is_string() || P.get<std::string>().empty()) return "NODE must be a node CID";
         if (L.contains("TARGET") && Str(L["TARGET"]) != "FILES" && Str(L["TARGET"]).rfind("FILES/", 0) != 0)
             return "a NODE TARGET places files — it must name a FILES address";
+        //LEAVE (gen 10's TAKE false, 25.2): the addresses of the node the layer does not bring — a file or a folder, a
+        //registry key or value (REG/[<arch>/]<key>[#<value>]), a fact's entry or a part of one, a kept address. A
+        //selection of the layer's own TAKE inside one would be taken and left out at once: refused (a take inside
+        //what is left out is its own NODE layer).
+        if (L.contains("LEAVE"))
+        {
+            if (!L["LEAVE"].is_array() || L["LEAVE"].empty()) return "LEAVE is a list of the addresses the layer leaves out";
+            static const std::set<std::string> Ns = { "FILES", "REG", "VARS", "ENV", "DLL", "EXEC", "KEEP" };
+            for (const auto &A : L["LEAVE"])
+            {
+                const std::string S = A.is_string() ? A.get<std::string>() : std::string();
+                const size_t Sl = S.find('/');
+                if (!Ns.count(S.substr(0, Sl)) || (Sl != std::string::npos && Sl + 1 >= S.size()))
+                    return "a LEAVE entry is an address (FILES/…, REG/…, VARS[/…], ENV[/…], DLL[/…], EXEC[/…], KEEP[/…]): '" + S + "'";
+                if (L.contains("TAKE") && L["TAKE"].is_array())
+                    for (const auto &Sel : L["TAKE"])
+                    {
+                        std::string Src = Str(Sel.is_array() && !Sel.empty() ? Sel[0] : Sel), B = S;
+                        while (!Src.empty() && Src.back() == '/') Src.pop_back();
+                        while (!B.empty() && B.back() == '/') B.pop_back();
+                        if (Src.rfind("REG/", 0) == 0 && (B.rfind("REG/32/", 0) == 0 || B.rfind("REG/64/", 0) == 0)) B = "REG/" + B.substr(7);
+                        const bool Reg = Src.rfind("REG/", 0) == 0;
+                        const std::string X = Reg ? LowerAscii(Src) : Src, Y = Reg ? LowerAscii(B) : B;
+                        if (X == Y || X.rfind(Y + (Reg ? "\\" : "/"), 0) == 0 || (Reg && X.rfind(Y + "#", 0) == 0))
+                            return "TAKE selects '" + Src + "' inside what LEAVE leaves out ('" + S + "')";
+                    }
+            }
+        }
     }
     else if (T == "EDIT")
     {
@@ -814,16 +842,35 @@ std::string EditAddress(const nlohmann::ordered_json &Op, const std::string &Tar
 
 namespace {
 
-//A content layer seen through one TAKE, as mounts: (the path inside the layer, the FILES address it lands at). Each
-//selection keeps the part of the layer it covers — the whole layer when it lies inside the selection, the selection
-//alone when that lies inside the layer — named as TAKE names it (left-stripped, renamed). Empty: nothing is taken.
-using Mount = std::pair<std::string, std::string>;
+//A content layer seen through one TAKE, as mounts: (the path inside the layer, the FILES address it lands at, what of it
+//is hidden). Each selection keeps the part of the layer it covers — the whole layer when it lies inside the selection,
+//the selection alone when that lies inside the layer — named as TAKE names it (left-stripped, renamed). Empty: nothing
+//is taken. Hide: the addresses below Addr a LEAVE left out (gen 10's TAKE false), carried to where the take puts them;
+//a selection inside one of them takes nothing.
+struct Mount
+{
+    std::string Src, Addr;
+    std::vector<std::string> Hide;
+};
+
+bool Under(const std::string &A, const std::string &Base) { return A == Base || A.rfind(Base + "/", 0) == 0; }
+
 std::vector<Mount> ApplyTake(const std::vector<Mount> &In, const ordered_json &Take)
 {
     if (Take.is_null()) return In;                                       // (no TAKE: all; an empty one: nothing)
     std::vector<Mount> Out;
-    const auto Add = [&](const Mount &M) { if (std::find(Out.begin(), Out.end(), M) == Out.end()) Out.push_back(M); };
-    for (const auto &[Src, A] : In)
+    const auto Add = [&](Mount M) {
+        for (auto &O : Out)
+            if (O.Src == M.Src && O.Addr == M.Addr)
+            {
+                for (auto &H : M.Hide) if (std::find(O.Hide.begin(), O.Hide.end(), H) == O.Hide.end()) O.Hide.push_back(std::move(H));
+                return;
+            }
+        Out.push_back(std::move(M));
+    };
+    for (const auto &M : In)
+    {
+        const std::string &Src = M.Src, &A = M.Addr;
         for (const auto &Sel : Take)
         {
             const bool Pair = Sel.is_array() && Sel.size() == 2;
@@ -833,13 +880,23 @@ std::vector<Mount> ApplyTake(const std::vector<Mount> &In, const ordered_json &T
             std::string Base = S;
             while (!Base.empty() && Base.back() == '/') Base.pop_back();
             const bool Contents = !Pair && Base.size() != S.size();
+            const ordered_json One = ordered_json::array({ Sel });
+            //what the mount hides, where this selection puts it (a hidden place it does not take is not shown anyway)
+            const auto Hides = [&](const std::string &Within) {
+                std::vector<std::string> H;
+                for (const auto &X : M.Hide)
+                    if (Under(X, Within))
+                        if (auto T = Fold::TakeView(One, X)) H.push_back(*T);
+                return H;
+            };
             if (A == Base || A.rfind(Base + "/", 0) == 0)                   // the layer lies inside the selection
             {
-                if (Contents && A == Base) Add({ Src, Ns });
-                else if (auto T = Fold::TakeView(ordered_json::array({ Sel }), A)) Add({ Src, *T });
+                if (Contents && A == Base) Add({ Src, Ns, Hides(A) });
+                else if (auto T = Fold::TakeView(One, A)) Add({ Src, *T, Hides(A) });
             }
             else if (Base.rfind(A + "/", 0) == 0)                           // the selection lies inside the layer
             {
+                if (std::any_of(M.Hide.begin(), M.Hide.end(), [&](const std::string &X) { return Under(Base, X); })) continue;   // left out
                 const std::string Rest = Base.substr(A.size() + 1);
                 std::string To;
                 if (Pair)
@@ -848,22 +905,51 @@ std::vector<Mount> ApplyTake(const std::vector<Mount> &In, const ordered_json &T
                     if (To.rfind(Ns + "/", 0) != 0) To = Ns + "/" + To;
                 }
                 else To = Contents ? Ns : Ns + "/" + Base.substr(Base.rfind('/') + 1);
-                Add({ Src.empty() ? Rest : Src + "/" + Rest, To });
+                Add({ Src.empty() ? Rest : Src + "/" + Rest, To, Hides(Base) });
             }
         }
+    }
     return Out;
 }
 
-//Through a whole view ([TAKE, TARGET] steps, innermost first): each step's take, then its placement — the addresses
-//end in the root's namespace.
+//A LEAVE (gen 10's TAKE false) over the mounts: one lying inside a left-out place is gone; a left-out place inside one
+//is hidden in it (VidyaGodFS's per-layer hide: the layers below show there).
+std::vector<Mount> ApplyLeave(std::vector<Mount> In, const ordered_json &Leave)
+{
+    std::vector<Mount> Out;
+    for (auto &M : In)
+    {
+        bool Gone = false;
+        for (const auto &L : Leave)
+        {
+            std::string B = L.is_string() ? L.get<std::string>() : std::string();
+            while (!B.empty() && B.back() == '/') B.pop_back();
+            if (B != "FILES" && B.rfind("FILES/", 0) != 0) continue;        // facts are not files
+            if (Under(M.Addr, B)) { Gone = true; break; }
+            if (Under(B, M.Addr) && std::none_of(M.Hide.begin(), M.Hide.end(), [&](const std::string &X) { return Under(B, X); }))
+                M.Hide.push_back(B);
+        }
+        if (!Gone) Out.push_back(std::move(M));
+    }
+    return Out;
+}
+
+//Through a whole view ([TAKE, TARGET(, LEAVE)] steps, innermost first): each step's leave-out, its take, then its
+//placement — the addresses (and what is hidden) end in the root's namespace.
 std::vector<Mount> ApplyView(std::vector<Mount> Ms, const ordered_json &View)
 {
+    const auto Placed = [](const std::string &A, const std::string &At) { return "FILES/" + Fold::PlaceUnder(A.size() > 6 ? A.substr(6) : std::string(), At); };
     for (const auto &Step : View)
     {
+        if (Step.size() == 3 && Step[2].is_array()) Ms = ApplyLeave(std::move(Ms), Step[2]);
         Ms = ApplyTake(Ms, Step[0]);
         const std::string At = Str(Step[1]);
         if (At.empty()) continue;
-        for (auto &M : Ms) M.second = "FILES/" + Fold::PlaceUnder(M.second.size() > 6 ? M.second.substr(6) : std::string(), At);
+        for (auto &M : Ms)
+        {
+            M.Addr = Placed(M.Addr, At);
+            for (auto &H : M.Hide) H = Placed(H, At);
+        }
     }
     return Ms;
 }
@@ -878,7 +964,7 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
     const auto Carries = [](const Fold::Item &I) { return I.Kind == "ZIP" || I.Kind == "DELTA" || I.Kind == "FILE" || I.Kind == "CODED"; };
     //Where each content item mounts: whole at its target, or (seen through a TAKE) the submounts its takes leave —
     //none when nothing of it is taken.
-    struct Shape { std::string Path; std::optional<ordered_json> Mounts; bool Shown = true; };
+    struct Shape { std::string Path; std::optional<ordered_json> Mounts; bool Shown = true; std::vector<std::string> Hide; };
     std::vector<Shape> Sh(P.Seq.size());
     for (size_t J = 0; J < P.Seq.size(); ++J)
     {
@@ -896,19 +982,28 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
         std::vector<Mount> Ms;
         //The source is the file as it sits on disk (a bumped name when versions share it); the address keeps the
         //name the node gives it, which is what TAKE selects and places.
-        if (I.Kind == "FILE") Ms.push_back({ std::filesystem::path(Sh[J].Path).filename().string(), OwnAddr + "/" + Name });
-        else if (I.Kind == "VIEW" || I.Kind == "TREE") Ms.push_back({ std::string(), OwnAddr });   // a folder of files, like an archive
+        if (I.Kind == "FILE") Ms.push_back({ std::filesystem::path(Sh[J].Path).filename().string(), OwnAddr + "/" + Name, {} });
+        else if (I.Kind == "VIEW" || I.Kind == "TREE") Ms.push_back({ std::string(), OwnAddr, {} });   // a folder of files, like an archive
         else if (I.Kind == "CODED")
         {   //one file, its NAME: taken or not (a coded stream is mounted whole, at its own target)
-            Sh[J].Shown = !ApplyView({ { std::string(), OwnAddr + "/" + I.Name } }, I.View).empty();
+            Sh[J].Shown = !ApplyView({ { std::string(), OwnAddr + "/" + I.Name, {} } }, I.View).empty();
             continue;
         }
-        else Ms.push_back({ std::string(), OwnAddr });
+        else Ms.push_back({ std::string(), OwnAddr, {} });
         Ms = ApplyView(Ms, I.View);
         Sh[J].Shown = !Ms.empty();
+        //what a LEAVE hides of it (guest paths, like a submount's destination)
+        for (const auto &M : Ms)
+            for (const auto &H : M.Hide)
+            {
+                const std::string G = H.size() > 6 ? H.substr(6) : std::string();
+                if (!G.empty() && std::find(Sh[J].Hide.begin(), Sh[J].Hide.end(), G) == Sh[J].Hide.end()) Sh[J].Hide.push_back(G);
+            }
+        //seen through leave-outs alone (no step takes): it mounts whole at its target, as it would with none
+        if (std::none_of(I.View.begin(), I.View.end(), [](const ordered_json &St) { return St.is_array() && !St.empty() && !St[0].is_null(); })) continue;
         ordered_json Mounts = ordered_json::array();
-        for (const auto &[Src, Addr] : Ms)
-            Mounts.push_back(Src + ":" + (Addr.size() > 6 ? Addr.substr(6) : std::string()));   // strip "FILES/"
+        for (const auto &M : Ms)
+            Mounts.push_back(M.Src + ":" + (M.Addr.size() > 6 ? M.Addr.substr(6) : std::string()));   // strip "FILES/"
         Sh[J].Mounts = std::move(Mounts);
     }
     //A file a delta in this launch reads is mounted even when no TAKE shows it — for its bytes only, once, unless it
@@ -971,7 +1066,10 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
         if (I.Kind == "CIDS") { L["CIDS"] = I.Files; L["CIDS"]["NODE"] = I.From; L["CIDS"]["FOLDERS"] = P.Dirs; }   // gen 10: which of the node file's lists; where storage is
         //A re-provided copy (05 §5.4): the places later layers of its composition rewrite stay with the layers below it.
         //Guest paths, like a submount's destination (substituted with it).
-        if (!I.Except.empty()) L["HIDE"] = I.Except;
+        //And what a LEAVE leaves out of it (gen 10's TAKE false): those places too show what is below.
+        std::vector<std::string> Hide = I.Except;
+        for (const auto &H : Sh[J].Hide) if (std::find(Hide.begin(), Hide.end(), H) == Hide.end()) Hide.push_back(H);
+        if (!Hide.empty()) L["HIDE"] = Hide;
         Out.emplace_back(J, std::move(L));
     }
     return Out;

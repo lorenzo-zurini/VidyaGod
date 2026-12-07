@@ -158,6 +158,46 @@ std::optional<std::string> Taken(const json &Take, const std::string &Addr)
     return std::nullopt;
 }
 
+//Gen 10's TAKE false (25.2: "false leaves it out"), lowered to a NODE layer's LEAVE: an address of the node the layer
+//does not bring. An entry is an address as TAKE writes one: a file or a folder (FILES/<path>: it and everything below
+//it), a registry key (REG/[<arch>/]<key>: the key, its subkeys and its values; REG/[<arch>/]<key>#<value>: that value
+//alone; without an arch, every arch), an entry of a fact (VARS/<name>, ENV/<name>, DLL/<name>, EXEC/<label>[/<field>…])
+//or a kept address (KEEP/<address>). Arch: the bitness a registry address is written for ("" when there is none: any).
+//The registry ignores case; every other address matches as TAKE matches it, exactly.
+bool LeaveMatch(std::string Sel, const std::string &Addr, const std::string &Arch)
+{
+    while (!Sel.empty() && Sel.back() == '/') Sel.pop_back();
+    if (Sel.empty()) return false;
+    //below a registry key: its subkeys (\\) and its values (#); a value selects itself alone
+    const auto RegUnder = [](const std::string &K, const std::string &A) {
+        const std::string LK = Lower(K), LA = Lower(A);
+        if (LA == LK) return true;
+        if (LK.find('#') != std::string::npos) return false;
+        return LA.compare(0, LK.size() + 1, LK + "\\") == 0 || LA.compare(0, LK.size() + 1, LK + "#") == 0;
+    };
+    if (Sel == "REG" || Sel.compare(0, 4, "REG/") == 0)
+    {
+        if (Addr.compare(0, 4, "REG/") != 0) return false;
+        std::string K = Sel.size() > 4 ? Sel.substr(4) : std::string();
+        if (K == "32" || K == "64" || K.compare(0, 3, "32/") == 0 || K.compare(0, 3, "64/") == 0)
+        {
+            if (!Arch.empty() && K.compare(0, 2, Arch) != 0) return false;
+            K = K.size() > 3 ? K.substr(3) : std::string();
+        }
+        return K.empty() || RegUnder(K, Addr.substr(4));
+    }
+    if (Sel.compare(0, 9, "KEEP/REG/") == 0)
+        return Addr.compare(0, 9, "KEEP/REG/") == 0 && RegUnder(Sel.substr(9), Addr.substr(9));
+    return Addr == Sel || Addr.compare(0, Sel.size() + 1, Sel + "/") == 0;
+}
+
+bool LeaveHas(const json &Leave, const std::string &Addr, const std::string &Arch)
+{
+    if (!Leave.is_array()) return false;
+    for (const auto &L : Leave) if (L.is_string() && LeaveMatch(L.get<std::string>(), Addr, Arch)) return true;
+    return false;
+}
+
 //A VIEW is how an occurrence's addresses reach the root: its [TAKE, TARGET] steps, innermost first — the NODE layer
 //that brought it in, then that node's own view. Facts go through the takes only (never re-rooted); FILES addresses
 //go through each take and then its placement, so an outer TAKE sees an inner node's files where they landed. A view
@@ -167,8 +207,9 @@ struct Step
     const json *Take;                       // the NODE layer's TAKE (nullptr: none)
     std::string At;                         // its TARGET's path ("" = placed where the container is)
     std::shared_ptr<const Step> Next;       // the container's view
-    bool AnyTake;                           // this step or one outside it takes
+    bool AnyTake;                           // this step or one outside it takes (or leaves something out)
     bool FilesOnly = false;                 // a part's footprint (its INTO's TAKE): it places files, never filters facts
+    const json *Leave = nullptr;            // the NODE layer's LEAVE: the addresses of the node it does not bring
 };
 using View = std::shared_ptr<const Step>;
 
@@ -176,9 +217,15 @@ using View = std::shared_ptr<const Step>;
 // only, a FLAC holder's disc: the Golden Pass, 2026-11-29)
 bool Takes(const json *T) { return T && !T->is_null(); }
 
-View Within(const View &V, const json *Take, std::string At, bool FilesOnly = false)
+//A NODE layer's LEAVE (gen 10's TAKE false under a broader take, 25.2): the list, or nullptr when it has none.
+const json *LeaveOf(const json &L)
 {
-    return std::make_shared<const Step>(Step{ Take, std::move(At), V, Takes(Take) || (V && V->AnyTake), FilesOnly });
+    return L.contains("LEAVE") && L["LEAVE"].is_array() && !L["LEAVE"].empty() ? &L["LEAVE"] : nullptr;
+}
+
+View Within(const View &V, const json *Take, std::string At, bool FilesOnly = false, const json *Leave = nullptr)
+{
+    return std::make_shared<const Step>(Step{ Take, std::move(At), V, Takes(Take) || Leave || (V && V->AnyTake), FilesOnly, Leave });
 }
 
 bool ViewTakes(const View &V) { return V && V->AnyTake; }
@@ -204,22 +251,63 @@ std::string ViewKey(const View &V)
 {
     if (!ViewTakes(V)) return std::string();
     std::string K;
-    for (const Step *S = V.get(); S; S = S->Next.get()) { K += S->FilesOnly ? "F" : ""; K += Takes(S->Take) ? S->Take->dump() : "-"; K += '\x1e'; K += S->At; K += '\x1d'; }
+    for (const Step *S = V.get(); S; S = S->Next.get())
+    {
+        K += S->FilesOnly ? "F" : ""; K += Takes(S->Take) ? S->Take->dump() : "-"; K += '\x1e'; K += S->At;
+        if (S->Leave) { K += '\x1e'; K += S->Leave->dump(); }
+        K += '\x1d';
+    }
     return K;
 }
 
 json ViewJson(const View &V)
 {
     json A = json::array();
-    for (const Step *S = V.get(); S; S = S->Next.get()) A.push_back(json::array({ Takes(S->Take) ? *S->Take : json(), S->At }));
+    for (const Step *S = V.get(); S; S = S->Next.get())
+    {
+        json St = json::array({ Takes(S->Take) ? *S->Take : json(), S->At });
+        if (S->Leave) St.push_back(*S->Leave);                          // [TAKE, TARGET, LEAVE]
+        A.push_back(std::move(St));
+    }
     return A;
 }
 
-std::optional<std::string> MapFact(const View &V, std::string Addr)
+//Is Addr (in the step's node's coordinates) left out by the step's LEAVE? Kept: Addr is a KEEP's address and this the
+//rest of it (a value's "#<name>"): a KEEP entry leaves it out, and so does its file left out (the reference resolver
+//places a KEEP of a node's files where its files go). A footprint leaves nothing out.
+bool LeftOut(const Step &S, const std::string &Addr, const std::string &Arch, const std::string *Kept)
+{
+    if (!S.Leave || S.FilesOnly) return false;
+    if (!Kept) return LeaveHas(*S.Leave, Addr, Arch);
+    return LeaveHas(*S.Leave, "KEEP/" + Addr + *Kept, std::string()) || (Addr.compare(0, 6, "FILES/") == 0 && LeaveHas(*S.Leave, Addr, std::string()));
+}
+
+//Is Addr left out anywhere along the view? For the addresses a take never renames: a registry value, a part of an entry.
+bool LeavesOut(const View &V, const std::string &Addr, const std::string &Arch)
+{
+    for (const Step *S = V.get(); S; S = S->Next.get()) if (LeftOut(*S, Addr, Arch, nullptr)) return true;
+    return false;
+}
+
+//An EXEC value at Addr without the parts of it the view leaves out (a field, a nested one).
+json Pruned(const View &V, const std::string &Addr, json Value)
+{
+    if (!Value.is_object()) return Value;
+    bool Any = false;
+    for (const Step *S = V.get(); S && !Any; S = S->Next.get()) Any = S->Leave && !S->FilesOnly;
+    if (!Any) return Value;
+    json Out = json::object();
+    for (const auto &[F, X] : Value.items())
+        if (!LeavesOut(V, Addr + "/" + F, std::string())) Out[F] = Pruned(V, Addr + "/" + F, X);
+    return Out;
+}
+
+std::optional<std::string> MapFact(const View &V, std::string Addr, const std::string &Arch = std::string(), const std::string *Kept = nullptr)
 {
     if (!ViewTakes(V)) return Addr;
     for (const Step *S = V.get(); S; S = S->Next.get())
     {
+        if (LeftOut(*S, Addr, Arch, Kept)) return std::nullopt;
         if (!Takes(S->Take) || S->FilesOnly) continue;                    // a footprint never filters facts
         const auto A = Taken(*S->Take, Addr);
         if (!A) return std::nullopt;
@@ -229,11 +317,12 @@ std::optional<std::string> MapFact(const View &V, std::string Addr)
 }
 
 //Prefix: the view's placements composed — a view with no take places by it alone.
-std::optional<std::string> MapFiles(const View &V, std::string Addr, const std::string &Prefix)
+std::optional<std::string> MapFiles(const View &V, std::string Addr, const std::string &Prefix, const std::string *Kept = nullptr)
 {
     if (!ViewTakes(V)) return "FILES/" + Place(NsPath(Addr).second, Prefix);
     for (const Step *S = V.get(); S; S = S->Next.get())
     {
+        if (LeftOut(*S, Addr, std::string(), Kept)) return std::nullopt;
         if (Takes(S->Take))
         {
             const auto A = Taken(*S->Take, Addr);
@@ -273,6 +362,8 @@ struct Slot
 };
 
 std::string OccKey(const std::string &Cid, const View &V, const std::string &Prefix) { return Cid + '\x1f' + ViewKey(V) + '\x1f' + Prefix; }
+
+std::string ArchKey(const json &Arch) { return Arch.is_null() ? std::string() : Str(Arch); }
 
 //A REG layer's path tree with its KEY (the key its paths are under, 07) put in front.
 json RegTree(const json &L)
@@ -317,11 +408,18 @@ public:
         if (S.Kind == "EDIT") Same("FILES/" + Place(NsPath(Str(L["TARGET"])).second, S.Prefix));
         else if (S.Kind == "REG" && L["REG"].is_object())
         {
+            //REG is taken where it is: the view only filters (a key or a value of one arch left out stays in the others)
+            const json Arches = (L.contains("ARCH") && L["ARCH"].is_array() && !L["ARCH"].empty()) ? L["ARCH"] : json::array({ nullptr });
+            const auto Brought = [&](const std::string &A, bool Value) {
+                for (const auto &Ar : Arches)
+                    if (Value ? !LeavesOut(S.Through, A, ArchKey(Ar)) : MapFact(S.Through, A, ArchKey(Ar)).has_value()) return true;
+                return false;
+            };
             for (const auto &[P, Vals] : RegTree(L).items())
             {
-                if (!MapFact(S.Through, "REG/" + P)) continue;     // REG is taken where it is: the view only filters
+                if (!Brought("REG/" + P, false)) continue;
                 if (!Vals.is_object() || Vals.empty()) Same("REG/" + Lower(P));
-                if (Vals.is_object()) for (const auto &[V, X] : Vals.items()) Same("REG/" + Lower(P) + "#" + Lower(V));
+                if (Vals.is_object()) for (const auto &[V, X] : Vals.items()) if (Brought("REG/" + P + "#" + V, true)) Same("REG/" + Lower(P) + "#" + Lower(V));
             }
         }
         else if ((S.Kind == "DLL" || S.Kind == "ENV" || S.Kind == "VARS") && L[S.Kind].is_object())
@@ -341,8 +439,9 @@ public:
                 bool IsValue = false;
                 if (NsPath(Inner).first == "REG" && Inner.find('#') != std::string::npos)
                 { const size_t H = Inner.rfind('#'); Unit = Inner.substr(H + 1); Inner = Inner.substr(0, H); IsValue = true; }
-                const auto M = NsPath(Inner).first == "FILES" ? MapFiles(S.Through, Inner, S.Prefix) : MapFact(S.Through, Inner);
-                if (M) Out.emplace_back("KEEP/" + A00, "KEEP/" + *M + (IsValue ? "#" + Unit : std::string()));
+                const std::string Rest = IsValue ? "#" + Unit : std::string();
+                const auto M = NsPath(Inner).first == "FILES" ? MapFiles(S.Through, Inner, S.Prefix, &Rest) : MapFact(S.Through, Inner, std::string(), &Rest);
+                if (M) Out.emplace_back("KEEP/" + A00, "KEEP/" + *M + Rest);
             }
         }
         else if (S.Kind == "EXEC" && L["EXEC"].is_object())
@@ -514,7 +613,7 @@ public:
                     At = P;
                 }
                 const std::string Ref = Str(L["NODE"]);
-                const View V = Within(Through, L.contains("TAKE") ? &L["TAKE"] : nullptr, At);
+                const View V = Within(Through, L.contains("TAKE") ? &L["TAKE"] : nullptr, At, false, LeaveOf(L));
                 if (!ExecOnly && !Lib.Find(Ref)) Res = Combine(std::move(Res), { Slot{ T, &L, I, Key, Cid, E->Dir, Prefix, V, Depth, Ref, {} } }, Key, true);
                 Res = Combine(std::move(Res), Compose(Ref, V, Sub, Depth + 1), OccKey(Ref, V, Sub), L.contains("TAKE"));
             }
@@ -550,8 +649,6 @@ private:
     static const json &Empty() { static const json E = json::array(); return E; }
 };
 
-std::string ArchKey(const json &Arch) { return Arch.is_null() ? std::string() : Str(Arch); }
-
 //REG is a path tree (07): key path (backslashes, the hive first) -> {value name: value}; {} creates the key; null deletes
 //the key and all below it; a value null deletes the value. Addresses: REG/<key path> (a value: REG/<key path>#<value>).
 void FoldReg(const json &Tree, const json &Arch, const View &V, Plan &P, const std::set<std::string> &Exc)
@@ -559,7 +656,7 @@ void FoldReg(const json &Tree, const json &Arch, const View &V, Plan &P, const s
     if (!Tree.is_object()) return;
     for (const auto &[Pth, Vals] : Tree.items())
     {
-        if (!MapFact(V, "REG/" + Pth) || Exc.count("REG/" + Lower(Pth))) continue;
+        if (!MapFact(V, "REG/" + Pth, ArchKey(Arch)) || Exc.count("REG/" + Lower(Pth))) continue;
         const std::string A = ArchKey(Arch) + '\x1f';
         if (Vals.is_null())
         {
@@ -577,7 +674,7 @@ void FoldReg(const json &Tree, const json &Arch, const View &V, Plan &P, const s
         if (Vals.empty()) { P.RegKeys[A + Lower(Pth)] = { Arch, Pth }; continue; }
         for (const auto &[K, Val] : Vals.items())
         {
-            if (Exc.count("REG/" + Lower(Pth) + "#" + Lower(K))) continue;
+            if (Exc.count("REG/" + Lower(Pth) + "#" + Lower(K)) || LeavesOut(V, "REG/" + Pth + "#" + K, ArchKey(Arch))) continue;
             if (Val.is_null()) P.Reg.erase(A + Lower(Pth) + '\x1f' + Lower(K));
             else P.Reg[A + Lower(Pth) + '\x1f' + Lower(K)] = { Arch, Pth, K, Val };
         }
@@ -635,10 +732,10 @@ void FoldExec(json &Exec, const std::string &Addr, const json &Value, const View
         if (Parts.size() == 1)
         {
             if (Value.is_null()) { Exec.erase(Parts[0]); return; }   // null deletes the entry (an inherited label renamed)
-            Put(Exec, Parts[0], PlaceEntryPaths(Value, V, Prefix));
+            Put(Exec, Parts[0], PlaceEntryPaths(Pruned(V, Addr, Value), V, Prefix));
             return;
         }
-        json Val = Value;
+        json Val = Pruned(V, Addr, Value);
         if ((Parts[1] == "EXE" || Parts[1] == "WORKDIR") && Val.is_string() && (!Prefix.empty() || ViewTakes(V)))
         {
             const auto M = MapFiles(V, "FILES/" + Str(Val), Prefix);
@@ -668,7 +765,7 @@ void Phase1Walk(const Library &Lib, const std::string &Cid, const View &V, std::
     for (const auto &L : (*E->Node)["LAYERS"])
     {
         if (L.contains("WHEN")) continue;
-        if (L.contains("NODE")) Phase1Walk(Lib, Str(L["NODE"]), Within(V, L.contains("TAKE") ? &L["TAKE"] : nullptr, std::string()), Seen, Decls);
+        if (L.contains("NODE")) Phase1Walk(Lib, Str(L["NODE"]), Within(V, L.contains("TAKE") ? &L["TAKE"] : nullptr, std::string(), false, LeaveOf(L)), Seen, Decls);
         else if (L.contains("VARS") && L["VARS"].is_object())
             for (const auto &[K, D] : L["VARS"].items())
                 if (auto A = MapFact(V, "VARS/" + K)) Put(Decls, A->substr(A->find('/') + 1), D);
@@ -685,7 +782,8 @@ std::optional<std::string> ThroughView(const json &View, std::string Addr)
     if (!View.is_array()) return Addr;
     for (const auto &St : View)
     {
-        if (!St.is_array() || St.size() != 2) continue;
+        if (!St.is_array() || St.size() < 2 || St.size() > 3) continue;
+        if (St.size() == 3 && LeaveHas(St[2], Addr, std::string())) return std::nullopt;   // [TAKE, TARGET, LEAVE]
         if (Takes(&St[0]))
         {
             const auto A = Taken(St[0], Addr);
@@ -984,9 +1082,10 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
                     const size_t H = A0.rfind('#');
                     Unit = A0.substr(H + 1); A0 = A0.substr(0, H); IsValue = true;
                 }
-                auto A = NsPath(A0).first == "FILES" ? MapFiles(S.Through, A0, S.Prefix) : MapFact(S.Through, A0);
+                const std::string Rest = IsValue ? "#" + Unit : std::string();
+                auto A = NsPath(A0).first == "FILES" ? MapFiles(S.Through, A0, S.Prefix, &Rest) : MapFact(S.Through, A0, std::string(), &Rest);
                 if (!A) continue;
-                if (IsValue) *A += "#" + Unit;
+                *A += Rest;
                 Put(P.Keep, *A, V);
             }
         }

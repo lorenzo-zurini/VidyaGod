@@ -49,7 +49,8 @@ struct Item
     json        Source;          // content: SOURCE (a CID) or null
     json        Size;            // content: SIZE (bytes, stamped at publish) or null
     json        View;            // content: the [TAKE, TARGET] steps it reaches the root through, innermost first,
-                                 // when any of them takes (null = seen whole: Target places it)
+                                 // when any of them takes (null = seen whole: Target places it); a step whose NODE
+                                 // layer leaves addresses out (LEAVE: gen 10's TAKE false) is [TAKE, TARGET, LEAVE]
     json        Ops;             // EDIT: the ordered ops
     std::string Dir;             // the containing node's bundle dir
     std::string Target;          // the placed target (FILES namespace stripped; guest coordinates)
@@ -116,8 +117,8 @@ std::string ToAnchors(const std::string &Value, const std::map<std::string, std:
 std::string PlaceUnder(const std::string &Path, const std::string &Prefix);
 //What one TAKE keeps of an address, left-stripped and renamed; nullopt = not taken.
 std::optional<std::string> TakeView(const json &Take, const std::string &Addr);
-//A FILES address of an occurrence through its whole view (Item::View: each step's TAKE, then its placement): where the
-//root sees it, or nothing when a TAKE leaves it out.
+//A FILES address of an occurrence through its whole view (Item::View: each step's LEAVE and TAKE, then its placement):
+//where the root sees it, or nothing when a TAKE or a LEAVE leaves it out.
 std::optional<std::string> ThroughView(const json &View, std::string Addr);
 
 //The layer's one type key, or "" when it has none or several (a malformed layer).

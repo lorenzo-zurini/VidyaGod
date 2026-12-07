@@ -1077,7 +1077,11 @@ std::vector<FoldStep> FoldOrder(const std::string &Root, const std::function<con
         if (S.View.is_array())
             for (const json &V : S.View)
                 if (V.is_array() && !V.empty())
-                    if (const std::string T = TakeText(V[0]); !T.empty()) Take += (Take.empty() ? "" : "; ") + T;
+                {
+                    std::string T = TakeText(V[0]);
+                    if (V.size() == 3) if (const std::string L = TakeText(V[2]); !L.empty()) T += (T.empty() ? "all but " : " but ") + L;   // a LEAVE
+                    if (!T.empty()) Take += (Take.empty() ? "" : "; ") + T;
+                }
         const std::string NL = Label ? Label(S.From) : std::string();
         if (!S.Ref.empty())
         {

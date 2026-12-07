@@ -357,6 +357,73 @@ def reg_tree(L):
     return {(base + "\\" + p) if p else base: v for p, v in L["REG"].items()}
 
 
+def leave_match(sel, addr, arch=""):
+    """A NODE layer's LEAVE (gen 10's TAKE false, 25.2): does the entry sel leave out addr? A file or a folder
+    (FILES/<path>: it and all below it), a registry key (REG/[<arch>/]<key>: it, its subkeys and its values) or value
+    (REG/[<arch>/]<key>#<value>: itself alone; without an arch, every arch), an entry of a fact or a part of one, a kept
+    address (KEEP/…). The registry ignores case; anything else matches exactly, as TAKE does."""
+    sel = sel.rstrip("/")
+    if not sel:
+        return False
+
+    def reg_under(k, a):
+        lk, la = k.translate(_LO), a.translate(_LO)
+        if la == lk:
+            return True
+        if "#" in lk:
+            return False
+        return la.startswith(lk + "\\") or la.startswith(lk + "#")
+    if sel == "REG" or sel.startswith("REG/"):
+        if not addr.startswith("REG/"):
+            return False
+        k = sel[4:]
+        if k in ("32", "64") or k[:3] in ("32/", "64/"):
+            if arch and k[:2] != arch:
+                return False
+            k = k[3:]
+        return not k or reg_under(k, addr[4:])
+    if sel.startswith("KEEP/REG/"):
+        return addr.startswith("KEEP/REG/") and reg_under(sel[9:], addr[9:])
+    return addr == sel or addr.startswith(sel + "/")
+
+
+def leave_has(leave, addr, arch=""):
+    return any(isinstance(x, str) and leave_match(x, addr, arch) for x in (leave or ()))
+
+
+def left_out(step, addr, arch="", kept=None):
+    """step: one view step; kept: addr is a KEEP's address, and this the rest of it (a value's "#<name>"): a KEEP entry
+    leaves it out, and so does its file left out. A footprint leaves nothing out."""
+    leave, files_only = step[5], step[4]
+    if not leave or files_only:
+        return False
+    if kept is None:
+        return leave_has(leave, addr, arch)
+    return leave_has(leave, "KEEP/" + addr + kept) or (addr.startswith("FILES/") and leave_has(leave, addr))
+
+
+def leaves_out(view, addr, arch=""):
+    """Is addr left out anywhere along the view (an address a take never renames: a registry value, a part of an entry)?"""
+    while view:
+        if left_out(view, addr, arch):
+            return True
+        view = view[2]
+    return False
+
+
+def pruned(view, addr, value):
+    """An EXEC value at addr without the parts of it the view leaves out."""
+    if not isinstance(value, dict):
+        return value
+    v, anyl = view, False
+    while v and not anyl:
+        anyl = bool(v[5]) and not v[4]
+        v = v[2]
+    if not anyl:
+        return value
+    return {f: pruned(view, addr + "/" + f, x) for f, x in value.items() if not leaves_out(view, addr + "/" + f)}
+
+
 def take_match(addr, sel):
     """Does selection `sel` (an address or a namespace) cover `addr`? → the remainder after the selection's
     left-stripped base (the part the selection keeps), else None. REG addresses are one key path after the namespace,
@@ -399,7 +466,7 @@ class Resolver:
                 if "WHEN" in L:
                     continue
                 if "NODE" in L:
-                    walk(L["NODE"], within(view, L.get("TAKE"), ""))
+                    walk(L["NODE"], within(view, L.get("TAKE"), "", False, L.get("LEAVE")))
                 elif "VARS" in L:
                     for k, d in L["VARS"].items():
                         a = self._map_fact(view, "VARS/" + k)
@@ -477,12 +544,15 @@ class Resolver:
             f = "FILES/" + place(ns_path(L["TARGET"])[1], pre)
             out.append((f, f))
         elif k == "REG":
+            arches = L.get("ARCH") or [None]                   # (a key or value of one arch left out stays in the others)
             for p, vals in reg_tree(L).items():
-                if self._map_fact(view, "REG/" + p) is None:      # REG is taken where it is: the view only filters
+                if all(self._map_fact(view, "REG/" + p, ar or "") is None for ar in arches):   # REG is taken where it is: the view only filters
                     continue
                 if not vals:                                   # a key created ({}) or deleted (null) is the key's address
                     a = "REG/" + p.translate(_LO); out.append((a, a))
                 for v in (vals or {}):
+                    if all(leaves_out(view, "REG/" + p + "#" + v, ar or "") for ar in arches):
+                        continue
                     a = "REG/" + p.translate(_LO) + "#" + v.translate(_LO); out.append((a, a))
         elif k in ("DLL", "ENV", "VARS"):
             for n in L[k]:
@@ -497,9 +567,10 @@ class Resolver:
                 inner, unit = a0, None
                 if ns_path(a0)[0] == "REG" and "#" in a0:
                     inner, unit = a0.rsplit("#", 1)
-                m = self._map_files(view, inner, pre) if ns_path(inner)[0] == "FILES" else self._map_fact(view, inner)
+                rest = "#" + unit if unit is not None else ""
+                m = self._map_files(view, inner, pre, rest) if ns_path(inner)[0] == "FILES" else self._map_fact(view, inner, "", rest)
                 if m is not None:
-                    out.append(("KEEP/" + a0, "KEEP/" + m + ("#" + unit if unit is not None else "")))
+                    out.append(("KEEP/" + a0, "KEEP/" + m + rest))
         elif k == "EXEC":
             def walk(addr, v):
                 a = self._map_fact(view, addr)
@@ -620,7 +691,7 @@ class Resolver:
                     if ns != "FILES":
                         raise ValueError(f"NODE TARGET outside FILES: {tgt}")
                     sub = place(at, prefix)
-                v2 = within(view, L.get("TAKE"), at)
+                v2 = within(view, L.get("TAKE"), at, False, L.get("LEAVE"))
                 res = self._combine(res, self._compose(L["NODE"], v2, sub, onpath + (cid,)), self._occ(L["NODE"], v2, sub), "TAKE" in L)
             elif t == "INTO":
                 self._into_checks.append((cid, L["INTO"]))
@@ -631,11 +702,13 @@ class Resolver:
         return res
 
     # A fact's address through a view: each step's TAKE filters and renames it; facts are never re-rooted.
-    def _map_fact(self, view, addr):
+    def _map_fact(self, view, addr, arch="", kept=None):
         if not view_takes(view):
             return addr
         v = view
         while v:
+            if left_out(v, addr, arch, kept):
+                return None
             take, files_only = v[0], v[4]
             v = v[2]
             if files_only:                                  # a footprint never filters facts
@@ -647,11 +720,13 @@ class Resolver:
 
     # A FILES address through a view: each step's TAKE, then its TARGET — so an outer TAKE sees the inner node's
     # files where they landed in the node that placed them.
-    def _map_files(self, view, addr, prefix=""):
+    def _map_files(self, view, addr, prefix="", kept=None):
         if not view_takes(view):                           # no take: the composed placement alone
             return "FILES/" + place(ns_path(addr)[1], prefix)
         v = view
         while v:
+            if left_out(v, addr, "", kept):
+                return None
             take, at, files_only = v[0], v[1], v[4]
             v = v[2]
             a = self._taken(take, addr)
@@ -692,7 +767,7 @@ class Resolver:
                 ns, tp = ns_path(L.get("TARGET", "FILES"))
                 item = {"kind": k, "payload": L[k], "dir": s["dir"], "source": L.get("SOURCE"), "size": L.get("SIZE"),
                         "target": place(tp, prefix), "own": tp,
-                        "view": [[t, a] for t, a in view_steps(view)] if view_takes(view) else None,
+                        "view": [[t, a] + ([l] if l else []) for t, a, l in view_steps(view)] if view_takes(view) else None,
                         "from": s["from"], "at": s["at"]}
                 if k in ("DELTA", "CODED", "VIEW", "TREE") and "BASE_SOURCES" in L:   # its bases (a view: its content), by SOURCE CID, in order
                     item["base_sources"] = L["BASE_SOURCES"]
@@ -759,11 +834,11 @@ class Resolver:
                     unit = None                                     # a value of a key: <key>#<value> (13, like INI
                     if ns_path(a0)[0] == "REG" and "#" in a0:      # units); the default value is the empty name, "<key>#"
                         a0, unit = a0.rsplit("#", 1)
-                    a = self._map_files(view, a0, prefix) if ns_path(a0)[0] == "FILES" else self._map_fact(view, a0)
+                    rest = "#" + unit if unit is not None else ""
+                    a = self._map_files(view, a0, prefix, rest) if ns_path(a0)[0] == "FILES" else self._map_fact(view, a0, "", rest)
                     if a is None:
                         continue
-                    if unit is not None:
-                        a = a + "#" + unit
+                    a = a + rest
                     keep.pop(a, None); keep[a] = v
         return {"seq": seq, "reg": reg, "regkeys": regkeys, "dll": dll, "env": env, "exec": exe, "keep": keep,
                 "decls": decls, "order": [o[0] for o in self.order], "events": self.events, "when_vars": self.wv,
@@ -784,7 +859,7 @@ class Resolver:
         a = self._map_fact(view, addr)
         if a is not None:
             parts = a.split("/")[1:]                           # [label, field, …]
-            v = copy.deepcopy(value)
+            v = copy.deepcopy(pruned(view, addr, value))
             if len(parts) == 1:
                 exe.pop(parts[0], None)
                 if v is None:                                  # null deletes the entry (an inherited label renamed)
@@ -807,7 +882,7 @@ class Resolver:
         """REG is a path tree (07): key path (backslashes, the hive first) -> {value name: value}; {} creates the key;
         null deletes the key and all below it; a value null deletes the value. Addresses: REG/<key path>."""
         for p, vals in tree.items():
-            if self._map_fact(view, "REG/" + p) is None or "REG/" + p.translate(_LO) in exc:
+            if self._map_fact(view, "REG/" + p, arch or "") is None or "REG/" + p.translate(_LO) in exc:
                 continue
             if vals is None:
                 sub = p.translate(_LO)
@@ -820,7 +895,7 @@ class Resolver:
                 regkeys[(arch, p.translate(_LO))] = p
                 continue
             for k, v in vals.items():
-                if "REG/" + p.translate(_LO) + "#" + k.translate(_LO) in exc:
+                if "REG/" + p.translate(_LO) + "#" + k.translate(_LO) in exc or leaves_out(view, "REG/" + p + "#" + k, arch or ""):
                     continue
                 if v is None:
                     reg.pop((arch, p.translate(_LO), k.translate(_LO)), None)
@@ -862,10 +937,12 @@ def footprint_take(take):
     return out
 
 
-def within(view, take, at, files_only=False):
-    """files_only: a part's footprint (its INTO's TAKE) places files and never filters facts."""
+def within(view, take, at, files_only=False, leave=None):
+    """files_only: a part's footprint (its INTO's TAKE) places files and never filters facts. leave: the NODE layer's
+    LEAVE (gen 10's TAKE false), the addresses of the node it does not bring."""
     # (an empty TAKE takes NOTHING: "no TAKE = all, TAKE = exactly that"; the C++ fold's Takes())
-    return (take, at, view, take is not None or view_takes(view), files_only)
+    leave = leave or None
+    return (take, at, view, take is not None or bool(leave) or view_takes(view), files_only, leave)
 
 
 def view_takes(view):
@@ -875,14 +952,14 @@ def view_takes(view):
 
 def view_steps(view):
     while view:
-        yield view[0], view[1]
+        yield view[0], view[1], view[5]
         view = view[2]
 
 
 def view_key_steps(view):
     """The steps with their kind (a footprint's steps key apart from a NODE's: they treat facts differently)."""
     while view:
-        yield ("F" if view[4] else "") , view[0], view[1]
+        yield ("F" if view[4] else "") , view[0], view[1], view[5]
         view = view[2]
 
 
@@ -1526,6 +1603,25 @@ def fixtures():
                        "two": N([{"INTO": ["end"], "TAKE": [["FILES/C:/g/a.dll", "FILES/C:/g/b.dll"]]},
                                  {"INTO": ["end"], "TAKE": ["FILES/C:/g/b.dll"]}, {"FILE": "a.dll", "TARGET": "FILES/C:/g"}])},
          [("end", {}, ["rs"]), ("end", {}, ["pack"]), ("end", {}, ["two"])]),
+        # LEAVE (gen 10's TAKE false): a node taken whole less a file (its edit and its KEEP with it), a folder, one arch
+        # of a key, one value, an option, a field of an entry; through a node between (the leave-out reaches what that
+        # node takes too), under a TAKE (left out where the take finds it, before it renames), at a place
+        ("leave", {"base": N([Z("b"), {"EDIT": [{"MODE": "Overwrite", "VALUE": "x"}], "TARGET": "FILES/C:/g/v.txt"},
+                              {"EDIT": [{"MODE": "Overwrite", "VALUE": "y"}], "TARGET": "FILES/C:/g/w.txt"},
+                              {"KEEP": {"FILES/C:/g/v.txt": True, "FILES/C:/g/save/": True, "REG/HKCU\\K#u": True}},
+                              {"REG": {"HKCU\\K": {"a": "1", "u": "2"}, "HKCU\\K\\Sub": {"s": "3"}}, "ARCH": ["32", "64"]},
+                              {"VARS": {"o": {"DEFAULT": "1"}, "p": {"DEFAULT": "2"}}}, {"ENV": {"E": "1", "F": "2"}},
+                              {"EXEC": {"Play": {"HOST": "win32", "EXE": "C:/g/g.exe", "ARGS": ["-x"], "TILE": {"UID": "1", "TITLE": "T"}}}}]),
+                   "mid": N([{"NODE": "base"}, Z("m", "FILES/C:/g/data")]),
+                   "w": N([{"NODE": "mid", "LEAVE": ["FILES/C:/g/v.txt", "FILES/C:/g/data", "REG/64/HKCU\\K\\Sub", "REG/HKCU\\K#u",
+                                                     "VARS/p", "ENV/F", "EXEC/Play/ARGS", "KEEP/FILES/C:/g/save"]}]),
+                   "t": N([{"NODE": "base", "TAKE": [["FILES/C:/g", "FILES/D:/h"], "VARS"], "LEAVE": ["FILES/C:/g/w.txt", "VARS/o"]}]),
+                   "pl": N([{"NODE": "mid", "TARGET": "FILES/inst", "LEAVE": ["FILES/C:/g/data", "KEEP/REG/HKCU\\K"]}]),
+                   "two": N([{"NODE": "base", "LEAVE": ["FILES/C:/g/v.txt", "VARS/o"]}, {"NODE": "base"}]),
+                   # two takes alike but for their LEAVE are two occurrences, never one
+                   "same": N([{"NODE": "base", "TAKE": ["FILES", "VARS"], "LEAVE": ["FILES/C:/g/v.txt", "VARS/o"]},
+                              {"NODE": "base", "TAKE": ["FILES", "VARS"]}])},
+         [("w", {}, []), ("t", {}, []), ("pl", {}, []), ("two", {}, []), ("same", {}, [])]),
     ]
 
 

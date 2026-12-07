@@ -215,8 +215,16 @@ std::optional<std::set<std::string>> Provided(const Fold::Plan &P, const LaunchT
     const auto It = L.LayerOf.find(J);
     const std::set<std::string> *Names = It == L.LayerOf.end() ? nullptr : Tn.LowerOf(L, It->second);
     if (!Names) return std::nullopt;
+    //what the layer hides of itself (a re-provided copy's places, what a LEAVE leaves out) it does not provide: the
+    //layers below show there, as VidyaGodFS mounts it
+    std::vector<std::string> Hide;
+    for (const auto &H : L.S.layers[It->second].hide) Hide.push_back(ToLowerAscii(H));
     std::set<std::string> Out;
-    for (const auto &N : *Names) Out.insert(Pre + N);
+    for (const auto &N : *Names)
+    {
+        const std::string F = Pre + N;
+        if (std::none_of(Hide.begin(), Hide.end(), [&](const std::string &H) { return F == H || F.rfind(H + "/", 0) == 0; })) Out.insert(F);
+    }
     return Out;
 }
 
