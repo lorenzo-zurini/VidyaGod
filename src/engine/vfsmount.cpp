@@ -631,6 +631,15 @@ bool VfsMount::SpawnVidyagodfs(const nlohmann::ordered_json &Spec, const std::fi
     }
     return false;
 #else
+    //A mount already at (or under) the mountpoint, left by a run whose unmount failed: the helper cannot mount over it
+    //(it exits non-zero) and the wait below would read the old mount as this one, so the game would run on another
+    //build's files. Refused (the Packagizer's hash pass read Minecraft 1.21.5-pre2's files as pre3's this way, 12-07).
+    if (const auto Old = Sessions::MountpointsUnder(Mountpoint); !Old.empty())
+    {
+        LogErr("VfsMount::SpawnVidyagodfs", "something is already mounted at " + Old.front() + " (left by an earlier run?): "
+               "not mounting over it, or this launch would read its files");
+        return false;
+    }
     std::filesystem::create_directories(Mountpoint);   // FUSE mounts onto an existing empty dir
     const std::vector<std::string> Args = HelperArgs(SpecPath, Mountpoint, WatchPid, Uncached);
     //Said from the command line itself (the launch matrix reads it): what the helper is given, not what was meant.
@@ -639,6 +648,11 @@ bool VfsMount::SpawnVidyagodfs(const nlohmann::ordered_json &Spec, const std::fi
     int result = RunCommand(Helper, Args);
     LogOut("VfsMount::SpawnVidyagodfs", "vidyagodfs spawn exit: " + std::to_string(result));
     if (OutPid) *OutPid = 0;   // Linux unmounts by mountpoint (fusermount3), not by pid
+    if (result != 0)   // the helper exits 0 only once its mount is live (it daemonizes then)
+    {
+        LogErr("VfsMount::SpawnVidyagodfs", "vidyagodfs exited " + std::to_string(result) + ": " + Mountpoint.string() + " is not mounted");
+        return false;
+    }
     for (int i = 0; i < 50; ++i)
     {
         if (!Sessions::MountpointsUnder(Mountpoint).empty()) return true;
