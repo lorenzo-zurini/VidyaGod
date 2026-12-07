@@ -492,15 +492,18 @@ TEST(node10_a_take_false_matches_file_and_dll_names_in_any_case)
 // * A layer does not provide what it hides, and provides its files where its mounts put them: an end's own edit of a
 //   file, then a node taken after it whole but that file, is not beneath anything; the same end without the false is
 //   refused for it — through a TAKE that renames the folder too.
-// * A false that leaves out nothing there (a typo; an option's name in the wrong case) is refused; so is one that
-//   leaves out a place the package KEEPs (a kept folder); a file left out inside a kept folder is not (MW4 Mercenaries).
+// * A false that leaves out nothing there under any of its options (a typo; an option's name in the wrong case) is
+//   refused — a file and an option behind a non-default enum choice are there; so is one that leaves out a place the
+//   package KEEPs (a kept folder); a file left out inside a kept folder is not (MW4 Mercenaries).
 //Teeth: let a hidden file count as provided; read names under the layer's own target, not its mounts; accept an entry
-//that matches nothing; accept leaving out a kept folder; refuse a file inside a kept folder.
+//that matches nothing; accept leaving out a kept folder; refuse a file inside a kept folder; judge only the default
+//composition (the enum's file).
 TEST(node10_validate_reads_a_left_out_file_as_the_mount_does)
 {
     const fs::path D = Fresh("leaveval");
     const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/f.txt":[1,"bafyF"],"%GameDir%/g.txt":[1,"bafyG"],"%GameDir%/Saves/s.sav":[1,"bafyS"],
-        "%GameDir%/d/x.txt":[1,"bafyX"],"%GameDir%/d/y.txt":[1,"bafyY"]},"VARS":{"o":{"DEFAULT":"1"}},"KEEP":{"FILES/%GameDir%/Saves/":true}})J");
+        "%GameDir%/d/x.txt":[1,"bafyX"],"%GameDir%/d/y.txt":[1,"bafyY"]},"VARS":{"o":{"DEFAULT":"1"},"lang":{"DEFAULT":"en","UI":{"CONTROL":"enum","VALUES":["en","de"]}}},
+        "KEEP":{"FILES/%GameDir%/Saves/":true},"WHEN":{"%lang%==de":{"FILES":{"%GameDir%/de.txt":[1,"bafyDe"]},"VARS":{"de_only":{"DEFAULT":"1"}}}}})J");
     const std::string BaseCid = CidOf(Write(D / "Base.json", Base));
     std::map<std::string, std::string> Cids;
     const auto End = [&](const std::string &Name, json Take, const std::string &Edit) {
@@ -517,6 +520,7 @@ TEST(node10_validate_reads_a_left_out_file_as_the_mount_does)
     End("Typo", T({ {BaseCid, true}, {BaseCid + "/FILES/%GameDir%/nothere.txt", false} }), "");
     End("Option", T({ {BaseCid, true}, {BaseCid + "/VARS/O", false} }), "");
     End("Kept", T({ {BaseCid, true}, {BaseCid + "/FILES/%GameDir%/saves", false} }), "");
+    End("Lang", T({ {BaseCid, true}, {BaseCid + "/FILES/%GameDir%/de.txt", false}, {BaseCid + "/VARS/de_only", false} }), "");
     End("InKept", T({ {BaseCid, true}, {BaseCid + "/FILES/%GameDir%/Saves/s.sav", false}, {BaseCid + "/VARS/o", false} }), "");
     NodeIndex Idx;
     ManifestModel::ScanBundleNodes(D, Idx);
@@ -535,6 +539,6 @@ TEST(node10_validate_reads_a_left_out_file_as_the_mount_does)
     CHECK(Has("Option", "holds nothing there"));
     CHECK(Has("Kept", "KEEPs"));
     CHECK(!Has("InKept", "KEEPs") && !Has("InKept", "holds nothing"));
-    for (const char *N : { "Left", "MovedLeft" }) CHECK(!Has(N, "holds nothing") && !Has(N, "KEEPs"));
+    for (const char *N : { "Left", "MovedLeft", "Lang" }) CHECK(!Has(N, "holds nothing") && !Has(N, "KEEPs"));   // (Lang: behind an enum choice)
     fs::remove_all(D);
 }

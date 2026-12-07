@@ -247,23 +247,50 @@ std::optional<std::set<std::string>> Provided(const Fold::Plan &P, const LaunchT
     return Out;
 }
 
-//A NODE layer's LEAVE (gen 10's TAKE false), judged on what the node it takes holds, composed on its own (its default
-//options, and every bool option on): an entry that leaves out nothing there is a typo, the wrong case of a name that
-//is case-sensitive, the other ARCH, or a false meant for another TAKE; an entry that leaves out a place the package
+//(Cache: each layer's provided files, read once per plan — Covers is asked for every pair of an edit and a layer)
+using ProvidedCache = std::map<size_t, std::optional<std::set<std::string>>>;
+const std::optional<std::set<std::string>> &ProvidedOnce(const Fold::Plan &P, const LaunchTree &L, size_t J, TreeNames &Tn, ProvidedCache &Cache)
+{
+    if (const auto It = Cache.find(J); It != Cache.end()) return It->second;
+    return Cache.emplace(J, Provided(P, L, J, Tn)).first->second;
+}
+
+//A NODE layer's LEAVE (gen 10's TAKE false), judged on what the node it takes holds, composed on its own under every
+//branch whatever its condition (each layer's WHEN dropped: a language's files behind an enum choice are the node's too),
+//and as it composes by default: an entry that leaves out nothing there is a typo, the wrong case of a name that is
+//case-sensitive, the other ARCH, or a false meant for another TAKE; an entry that leaves out a place the package
 //KEEPs (a kept folder, a kept file, a KEEP entry) would hide the user's state there — refused. A file left out inside a
 //kept folder is not: the folder stays kept.
 std::vector<std::string> LeaveFaults(const Fold::Library &Lib, const std::string &Ref, const nlohmann::ordered_json &Leave, TreeNames &Tn)
 {
     std::vector<std::string> Out;
     if (!Lib.Find(Ref) || !Leave.is_array()) return Out;
+    //every branch: the nodes it reaches (through any NODE layer), each with its layers' conditions dropped
+    std::deque<nlohmann::ordered_json> Open;
+    Fold::Library Every = Lib;
+    {
+        std::vector<std::string> Todo = { Ref };
+        std::set<std::string> Seen;
+        while (!Todo.empty())
+        {
+            const std::string C = Todo.back(); Todo.pop_back();
+            const Fold::Library::Entry *En = Lib.Find(C);
+            if (!En || !Seen.insert(C).second || !En->Node->contains("LAYERS")) continue;
+            Open.push_back(*En->Node);
+            for (auto &L : Open.back()["LAYERS"])
+            {
+                if (L.is_object()) L.erase("WHEN");
+                if (L.is_object() && L.contains("NODE") && L["NODE"].is_string()) Todo.push_back(L["NODE"].get<std::string>());
+            }
+            Every.Nodes[C] = { &Open.back(), En->Dir };
+        }
+    }
     std::vector<Fold::Plan> Plans;
+    Plans.push_back(Fold::Resolve(Every, Ref));
     Plans.push_back(Fold::Resolve(Lib, Ref));
-    Fold::Vars AllOn;
-    for (const auto &[K, D] : Plans[0].Decls.items())
-        if (D.is_object() && D.contains("UI") && D["UI"].is_object() && D["UI"].value("CONTROL", std::string()) == "bool") AllOn[K] = "1";
-    if (!AllOn.empty()) Plans.push_back(Fold::Resolve(Lib, Ref, AllOn));
     std::vector<LaunchTree> Trees;
     for (const Fold::Plan &P : Plans) Trees.push_back(LaunchTree::Of(P));
+    std::vector<ProvidedCache> Prov(Plans.size());
     for (const auto &E : Leave)
     {
         if (!E.is_string()) continue;
@@ -290,7 +317,7 @@ std::vector<std::string> LeaveFaults(const Fold::Library &Lib, const std::string
                 {
                     const Fold::Item &I = P.Seq[J];
                     if (I.Kind == "EDIT") { Hit = UnderF(I.Target); continue; }
-                    if (const auto Pv = Provided(P, L, J, Tn)) { for (const auto &F : *Pv) if (UnderF(F)) { Hit = true; break; } }
+                    if (const auto &Pv = ProvidedOnce(P, L, J, Tn, Prov[Pi])) { for (const auto &F : *Pv) if (UnderF(F)) { Hit = true; break; } }
                     else Hit = I.Target.empty() || UnderF(I.Target) || Fp.rfind(ToLowerAscii(I.Target) + "/", 0) == 0;   // (its names unknown here: it may)
                 }
                 for (const auto &[K, V] : P.Keep.items()) Hit = Hit || (K.rfind("FILES/", 0) == 0 && UnderF(K.substr(6)));
@@ -312,13 +339,13 @@ std::vector<std::string> LeaveFaults(const Fold::Library &Lib, const std::string
             Out.push_back("TAKE leaves out '" + A + "' of node '" + Ref + "', which drops what the package KEEPs ('" + Kept + "'): the user's "
                           "state there would be hidden — leave out the files inside a kept folder, never the kept place");
         else if (!Hit)
-            Out.push_back("TAKE leaves out '" + A + "' of node '" + Ref + "', which holds nothing there (its default options, or every "
-                          "option on) — a typo, the other ARCH, or a name whose case counts (an option, a variable, an entry)");
+            Out.push_back("TAKE leaves out '" + A + "' of node '" + Ref + "', which holds nothing there under any of its options — a "
+                          "typo, the other ARCH, or a name whose case counts (an option, a variable, an entry)");
     }
     return Out;
 }
 
-bool Covers(const Fold::Plan &P, const LaunchTree &L, size_t J, const std::string &File, TreeNames &Tn)
+bool Covers(const Fold::Plan &P, const LaunchTree &L, size_t J, const std::string &File, TreeNames &Tn, ProvidedCache &Cache)
 {
     //a layer read only for its bytes (a coded stream's content, a delta's base) or mounted nowhere replaces no file
     const auto Lo = L.LayerOf.find(J);
@@ -326,7 +353,7 @@ bool Covers(const Fold::Plan &P, const LaunchTree &L, size_t J, const std::strin
     const std::string F = ToLowerAscii(File);
     //a coded stream is one file, its NAME at its target: known without reading anything
     if (P.Seq[J].Kind == "CODED") return F == ToLowerAscii(P.Seq[J].Target.empty() ? P.Seq[J].Name : P.Seq[J].Target + "/" + P.Seq[J].Name);
-    const auto Pv = Provided(P, L, J, Tn);
+    const auto &Pv = ProvidedOnce(P, L, J, Tn, Cache);
     if (!Pv)
     {
         const std::string T = ToLowerAscii(P.Seq[J].Target);
@@ -815,11 +842,12 @@ void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<s
                 if (!Ops.is_array() || Ops.empty()) return false;
                 for (const auto &O : Ops) if (!O.is_object() || O.value("MODE", std::string()) != "Delete") return false;
                 return true; };
+            ProvidedCache Prov;
             for (size_t I = 0; I < P.Seq.size(); ++I)
             {
                 if (P.Seq[I].Kind != "EDIT" || RemovalOnly(P.Seq[I].Ops)) continue;
                 for (size_t J = I + 1; J < P.Seq.size(); ++J)
-                    if (P.Seq[J].Kind != "EDIT" && Covers(P, Lt, J, P.Seq[I].Target, Wk.Tree))
+                    if (P.Seq[J].Kind != "EDIT" && Covers(P, Lt, J, P.Seq[I].Target, Wk.Tree, Prov))
                     {
                         Once(Res.Errors, Tag + ": the EDIT of '" + P.Seq[I].Target + "' (from '" + P.Seq[I].From + "') lies beneath '"
                              + P.Seq[J].Payload + "', which replaces that file — move the EDIT above it");
