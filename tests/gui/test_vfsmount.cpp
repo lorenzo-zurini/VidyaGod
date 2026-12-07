@@ -336,6 +336,26 @@ private slots:
         QVERIFY2(!std::filesystem::exists(CP.UserDataPath / "Lantern data"), "a dry run makes no kept folder in USERDATA");
     }
 
+    // A row naming its in-package runner's node brings the runner's zip a second time (Bloodborne's Lantern row):
+    // the lower identical copy is wholly hidden by the higher one and is dropped; a different layer between them stays.
+    void an_identical_lower_layer_is_dropped()
+    {
+        ContainerParams CP = Make();
+        CP.SubComponentsArray = json::array({ ZipLayer("runner.zip", "__lantern"), ZipLayer("game.zip", "ps4/20960"),
+                                              ZipLayer("runner.zip", "__lantern") });
+        const json Spec = VfsMount::BuildLayerSpec(CP);
+        int Runner = 0, Game = 0, GameAt = -1, RunnerAt = -1;
+        for (size_t I = 0; I < Spec["layers"].size(); ++I)
+        {
+            const std::string T = Spec["layers"][I].value("target", std::string());
+            if (T == "__lantern") { ++Runner; RunnerAt = int(I); }
+            if (T == "ps4/20960") { ++Game; GameAt = int(I); }
+        }
+        QCOMPARE(Runner, 1);
+        QCOMPARE(Game, 1);
+        QVERIFY2(RunnerAt > GameAt, "the copy kept is the higher one: priorities stay as they were");
+    }
+
     // ---- the writable branch ----
 
     void the_write_layer_is_ephemeral_by_default()

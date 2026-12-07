@@ -237,3 +237,4 @@ vgdelta::DeltaByteSource::release         # gives a delta's flat map pages back 
 vgdelta::HeldSegBytes                     # accounting of flat maps held in memory (every mount); a test probe
 vgdelta::SegMemoryBudget                  # read from VGFS_SEG_MEMORY_MB: no command
 vgdelta::SetSegMemoryBudget               # a test hook / VGFS_SEG_MEMORY_MB: no command
+UsableMemory                              # the memory a process may use (the cgroup cap when lower): sizes the caches, no command

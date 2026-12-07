@@ -348,6 +348,18 @@ nlohmann::ordered_json VfsMount::BuildLayerSpec(struct ContainerParams &Containe
         Layers.push_back({{"type", "dir"}, {"source", Kept.string()}, {"target", D.Path}, {"rw", !ContainerParams.DryRun}});
     }
 
+    //A read-only layer identical to one above it (every field: type, source, target, ...) is wholly hidden by it: the
+    //lower copy is dropped. A row that names its in-package runner's NODE brings the runner's zip a second time
+    //(Bloodborne's Lantern and bbport rows, 12-07); the view and every priority stay the same, one mount layer fewer.
+    for (size_t I = 0; I < Layers.size();)
+    {
+        bool Hidden = false;
+        if (!Layers[I].value("rw", false))
+            for (size_t J = I + 1; J < Layers.size() && !Hidden; ++J) Hidden = Layers[J] == Layers[I];
+        if (Hidden) Layers.erase(I);
+        else ++I;
+    }
+
     //The mount plan IS the game's filesystem, and its ORDER IS PRIORITY — yet until now it was assembled and handed
     //to the FUSE helper without ever being stated. Print it: index, type, rw, target, source, and whether the source
     //actually exists. A layer whose source is gone mounts EMPTY and succeeds, so the game just quietly misses those
