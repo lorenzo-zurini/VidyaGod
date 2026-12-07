@@ -20,6 +20,12 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+#include "memlimit.h"
 
 namespace fs = std::filesystem;
 using json = nlohmann::ordered_json;
@@ -55,6 +61,119 @@ std::vector<std::shared_ptr<ByteSource>> SideFiles(const json &A)
 }
 
 int ReadSide(void *C, uint64_t At, void *B, size_t N) { return static_cast<ByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; }
+
+// ---- `cids code-batch`: many containers coded (or listed) by one process ----
+// One job's bytes: a file ("path"), or extents of it ({"path", "extents": [[at, n], …]}: a member lying in a decoded
+// content or in its container, read where it lies, never copied out)
+std::shared_ptr<ByteSource> JobBytes(const json &J)
+{
+    const std::string P = J.is_string() ? J.get<std::string>() : J.value("path", std::string());
+    HostIO::Fd Fd = HostIO::Open(P, O_RDONLY);
+    if (Fd < 0) throw std::runtime_error("cannot read " + P);
+    HostIO::Stat St; HostIO::Fstat(Fd, St);
+    std::shared_ptr<ByteSource> F = std::make_shared<FdByteSource>(Fd, St.size, true);
+    if (!J.is_object() || !J.contains("extents")) return F;
+    std::vector<std::shared_ptr<ByteSource>> Parts;
+    for (const auto &E : J["extents"])
+    {
+        const uint64_t At = E.at(0).get<uint64_t>(), N = E.at(1).get<uint64_t>();
+        if (At > F->size() || N > F->size() - At) throw std::runtime_error("extents past the end of " + P);
+        Parts.push_back(std::make_shared<SliceByteSource>(F, At, N));
+    }
+    if (Parts.size() == 1) return Parts[0];
+    return std::make_shared<ConcatByteSource>(Parts);
+}
+
+std::string CidOf(ByteSource &S)
+{
+    uint64_t At = 0;
+    return Cid::OfContent([&](char *B, size_t N) -> size_t { const ssize_t K = S.pread(B, N, At); if (K <= 0) return 0; At += (uint64_t)K; return (size_t)K; });
+}
+
+// A plugin's members as `cids plugins --file` prints them
+json MembersJson(const std::vector<plugins::Member> &Ms)
+{
+    json L = json::array();
+    for (const auto &M : Ms)
+    {
+        json E = json::array(); for (const auto &Ex : M.extents) E.push_back(json::array({ Ex.at, Ex.n }));
+        L.push_back({ {"path", M.path}, {"size", M.size}, {"kind", M.kind}, {"in", M.where == VG_IN_CONTAINER ? "container" : "content"}, {"extents", std::move(E)} });
+    }
+    return L;
+}
+
+// op "list": the plugins that recognise the bytes (all, or "enc" [+ "version"] only), each with its members or its
+// error, as `cids plugins --file` (only the recognising rows)
+json BatchList(const json &J)
+{
+    auto F = JobBytes(J.at("input"));
+    std::vector<std::shared_ptr<ByteSource>> Sides;
+    for (const auto &S : J.value("sides", json::array())) Sides.push_back(JobBytes(S));
+    const std::string Only = J.value("enc", std::string());
+    const uint32_t OnlyV = J.value("version", 0u);
+    vg_reader R{ F.get(), F->size(), &ReadSide };
+    json Rows = json::array();
+    for (const vg_plugin *const *P = vg_plugins; *P; ++P)
+    {
+        if (!Only.empty() && (Only != (*P)->name || (OnlyV && OnlyV != (*P)->version))) continue;
+        if ((*P)->recognise(&R) != 1) continue;
+        json X = { {"name", (*P)->name}, {"version", (*P)->version}, {"recognises", true},
+                   {"codes", (*P)->nsides ? (*P)->decode_sides != nullptr : (*P)->decode != nullptr}, {"sides", (*P)->nsides} };
+        if (Sides.size() != (*P)->nsides)
+            X["error"] = std::string((*P)->name) + " reads " + std::to_string((*P)->nsides) + " side input(s); the job gave " + std::to_string(Sides.size());
+        else
+        {
+            std::vector<plugins::Member> Ms; std::string Err;
+            if (!plugins::List(**P, *F, Ms, Err, Sides)) X["error"] = Err;
+            X["members"] = MembersJson(Ms);
+        }
+        Rows.push_back(std::move(X));
+    }
+    return json{{"plugins", std::move(Rows)}};
+}
+
+// op "code": as `cids code` (content and record written, their CIDs), then the container made again from them by the
+// plugin's encoder, as a coded recipe reads it (plugins::CodedSource), and checked against its CID ("checked")
+json BatchCode(const json &J)
+{
+    const vg_plugin *P = plugins::Find(J.at("enc").get<std::string>(), J.value("version", 1u));
+    if (!P) throw std::runtime_error("this build has no plugin " + J.at("enc").get<std::string>() + " " + std::to_string(J.value("version", 1u)));
+    if (!(P->nsides ? P->decode_sides != nullptr : P->decode != nullptr)) throw std::runtime_error(std::string(P->name) + " lists only: nothing to code");
+    auto F = JobBytes(J.at("input"));
+    std::vector<std::shared_ptr<ByteSource>> Sides;
+    for (const auto &S : J.value("sides", json::array())) Sides.push_back(JobBytes(S));
+    if (Sides.size() != P->nsides) throw std::runtime_error(std::string(P->name) + " reads " + std::to_string(P->nsides) + " side input(s); the job gave " + std::to_string(Sides.size()));
+    vg_reader R{ F.get(), F->size(), &ReadSide };
+    if (P->recognise(&R) != 1) throw std::runtime_error(std::string("not ") + P->name);
+    struct Out { FILE *F = nullptr; static int W(void *C, const void *B, size_t N) { return std::fwrite(B, 1, N, static_cast<Out *>(C)->F) == N ? VG_OK : VG_ERR; } };
+    const std::string CP = J.at("content").get<std::string>(), RP = J.at("record").get<std::string>();
+    Out Oc{ std::fopen((CP + ".part").c_str(), "wb") }, Or{ std::fopen((RP + ".part").c_str(), "wb") };
+    std::error_code Ec;
+    auto Drop = [&] { if (Oc.F) std::fclose(Oc.F); if (Or.F) std::fclose(Or.F); Oc.F = Or.F = nullptr; fs::remove(CP + ".part", Ec); fs::remove(RP + ".part", Ec); };
+    if (!Oc.F || !Or.F) { Drop(); throw std::runtime_error("cannot write " + CP + " or " + RP); }
+    vg_writer Wc{ &Oc, &Out::W }, Wr{ &Or, &Out::W };
+    std::vector<vg_reader> Sr;
+    for (const auto &X : Sides) Sr.push_back({ X.get(), X->size(), &ReadSide });
+    char E[512] = {};
+    const int Rc = P->nsides ? P->decode_sides(&R, Sr.data(), &Wc, &Wr, E, sizeof E) : P->decode(&R, &Wc, &Wr, E, sizeof E);
+    const bool Closed = std::fclose(Oc.F) == 0 && std::fclose(Or.F) == 0; Oc.F = Or.F = nullptr;
+    if (Rc != VG_OK || !Closed) { Drop(); throw std::runtime_error(std::string(P->name) + " refused it: " + (Rc != VG_OK ? E : "a write failed")); }
+    fs::rename(CP + ".part", CP, Ec); if (!Ec) fs::rename(RP + ".part", RP, Ec);
+    if (Ec) { Drop(); throw std::runtime_error("cannot write " + CP + ": " + Ec.message()); }
+    uint64_t Nc = 0, Nr = 0;
+    const std::string Ck = CidOf(*F), Cc = Cid::OfFile(CP, &Nc), Cr = Cid::OfFile(RP, &Nr);
+    json Res = { {"container", {{"cid", Ck}, {"size", F->size()}}}, {"content", {{"cid", Cc}, {"size", Nc}}}, {"record", {{"cid", Cr}, {"size", Nr}}},
+                 {"plugin", P->name}, {"version", P->version} };
+    if (J.value("check", true))
+    {
+        std::string Err;
+        auto Src = plugins::CodedSource(*P, JobBytes(json(CP)), JobBytes(json(RP)), Err, Sides);
+        const std::string Got = Src ? CidOf(*Src) : std::string();
+        Res["checked"] = Src && Got == Ck && Src->size() == F->size();
+        if (!Res["checked"].get<bool>()) Res["why"] = Src ? "made other bytes (" + Got + ")" : Err;
+    }
+    return Res;
+}
 }
 
 VG_COMMANDS
@@ -225,7 +344,80 @@ VG_COMMANDS
         }, {} });
 
     Command::Register({
-        "cids warm", "work out the CID cache of every package folder under a library root, ahead of the launches that read it",
+        "cids code-batch", "many containers coded (as `cids code`, each checked) or listed (as `cids plugins --file`) by one process",
+        "JOBS is a JSON list; each job {\"op\": \"code\" or \"list\", \"input\": BYTES, \"enc\", \"version\", \"sides\": [BYTES, …], "
+        "\"content\", \"record\", \"check\"}, BYTES a path or {\"path\", \"extents\": [[at, n], …]} (a member read where it "
+        "lies). code: the plugin of enc/version writes the content and record (refused unless its encoder gives the "
+        "container back), then (unless \"check\": false) the container is made again from them as a coded recipe reads "
+        "it and checked against its CID. list: the plugins that recognise the bytes (all, or enc [version] only, with the "
+        "sides given) and their members. Jobs run on --threads threads while their estimated memory (16 MiB and 8 times "
+        "their bytes each) fits --mem-mb, in job order; one bigger runs alone. Each job's result is one JSON line of --out "
+        "(\"job\": its index, \"ok\", \"error\" or what it made), in the order they finish; it prints the counts.",
+        { AsPath(Pos("jobs", "the jobs (a JSON list)")), AsPath(Opt("out", "where each job's result goes (JSON lines)", Type::String, true)),
+          Opt("threads", "jobs at once (default 4)", Type::Int), Opt("mem-mb", "what the jobs at once may take, in MiB (default 512)", Type::Int) },
+        { "cids code-batch jobs.json --out results.jsonl", "cids code-batch zs.json --out zs.jsonl --threads 8 --mem-mb 1024" },
+        { "plugins::List", "plugins::CodedSource", "Cid::OfContent", "Cid::OfFile" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const json Jobs = json::parse(ReadText(Command::Str(A, "jobs")), nullptr, false);
+            if (!Jobs.is_array()) throw Command::BadArgs(Command::Str(A, "jobs") + " is not a JSON list of jobs");
+            FILE *O = std::fopen(Command::Str(A, "out").c_str(), "wb");
+            if (!O) throw Command::BadArgs("cannot write " + Command::Str(A, "out"));
+            const size_t T = (size_t)std::clamp<long long>(Command::Int(A, "threads", 4), 1, 64);
+            const uint64_t Budget = std::max<uint64_t>(16, std::min<uint64_t>((uint64_t)std::max<long long>(1, Command::Int(A, "mem-mb", 512)), UsableMemory() / 2 >> 20)) << 20;
+            const double T0 = Now();
+            std::atomic<size_t> Next{ 0 }, Ok{ 0 }, Failed{ 0 }, Unchecked{ 0 };
+            std::mutex Mu; std::condition_variable Cv;
+            size_t Turn = 0, Running = 0; uint64_t Free = Budget;       // (memory taken in job order: none starves)
+            auto Weight = [&](const json &J) -> uint64_t {               // a job's estimate: 16 MiB and 8 times its bytes
+                uint64_t N = 0;
+                try { const json &I = J.at("input");
+                      if (I.is_object() && I.contains("extents")) { for (const auto &E : I["extents"]) N += E.at(1).get<uint64_t>(); }
+                      else { std::error_code Ec; N = fs::file_size(I.is_string() ? I.get<std::string>() : I.value("path", std::string()), Ec); if (Ec) N = 0; } }
+                catch (const std::exception &) {}
+                return std::min<uint64_t>(Budget, (16u << 20) + 8 * N);
+            };
+            auto Work = [&] {
+                for (size_t K; (K = Next.fetch_add(1)) < Jobs.size();)
+                {
+                    const json &J = Jobs[K];
+                    const uint64_t W = Weight(J);
+                    uint64_t Took = 0;
+                    {
+                        std::unique_lock<std::mutex> L(Mu);
+                        Cv.wait(L, [&] { return Turn == K && (Free >= W || Running == 0); });
+                        Took = std::min(Free, W); Free -= Took; ++Running; ++Turn; Cv.notify_all();
+                    }
+                    const double S0 = Now();
+                    json R;
+                    try
+                    {
+                        const std::string Op = J.value("op", std::string("code"));
+                        if (Op == "code") R = BatchCode(J);
+                        else if (Op == "list") R = BatchList(J);
+                        else throw std::runtime_error("no op '" + Op + "' (code or list)");
+                        R["ok"] = true;
+                    }
+                    catch (const std::exception &E) { R = json{{"ok", false}, {"error", std::string(E.what()).substr(0, 600)}}; }
+                    R["job"] = K; R["seconds"] = Now() - S0;
+                    (R["ok"].get<bool>() ? Ok : Failed)++;
+                    if (R.contains("checked") && !R["checked"].get<bool>()) ++Unchecked;
+                    const std::string Line = R.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+                    std::lock_guard<std::mutex> L(Mu);
+                    std::fwrite(Line.data(), 1, Line.size(), O); std::fflush(O);   // (each result kept should the process die)
+                    Free += Took; --Running; Cv.notify_all();
+                }
+            };
+            std::vector<std::thread> Ts;
+            for (size_t I = 0; I < std::min(T, std::max<size_t>(1, Jobs.size())); ++I) Ts.emplace_back(Work);
+            for (auto &X : Ts) X.join();
+            const bool Written = std::fclose(O) == 0;
+            if (!Written) throw std::runtime_error("cannot write " + Command::Str(A, "out"));
+            return json{{"jobs", Jobs.size()}, {"ok", Ok.load()}, {"failed", Failed.load()}, {"not_checked", Unchecked.load()},
+                        {"threads", Ts.size()}, {"mem_mb", Budget >> 20}, {"seconds", Now() - T0}};
+        }, {} });
+
+    Command::Register({
+        "cids warm","work out the CID cache of every package folder under a library root, ahead of the launches that read it",
         "A launch reads the cache of the folders it mounts and works out what is missing on the spot (every storage file "
         "hashed once). This does it beforehand, folder by folder: the first launch of a package then mounts at once. Folders "
         "already current cost a stat per file. Default root: <data root>/LIBRARY. --gen10-only: only folders holding a gen 10 node.",
