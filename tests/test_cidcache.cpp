@@ -644,3 +644,34 @@ TEST(cidcache_native_plugins_open_and_code_through_the_cache)
       CHECK(!std::any_of(F2.begin(), F2.end(), [&](const CidCache::Produced &X) { return X.Cid == CidOf(ZipB) && X.Recipe["kind"] == "coded"; })); }
     fs::remove_all(D); fs::remove_all(Src); fs::remove_all(Cache); fs::remove_all(Zip.parent_path());
 }
+
+//What Recipes has checked is kept as it goes, not only when it returns: a check cut short (12-08: TotK's validate killed at
+//its memory limit after an hour) starts again where it stopped. Every RecipeSaveSeconds; 0 here: after each check.
+//Teeth: keep it only at the end (one save, after both); drop the last save (the second check never kept).
+TEST(cidcache_what_recipes_checked_is_kept_as_it_goes)
+{
+    const fs::path Store = Fresh("gstore"), Cache = Fresh("gcache");
+    const std::string A = "first file's bytes", B = "second file's bytes, other ones";
+    const std::string CA = CidOf(A), CB = CidOf(B);
+    std::string Err;
+    const std::string ZA = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(A.data()), A.size(), Err);
+    const std::string ZB = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(B.data()), B.size(), Err);
+    StoreZip(Store / "s.vgtz", { {"TREE.txt", "VGTREE 2\nnew\ta.dat\t" + std::to_string(A.size()) + "\t" + CA + "\tadd/a.zst\nnew\tb.dat\t"
+                                   + std::to_string(B.size()) + "\t" + CB + "\tadd/b.zst\n"}, {"add/a.zst", ZA}, {"add/b.zst", ZB} });
+    const auto Kept = [&]() { std::ifstream In(Cache / "checked.json", std::ios::binary); if (!In) return size_t(0);
+                              const nlohmann::json J = nlohmann::json::parse(In, nullptr, false); return J.is_object() ? J.size() : size_t(0); };
+    std::vector<size_t> Seen;
+    CidCache::OnRecipesSaved = [&]() { Seen.push_back(Kept()); };
+    const int Was = CidCache::RecipeSaveSeconds;
+    CidCache::RecipeSaveSeconds = 0;
+    { std::set<std::string> M; const nlohmann::json R = CidCache::Recipes({ Store }, { CA, CB }, Cache, M); CHECK(M.empty()); CHECK(R.contains(CA) && R.contains(CB)); }
+    CHECK(Seen.size() == 2);
+    CHECK(Seen.size() == 2 && Seen[0] == 1 && Seen[1] == 2);   // the first kept before the second was checked
+    //once a minute (the default): one save, when it returns, with both
+    fs::remove_all(Cache); fs::create_directories(Cache); Seen.clear();
+    CidCache::RecipeSaveSeconds = 60;
+    { std::set<std::string> M; CidCache::Recipes({ Store }, { CA, CB }, Cache, M); CHECK(M.empty()); }
+    CHECK(Seen.size() == 1 && Seen[0] == 2);
+    CidCache::RecipeSaveSeconds = Was; CidCache::OnRecipesSaved = nullptr;
+    fs::remove_all(Store); fs::remove_all(Cache);
+}

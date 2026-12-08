@@ -28,6 +28,9 @@ using nlohmann::json;
 
 namespace CidCache
 {
+int RecipeSaveSeconds = 60;
+std::function<void()> OnRecipesSaved;
+
 namespace
 {
 
@@ -704,17 +707,26 @@ json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> 
     for (size_t I = 0; I < Abs.size(); ++I) By[Cids[I]].push_back({ &Abs[I], &States[I] });
     for (auto &[C, Rs] : By) std::stable_sort(Rs.begin(), Rs.end(), [](const Candidate &A, const Candidate &B) { return Preference(*A.R) < Preference(*B.R); });
     json Fresh = json::object();
-    const auto Chosen = Choose(By, [&](const std::string &C, const json &R, Made M, const std::string &Why) {
-        if (M != Made::Unread) { Fresh[RecipeKey(C, R)] = M == Made::Yes ? json(true) : json({ {"wrong", kJudge} }); NewChecks = true; }   // (a read that failed: tried again)
-        if (M != Made::Yes) LogWarn("CidCache::Recipes", "a recipe that should make " + C + (M == Made::Wrong ? " does not: " : " does not read now: ") + Why); });
-    if (NewChecks)
-    {   //read again under the lock and merged: two launches checking at once keep both
+    //What was checked is kept as it goes (every minute), not only at the end: a check cut short (a validate killed at its
+    //memory limit, 12-08 TotK after an hour of checks) starts again where it stopped, each recipe still checked once.
+    //Read again under the lock and merged: two launches checking at once keep both.
+    auto LastSave = std::chrono::steady_clock::now();
+    const auto Save = [&]() {
+        if (Fresh.empty()) return;
         std::lock_guard<std::mutex> G(CacheLock());
         json Now = json::object();
         { std::ifstream In(VF, std::ios::binary); if (In) { Now = json::parse(In, nullptr, false); if (!Now.is_object()) Now = json::object(); } }
         for (const auto &[K, V] : Fresh.items()) Now[K] = V;
         WriteAtomically(VF, Now.dump());
-    }
+        Fresh = json::object();
+        LastSave = std::chrono::steady_clock::now();
+        if (OnRecipesSaved) OnRecipesSaved();
+    };
+    const auto Chosen = Choose(By, [&](const std::string &C, const json &R, Made M, const std::string &Why) {
+        if (M != Made::Unread) { Fresh[RecipeKey(C, R)] = M == Made::Yes ? json(true) : json({ {"wrong", kJudge} }); NewChecks = true; }   // (a read that failed: tried again)
+        if (M != Made::Yes) LogWarn("CidCache::Recipes", "a recipe that should make " + C + (M == Made::Wrong ? " does not: " : " does not read now: ") + Why);
+        if (std::chrono::steady_clock::now() - LastSave >= std::chrono::seconds(RecipeSaveSeconds)) Save(); });
+    if (NewChecks) Save();
     json Out = json::object();
     std::vector<std::string> Todo(Need.begin(), Need.end());
     while (!Todo.empty())

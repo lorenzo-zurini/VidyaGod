@@ -17,10 +17,16 @@
 #include <string>
 #include <vector>
 
+#include <functional>
 #include <nlohmann/json.hpp>
 
 namespace CidCache
 {
+//How often Recipes keeps what it has checked while it checks (seconds; 0: after every check, as tests use)
+extern int RecipeSaveSeconds;
+//(tests) called after each time Recipes keeps what it has checked
+extern std::function<void()> OnRecipesSaved;
+
 
 //A CID a storage file produces, the recipe (its paths as the cache file keeps them: by name), and whether its bytes were
 //checked against the CID: 1 checked (a plain file, a stored member, an open line's member: hashed; a tree's line: made
