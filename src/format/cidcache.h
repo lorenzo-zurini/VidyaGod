@@ -42,8 +42,9 @@ std::vector<Produced> Folder(const std::filesystem::path &Package, const std::fi
 
 //The recipes that make every CID of Need from the storage of these folders: each chosen, then those of what it is made
 //of, so the result makes them all ({cid: recipe}, paths absolute, as the mount reads it). Missing: what nothing makes.
+//WantRecipes false: Missing only (the result names what was walked, true for each, no recipe copied into it).
 nlohmann::json Recipes(const std::vector<std::filesystem::path> &Packages, const std::set<std::string> &Need,
-                       const std::filesystem::path &Dir, std::set<std::string> &Missing);
+                       const std::filesystem::path &Dir, std::set<std::string> &Missing, bool WantRecipes = true);
 
 //Every listing of files by CID in a mount spec ("cids", each naming its node's file): its source becomes the launch's
 //recipes file (in Dir, named by its content), made from the caches of the folders of those node files. Returns how many

@@ -444,15 +444,17 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
     const fs::path CF = CacheFile(Package, Dir);
     json Old = json::object();
     { std::ifstream In(CF, std::ios::binary); if (In) { Old = json::parse(In, nullptr, false); if (!Old.is_object() || Old.value("version", 0) != kVersion) Old = json::object(); } }
-    json OldFiles = Old.contains("files") && Old["files"].is_object() ? Old["files"] : json::object();
+    //(moved out, never copied: a record-level plugin's package holds millions of recipes, each a JSON object; copies
+    // of them held at once took Oblivion's validate past 8 GB, 12-09)
+    json OldFiles = Old.contains("files") && Old["files"].is_object() ? std::move(Old["files"]) : json::object();
     if (Old.value("judge", std::string()) != kJudge)                  // another build's wrong verdicts: judged again
         for (auto &[N, Rec] : OldFiles.items()) if (Rec.contains("produced") && Rec["produced"].is_array())
             for (auto &X : Rec["produced"]) if (X.is_array() && X.size() == 3 && X[2].is_number_integer() && X[2].get<int>() < 0) X[2] = 0;
-    const auto FromRecords = [](const json &Files) {
+    const auto FromRecords = [](json &Files) {                    // (its recipes moved out: Files is spent after)
         std::vector<Produced> O;
-        for (const auto &[N, Rec] : Files.items())
-            if (Rec.contains("produced")) for (const auto &X : Rec["produced"])
-                if (X.is_array() && X.size() == 3 && X[0].is_string() && X[1].is_object() && X[2].is_number_integer() && X[2].get<int>() >= 0) O.push_back({ X[0].get<std::string>(), X[1], X[2].get<int>() });
+        for (auto &[N, Rec] : Files.items())
+            if (Rec.contains("produced")) for (auto &X : Rec["produced"])
+                if (X.is_array() && X.size() == 3 && X[0].is_string() && X[1].is_object() && X[2].is_number_integer() && X[2].get<int>() >= 0) O.push_back({ X[0].get<std::string>(), std::move(X[1]), X[2].get<int>() });
         return O;
     };
     std::error_code Ec;
@@ -492,7 +494,7 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
         const std::string N = P.lexically_relative(Package).generic_string();   // (its path in the folder: names repeat across folders)
         const json S = Stamp(P);
         json Rec;
-        if (OldFiles.contains(N) && OldFiles[N].value("stamp", json()) == S && !S.is_null()) Rec = OldFiles[N];
+        if (OldFiles.contains(N) && OldFiles[N].value("stamp", json()) == S && !S.is_null()) Rec = std::move(OldFiles[N]);
         else if (P.extension() == ".json" && IsNodeFile(P)) { Changed = true; Rec = { {"stamp", S}, {"node", true} }; }   // a node file: no storage (kept, so not parsed again)
         else
         {
@@ -678,12 +680,15 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
     if (OldFiles.size() != Files.size()) Changed = true;                 // a file gone
     if (Changed)
     {
-        WriteAtomically(CF, json({ {"version", kVersion}, {"judge", kJudge}, {"package", Package.string()}, {"files", Files} }).dump());
+        json Doc = { {"version", kVersion}, {"judge", kJudge}, {"package", Package.string()} };
+        Doc["files"] = std::move(Files);
+        WriteAtomically(CF, Doc.dump());
+        Files = std::move(Doc["files"]);
     }
     return FromRecords(Files);
 }
 
-json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing)
+json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing, bool WantRecipes)
 {
     std::vector<json> Abs; std::vector<int> States; std::vector<std::string> Cids;
     std::set<fs::path> Seen;
@@ -735,6 +740,7 @@ json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> 
         if (Out.contains(C)) continue;
         const auto It = Chosen.find(C);
         if (It == Chosen.end()) { Missing.insert(C); continue; }
+        if (!WantRecipes) { Out[C] = true; for (const std::string &D : Deps(*It->second)) Todo.push_back(D); continue; }   // (what nothing makes, only)
         Out[C] = *It->second;
         for (const std::string &D : Deps(*It->second)) Todo.push_back(D);
     }

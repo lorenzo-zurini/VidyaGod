@@ -1504,7 +1504,7 @@ void Completeness(const NodeIndex &Idx, const std::filesystem::path &CacheDir, s
         }
         std::set<std::string> Want, Missing;
         for (const auto &[C, Where] : Need) Want.insert(C);
-        CidCache::Recipes(Folders, Want, CacheDir, Missing);
+        CidCache::Recipes(Folders, Want, CacheDir, Missing, /*WantRecipes=*/false);   // (only what nothing makes)
         size_t Told = 0;
         for (const std::string &C : Missing)
         {
