@@ -3,6 +3,7 @@
 #include <vector>
 #include "cid.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 
@@ -81,6 +82,42 @@ std::string Sha256(const std::string &Bytes)
     Tail[Rest] = 0x80;
     const size_t TailLen = Rest + 1 + 8 <= 64 ? 64 : 128;
     const uint64_t BitLen = uint64_t(N) * 8;
+    for (int J = 0; J < 8; ++J) Tail[TailLen - 1 - J] = static_cast<unsigned char>(BitLen >> (8 * J));
+    Block(H, Tail);
+    if (TailLen == 128) Block(H, Tail + 64);
+    std::string Out(32, '\0');
+    for (int J = 0; J < 8; ++J)
+        for (int B = 0; B < 4; ++B) Out[4 * J + B] = static_cast<char>(H[J] >> (24 - 8 * B));
+    return Out;
+}
+
+Sha256Stream::Sha256Stream() : H{ 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 } {}
+
+void Sha256Stream::Update(const void *Data, size_t N)
+{
+    const auto *P = static_cast<const unsigned char *>(Data);
+    Total += N;
+    if (Have)
+    {
+        const size_t K = std::min(N, size_t(64) - Have);
+        for (size_t J = 0; J < K; ++J) Buf[Have + J] = P[J];
+        Have += K; P += K; N -= K;
+        if (Have < 64) return;
+        Block(H, Buf);
+        Have = 0;
+    }
+    for (; N >= 64; P += 64, N -= 64) Block(H, P);
+    for (size_t J = 0; J < N; ++J) Buf[J] = P[J];
+    Have = N;
+}
+
+std::string Sha256Stream::Final()
+{
+    unsigned char Tail[128] = {};
+    for (size_t J = 0; J < Have; ++J) Tail[J] = Buf[J];
+    Tail[Have] = 0x80;
+    const size_t TailLen = Have + 1 + 8 <= 64 ? 64 : 128;
+    const uint64_t BitLen = Total * 8;
     for (int J = 0; J < 8; ++J) Tail[TailLen - 1 - J] = static_cast<unsigned char>(BitLen >> (8 * J));
     Block(H, Tail);
     if (TailLen == 128) Block(H, Tail + 64);

@@ -675,3 +675,283 @@ TEST(cidcache_what_recipes_checked_is_kept_as_it_goes)
     CidCache::RecipeSaveSeconds = Was; CidCache::OnRecipesSaved = nullptr;
     fs::remove_all(Store); fs::remove_all(Cache);
 }
+
+#include <sys/stat.h>
+
+namespace {
+
+std::string HexOf(const std::string &B) { static const char *D = "0123456789abcdef"; std::string O; for (unsigned char C : B) { O += D[C >> 4]; O += D[C & 15]; } return O; }
+
+//The cache's files of a package folder: <hash>.v5.json (its index), and its tables (<hash>.v5.<n>.tab, .off)
+std::string FolderHash(const fs::path &D) { return HexOf(Cid::Sha256(fs::weakly_canonical(D).string())).substr(0, 32); }
+std::vector<fs::path> Tables(const fs::path &Cache, const char *Ext = ".tab")
+{
+    std::vector<fs::path> O;
+    for (const auto &E : fs::directory_iterator(Cache)) if (E.path().extension() == Ext && E.path().filename() != "checked.tab" && E.path().filename() != "checked.off") O.push_back(E.path());
+    return O;
+}
+std::vector<std::string> LinesOf(const fs::path &F) { std::vector<std::string> O; std::ifstream In(F, std::ios::binary); for (std::string L; std::getline(In, L);) O.push_back(L); return O; }
+std::vector<uint64_t> OffsetsOf(const fs::path &F)
+{
+    std::ifstream In(F, std::ios::binary);
+    const std::string B((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+    std::vector<uint64_t> O(B.size() / 8);
+    if (!O.empty()) std::memcpy(O.data(), B.data(), O.size() * 8);
+    return O;
+}
+//(each test sets the store's knobs and puts them back)
+struct Knobs
+{
+    size_t Inline = CidCache::InlineRecipes; uint64_t Side = CidCache::CheckedSideBytes; int Save = CidCache::RecipeSaveSeconds;
+    ~Knobs() { CidCache::InlineRecipes = Inline; CidCache::CheckedSideBytes = Side; CidCache::RecipeSaveSeconds = Save; CidCache::OnRecipesSaved = nullptr; }
+};
+
+} // namespace
+
+//SHA-256 given piece by piece (the launch's recipes file is named by its content as it is written) is SHA-256 of the
+//whole. Teeth: lose the bytes kept between pieces; count the length wrong.
+TEST(cid_sha256_given_piece_by_piece_is_sha256_of_the_whole)
+{
+    std::string B;
+    for (int I = 0; I < 1000; ++I) B += static_cast<char>(I * 7 + 3);
+    for (size_t Step : { size_t(1), size_t(3), size_t(63), size_t(64), size_t(65), size_t(1000) })
+        for (size_t Len : { size_t(0), size_t(55), size_t(56), size_t(64), size_t(119), size_t(1000) })
+        {
+            Cid::Sha256Stream H;
+            for (size_t At = 0; At < Len; At += Step) H.Update(B.data() + At, std::min(Step, Len - At));
+            CHECK(H.Final() == Cid::Sha256(B.substr(0, Len)));
+        }
+}
+
+//A folder's table: its recipes sorted by CID on disk, each found by a search of the mapped table, reading where each
+//line starts from its .off file (or, without one, the table alone); a line of many pieces among them. What no line
+//makes is missing. Teeth: write the table unsorted; search past the CID (with and without offsets); write the offsets
+//one line late.
+TEST(cidcache_a_folders_table_is_sorted_and_searched_by_cid)
+{
+    Knobs K;
+    CidCache::InlineRecipes = 0;                                             // every recipe in the table
+    const fs::path D = Fresh("table"), Cache = Fresh("tablecache");
+    std::vector<std::string> Cs;
+    for (int I = 0; I < 300; ++I) { const std::string B = "file number " + std::to_string(I) + std::string(static_cast<size_t>(I % 7), 'x'); Put(D / ("f" + std::to_string(I) + ".bin"), B); Cs.push_back(CidOf(B)); }
+    std::string Pieces;
+    for (int I = 0; I < 3000; ++I) Pieces += (I ? ", " : "") + Cs[0] + " 0..1";
+    const std::string CLong = CidOf(std::string(3000, 'f'));
+    StoreZip(D / "long.vgtz", { {"TREE.txt", "VGTREE 2\npieces\tlong.bin\t3000\t" + CLong + "\t-\t" + Pieces + "\n"} });
+    const auto F = CidCache::Folder(D, Cache);
+    CHECK(std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == CLong && X.State == 1; }));
+    const auto Ts = Tables(Cache);
+    CHECK_EQ(Ts.size(), size_t(1));
+    if (Ts.size() != 1) return;
+    const auto Ls = LinesOf(Ts[0]);
+    CHECK(Ls.size() >= 302);                                                 // (each file, the tree's own CID, its line)
+    bool Sorted = true;
+    std::vector<uint64_t> Starts;
+    uint64_t At = 0;
+    for (size_t I = 0; I < Ls.size(); ++I) { Starts.push_back(At); At += Ls[I].size() + 1; if (I && Ls[I].substr(0, Ls[I].find('\t')) < Ls[I - 1].substr(0, Ls[I - 1].find('\t'))) Sorted = false; }
+    CHECK(Sorted);
+    fs::path Off = Ts[0]; Off.replace_extension(".off");
+    const auto Os = OffsetsOf(Off);
+    CHECK(!Os.empty() && Os[0] == fs::file_size(Ts[0]));
+    CHECK(Os.size() == Starts.size() + 1 && std::equal(Starts.begin(), Starts.end(), Os.begin() + 1));
+    const std::string None = CidOf("no file has these bytes");
+    std::set<std::string> Need(Cs.begin(), Cs.end());
+    Need.insert(CLong); Need.insert(None);
+    for (int Pass = 0; Pass < 2; ++Pass)                                     // with its offsets, then without
+    {
+        std::set<std::string> Missing;
+        const nlohmann::json R = CidCache::Recipes({ D }, Need, Cache, Missing);
+        CHECK(Missing.size() == 1 && Missing.count(None) == 1);
+        size_t Right = 0;
+        for (size_t I = 0; I < Cs.size(); ++I) Right += R.contains(Cs[I]) && R[Cs[I]]["file"] == (D / ("f" + std::to_string(I) + ".bin")).string();
+        CHECK_EQ(Right, Cs.size());
+        CHECK(R.contains(CLong) && R[CLong]["kind"] == "pieces");
+        fs::remove(Off);
+    }
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A file changed or gone: its recipes in the table are no longer read (the table written again holds only the files
+//there now), the others' kept as they were; the table before goes. A few recipes made later stay in the index, the
+//table not written again for them. Teeth: read a line of a record no longer in the table; keep the lines of files gone
+//when the table is written again; keep the table before; write the table again for a handful of recipes.
+TEST(cidcache_a_changed_file_leaves_the_table_for_its_new_recipes)
+{
+    Knobs K;
+    CidCache::InlineRecipes = 0;
+    const fs::path D = Fresh("restamp"), Cache = Fresh("restampcache");
+    Put(D / "a.bin", "alpha"); Put(D / "b.bin", "bravo"); Put(D / "c.bin", "charlie");
+    const auto Has = [](const std::vector<CidCache::Produced> &F, const std::string &C) { return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == C; }); };
+    const auto F1 = CidCache::Folder(D, Cache);
+    CHECK(Has(F1, CidOf("alpha")) && Has(F1, CidOf("bravo")) && Has(F1, CidOf("charlie")));
+    Put(D / "b.bin", "bravo two");
+    fs::last_write_time(D / "b.bin", fs::last_write_time(D / "b.bin") + std::chrono::seconds(5));
+    fs::remove(D / "c.bin");
+    const auto F2 = CidCache::Folder(D, Cache);
+    CHECK(Has(F2, CidOf("alpha")) && Has(F2, CidOf("bravo two")) && !Has(F2, CidOf("bravo")) && !Has(F2, CidOf("charlie")));
+    std::set<std::string> Missing;
+    const nlohmann::json R = CidCache::Recipes({ D }, { CidOf("alpha"), CidOf("bravo"), CidOf("bravo two"), CidOf("charlie") }, Cache, Missing);
+    CHECK(Missing == std::set<std::string>({ CidOf("bravo"), CidOf("charlie") }));
+    CHECK(R.contains(CidOf("alpha")) && R.contains(CidOf("bravo two")));
+    const auto Ts = Tables(Cache);
+    CHECK_EQ(Ts.size(), size_t(1));                                          // the table before gone
+    CHECK_EQ(Tables(Cache, ".off").size(), size_t(1));
+    if (Ts.size() == 1) CHECK_EQ(LinesOf(Ts[0]).size(), size_t(2));         // alpha, bravo two
+    //a handful made later: kept in the index, the table as it was
+    CidCache::InlineRecipes = 16;
+    Put(D / "d.bin", "delta");
+    const auto F3 = CidCache::Folder(D, Cache);
+    CHECK(Has(F3, CidOf("delta")) && Has(F3, CidOf("alpha")) && Has(F3, CidOf("bravo two")));
+    CHECK(Tables(Cache) == Ts);
+    { std::set<std::string> M; const nlohmann::json R2 = CidCache::Recipes({ D }, { CidOf("delta"), CidOf("alpha") }, Cache, M); CHECK(M.empty()); CHECK(R2.contains(CidOf("delta"))); }
+    //a tabled file changed, made again into the index: its lines in the table (still there) no longer read
+    Put(D / "a.bin", "alpha two");
+    fs::last_write_time(D / "a.bin", fs::last_write_time(D / "a.bin") + std::chrono::seconds(5));
+    const auto F4 = CidCache::Folder(D, Cache);
+    CHECK(Has(F4, CidOf("alpha two")) && !Has(F4, CidOf("alpha")));
+    CHECK(Tables(Cache) == Ts);
+    { std::set<std::string> M; CidCache::Recipes({ D }, { CidOf("alpha"), CidOf("alpha two"), CidOf("bravo two") }, Cache, M); CHECK(M == std::set<std::string>({ CidOf("alpha") })); }
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//An open line's record kept as it was while the table is written again for files hashed now (before the opens are
+//gone through): its lines stay in the table. Teeth: keep only the lines of the records the index holds when the files
+//have been gone through.
+TEST(cidcache_an_open_lines_tabled_record_outlives_a_new_table)
+{
+    Knobs K;
+    CidCache::InlineRecipes = 0;
+    const fs::path D = Fresh("opentab"), Cache = Fresh("opentabcache");
+    const auto Img = toyContent({ {"d", 1, 0, 0}, {"d/a.txt", 0, 200, 5}, {"b.bin", 3, 205, 6} }, "HELLOWORLD0123456789", 200);
+    const std::string Disc(Img.begin(), Img.end()), CDisc = CidOf(Disc), CA = CidOf("HELLO"), CB = CidOf("WO5678");
+    Put(D / "disc.img", Disc);
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nopen\t" + CDisc + "\tTOY\n"}, {"desc/TOY.json", kToyView} });
+    const auto Has = [&](const std::vector<CidCache::Produced> &F, const std::string &C) { return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == C; }); };
+    CHECK(Has(CidCache::Folder(D, Cache), CA));
+    Put(D / "new.bin", "a file hashed now");                                 // (the table written again before the opens)
+    const auto F2 = CidCache::Folder(D, Cache);
+    CHECK(Has(F2, CA) && Has(F2, CB) && Has(F2, CidOf("a file hashed now")));
+    std::set<std::string> M;
+    CidCache::Recipes({ D }, { CA, CB }, Cache, M);
+    CHECK(M.empty());
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//An older build's cache (one JSON file, version 4) is kept as an index and a table the first time it is read, its
+//recipes as they were: nothing hashed again (a recipe here no hash of the file would give proves it), its wrong
+//verdicts of another build judged again; read from the table after. One of another version is no cache. Teeth: hash
+//the folder again; keep another build's wrong verdict; take a cache of another version.
+TEST(cidcache_an_older_builds_cache_is_kept_as_a_table_without_hashing_again)
+{
+    Knobs K;
+    const fs::path D = Fresh("legacy"), D2 = Fresh("legacy2"), Cache = Fresh("legacycache");
+    Put(D / "real.bin", "real bytes"); Put(D2 / "real.bin", "real bytes");
+    const auto Old = [&](const fs::path &Dir, int Version) {
+        struct stat St {};
+        CHECK(::stat((Dir / "real.bin").c_str(), &St) == 0);
+        const nlohmann::json Stamp = nlohmann::json::array({ static_cast<uint64_t>(St.st_size), int64_t(St.st_mtim.tv_sec) * 1000000000 + St.st_mtim.tv_nsec,
+                                                             static_cast<uint64_t>(St.st_ino), int64_t(St.st_ctim.tv_sec) * 1000000000 + St.st_ctim.tv_nsec });
+        nlohmann::json J = { {"version", Version}, {"judge", "an older build"}, {"package", Dir.string()} };
+        J["files"]["real.bin"] = { {"stamp", Stamp}, {"produced", nlohmann::json::array({
+            nlohmann::json::array({ "bafkreinotthehashofthisfile", { {"kind", "plain"}, {"size", 10}, {"file", "real.bin"} }, 1 }),
+            nlohmann::json::array({ "bafkreiwrongforanotherbuild", { {"kind", "range"}, {"size", 4}, {"src", "bafkreinotthehashofthisfile"}, {"a", 0}, {"b", 4} }, -1 }) })} };
+        Put(Cache / (FolderHash(Dir) + ".json"), J.dump());
+    };
+    Old(D, 4); Old(D2, 3);
+    const auto Has = [](const std::vector<CidCache::Produced> &F, const std::string &C, int State) { return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == C && X.State == State; }); };
+    const auto F = CidCache::Folder(D, Cache, nullptr, /*CheckLines=*/false);
+    CHECK(Has(F, "bafkreinotthehashofthisfile", 1));
+    CHECK(Has(F, "bafkreiwrongforanotherbuild", 0));                         // judged again by this build
+    CHECK(!Has(F, CidOf("real bytes"), 1));
+    CHECK(fs::exists(Cache / (FolderHash(D) + ".v5.json")) && Tables(Cache).size() == 1);
+    fs::remove(Cache / (FolderHash(D) + ".json"));                           // read from the table now
+    CHECK(Has(CidCache::Folder(D, Cache, nullptr, false), "bafkreinotthehashofthisfile", 1));
+    const auto F2 = CidCache::Folder(D2, Cache, nullptr, false);             // another version: worked out again
+    CHECK(Has(F2, CidOf("real bytes"), 1) && !Has(F2, "bafkreinotthehashofthisfile", 1));
+    fs::remove_all(D); fs::remove_all(D2); fs::remove_all(Cache);
+}
+
+//What was checked goes into checked.tab (sorted by key) once checked.json grows past its size: found there after, not
+//checked again; an older build's big checked.json is streamed into it as it is read, the newest verdict of a key kept.
+//Teeth: look in checked.json alone; keep the oldest verdict; leave checked.json as it was after it went into the table.
+TEST(cidcache_what_was_checked_goes_into_a_sorted_table_the_newest_verdict_kept)
+{
+    Knobs K;
+    const fs::path Store = Fresh("ctstore"), Cache = Fresh("ctcache");
+    const std::string A = "first checked file", B = "second checked file, longer";
+    const std::string CA = CidOf(A), CB = CidOf(B);
+    std::string Err;
+    const std::string ZA = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(A.data()), A.size(), Err);
+    const std::string ZB = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(B.data()), B.size(), Err);
+    StoreZip(Store / "s.vgtz", { {"TREE.txt", "VGTREE 2\nnew\ta.dat\t" + std::to_string(A.size()) + "\t" + CA + "\tadd/a.zst\nnew\tb.dat\t"
+                                   + std::to_string(B.size()) + "\t" + CB + "\tadd/b.zst\n"}, {"add/a.zst", ZA}, {"add/b.zst", ZB} });
+    size_t Saves = 0;
+    CidCache::OnRecipesSaved = [&]() { ++Saves; };
+    CidCache::RecipeSaveSeconds = 0;                                         // (a save per check: Saves counts checks)
+    CidCache::CheckedSideBytes = 1;                                          // every save into the table
+    const auto Run = [&]() { std::set<std::string> M; const nlohmann::json R = CidCache::Recipes({ Store }, { CA, CB }, Cache, M); CHECK(M.empty()); CHECK(R.contains(CA) && R.contains(CB)); };
+    Run();
+    CHECK_EQ(Saves, size_t(2));
+    const auto Side = [&]() { std::ifstream In(Cache / "checked.json", std::ios::binary); return nlohmann::json::parse(In, nullptr, false); };
+    CHECK(Side() == nlohmann::json::object());
+    auto Ls = LinesOf(Cache / "checked.tab");
+    CHECK_EQ(Ls.size(), size_t(2));
+    if (Ls.size() != 2) return;
+    CHECK(Ls[0] < Ls[1]);
+    CHECK(Ls[0].substr(Ls[0].find('\t') + 1) == "true" && Ls[1].substr(Ls[1].find('\t') + 1) == "true");
+    Saves = 0;
+    Run();                                                                   // found in the table: none checked again
+    CHECK_EQ(Saves, size_t(0));
+    //an older build's checked.json (one verdict newer than the table's: not a verdict, so checked again)
+    const std::string KA = Ls[0].substr(0, Ls[0].find('\t'));
+    Put(Cache / "checked.json", nlohmann::json({ {KA, "not a verdict"} }).dump());
+    Run();
+    CHECK_EQ(Saves, size_t(1));
+    CHECK(Side() == nlohmann::json::object());
+    Ls = LinesOf(Cache / "checked.tab");
+    CHECK(Ls.size() == 2 && Ls[0] == KA + "\ttrue");
+    fs::remove_all(Store); fs::remove_all(Cache);
+}
+
+//Only what is needed is read and checked: a recipe of a CID nothing asked for, and of nothing it is made of, is never
+//checked (a launch's work and memory follow what it needs, not all its packages store). Teeth: walk every recipe of the
+//folder.
+TEST(cidcache_recipes_check_only_what_the_needed_files_are_made_of)
+{
+    Knobs K;
+    const fs::path Store = Fresh("onlystore"), Cache = Fresh("onlycache");
+    const std::string A = "a file the launch needs", B = "a file nothing asks for";
+    std::string Err;
+    const std::string ZA = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(A.data()), A.size(), Err);
+    const std::string ZB = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(B.data()), B.size(), Err);
+    StoreZip(Store / "s.vgtz", { {"TREE.txt", "VGTREE 2\nnew\ta.dat\t" + std::to_string(A.size()) + "\t" + CidOf(A) + "\tadd/a.zst\nnew\tb.dat\t"
+                                   + std::to_string(B.size()) + "\t" + CidOf(B) + "\tadd/b.zst\n"}, {"add/a.zst", ZA}, {"add/b.zst", ZB} });
+    size_t Saves = 0;
+    CidCache::OnRecipesSaved = [&]() { ++Saves; };
+    CidCache::RecipeSaveSeconds = 0;
+    std::set<std::string> M;
+    const nlohmann::json R = CidCache::Recipes({ Store }, { CidOf(A) }, Cache, M);
+    CHECK(M.empty() && R.size() == 1 && R.contains(CidOf(A)));
+    CHECK_EQ(Saves, size_t(1));
+    fs::remove_all(Store); fs::remove_all(Cache);
+}
+
+//The launch's recipes file is written as it is made: the very bytes of the result (an object, keys in order) and named
+//by them. Teeth: leave out a separator; name it by part of its bytes.
+TEST(cidcache_the_launchs_recipes_file_is_the_result_written_as_it_is_made)
+{
+    const fs::path D = Fresh("stream"), Cache = Fresh("streamcache");
+    Put(D / "one.bin", "one"); Put(D / "two.bin", "two"); Put(D / "three.bin", "three \"quoted\"");
+    StoreZip(D / "z.zip", { {"m.txt", "member"} });
+    std::set<std::string> Need = { CidOf("one"), CidOf("two"), CidOf("three \"quoted\""), CidOf("member") };
+    json Sj = { {"layers", json::array({ { {"type", "cids"}, {"folders", json::array({ D.string() })}, {"files", json::array()} } })} };
+    for (const auto &C : Need) Sj["layers"][0]["files"].push_back(json::array({ C, 1, C }));
+    CHECK_EQ(CidCache::UseRecipes(Sj, Cache), size_t(0));
+    const fs::path RF = Sj["layers"][0]["source"].get<std::string>();
+    std::ifstream In(RF, std::ios::binary);
+    const std::string Bytes((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+    std::set<std::string> Missing;
+    CHECK(Bytes == CidCache::Recipes({ D }, Need, Cache / "cids", Missing).dump());
+    CHECK_EQ(RF.filename().string(), HexOf(Cid::Sha256(Bytes)).substr(0, 32) + ".json");
+    fs::remove_all(D); fs::remove_all(Cache);
+}

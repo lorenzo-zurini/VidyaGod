@@ -2,6 +2,7 @@
 #define CID_H
 
 #include <nlohmann/json.hpp>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -38,6 +39,21 @@ std::string OfFile(const std::string &Path, uint64_t *Size = nullptr);
 
 //SHA-256 of Bytes (raw 32-byte digest). Exposed for the known-answer tests.
 std::string Sha256(const std::string &Bytes);
+
+//SHA-256 of bytes given piece by piece (a file written as it is made, named by its content): Final gives what Sha256
+//gives for all of them at once.
+class Sha256Stream
+{
+public:
+    Sha256Stream();
+    void Update(const void *Data, size_t N);
+    std::string Final();
+private:
+    std::array<uint32_t, 8> H;
+    unsigned char Buf[64] = {};
+    size_t Have = 0;
+    uint64_t Total = 0;
+};
 
 } // namespace Cid
 

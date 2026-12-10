@@ -3,14 +3,17 @@
 //
 // A gen 10 node lists its files by the CID of their plain bytes; the package folder holds the storage they are made
 // from (26): plain files (each produces its own CID), STORE zips (each stored member too), and trees (.vgtz, "VGTREE 2":
-// each line makes one CID from others). The cache keeps, per package folder, one small file of what each storage file
-// produces and how (a recipe, cidstore.h), worked out once and again only when a file's size or time changes. A launch
-// loads the caches of the folders it mounts from, never the library's whole: memory follows the launch, not the library.
+// each line makes one CID from others). The cache keeps, per package folder, what each storage file produces and how (a
+// recipe, cidstore.h), worked out once and again only when a file's size or time changes: an index (per file its stamp,
+// error, opens; a small record's recipes inline) and a table of the other recipes on disk, sorted by CID, mapped and
+// searched. A launch looks up the CIDs it needs and walks outward through what they are made of: memory follows what
+// the launch needs, not what its packages store (Oblivion's record-level trees: millions of recipes).
 //
 // A CID is producible when a recipe makes it from producible CIDs (a least fixpoint: storage that goes round in circles
 // is fine). Choosing: a plain file, then a stored member, then a tree's line. No recipe is handed a mount before its bytes
 // were made and hashed to its CID, once (any package of a launch can name any CID: only the right bytes count).
 
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -26,6 +29,11 @@ namespace CidCache
 extern int RecipeSaveSeconds;
 //(tests) called after each time Recipes keeps what it has checked
 extern std::function<void()> OnRecipesSaved;
+//How many recipes a folder's index keeps inline before they go into its table (a file with more goes there at once;
+//0, as tests use: every recipe in the table)
+extern size_t InlineRecipes;
+//How big checked.json (what was checked lately) grows before it goes into checked.tab
+extern uint64_t CheckedSideBytes;
 
 
 //A CID a storage file produces, the recipe (its paths as the cache file keeps them: by name), and whether its bytes were
@@ -42,13 +50,14 @@ std::vector<Produced> Folder(const std::filesystem::path &Package, const std::fi
 
 //The recipes that make every CID of Need from the storage of these folders: each chosen, then those of what it is made
 //of, so the result makes them all ({cid: recipe}, paths absolute, as the mount reads it). Missing: what nothing makes.
-//WantRecipes false: Missing only (the result names what was walked, true for each, no recipe copied into it).
+//Only Need and what it could be made of are read and chosen among. WantRecipes false: Missing only (the result empty).
 nlohmann::json Recipes(const std::vector<std::filesystem::path> &Packages, const std::set<std::string> &Need,
                        const std::filesystem::path &Dir, std::set<std::string> &Missing, bool WantRecipes = true);
 
 //Every listing of files by CID in a mount spec ("cids", each naming its node's file): its source becomes the launch's
-//recipes file (in Dir, named by its content), made from the caches of the folders of those node files. Returns how many
-//files of the listings nothing produces (each logged; they read as I/O errors).
+//recipes file (in Dir, named by its content; written as it is made, never whole in memory), made from the caches of the
+//folders of those node files. Returns how many files of the listings nothing produces (each logged; they read as I/O
+//errors).
 size_t UseRecipes(nlohmann::ordered_json &Spec, const std::filesystem::path &Dir);
 
 } // namespace CidCache

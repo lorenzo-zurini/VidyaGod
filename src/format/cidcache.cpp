@@ -13,13 +13,18 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -30,6 +35,8 @@ namespace CidCache
 {
 int RecipeSaveSeconds = 60;
 std::function<void()> OnRecipesSaved;
+size_t InlineRecipes = 16384;
+uint64_t CheckedSideBytes = 8ull << 20;
 
 namespace
 {
@@ -40,7 +47,8 @@ namespace
 //A recipe found WRONG is wrong for the build that judged it: an engine fixed since (a recipe kind it did not know, a
 //decoder it got wrong) must judge it again, so a wrong verdict carries its build and counts for that build only.
 const char *const kJudge = VIDYAGOD_VERSION;
-constexpr int kVersion = 4;   // (3: open lines keep their plugin, version and side inputs; 4: and the files their views write)
+constexpr int kLegacyVersion = 4;   // (3: open lines keep their plugin, version and side inputs; 4: and the files their views write)
+constexpr int kVersion = 5;         // (5: an index and a table, the lines of big records in the table)
 //a tree comes from a peer (26.3)
 constexpr size_t kMaxLines = 1u << 22, kMaxPieces = 1u << 24, kMaxAddress = 4096;
 constexpr uint64_t kMaxTable = 256ull << 20;
@@ -295,13 +303,6 @@ bool IsNodeFile(const fs::path &P)
     return Node10::Is(nlohmann::ordered_json(J));
 }
 
-fs::path CacheFile(const fs::path &Package, const fs::path &Dir)
-{
-    std::error_code Ec;
-    const fs::path A = fs::weakly_canonical(Package, Ec);
-    return Dir / (Hex(Cid::Sha256((Ec ? Package : A).string())).substr(0, 32) + ".json");
-}
-
 //What a cached record is kept by: size, change time, inode and status change time (a replaced file whose size and
 //time were kept, `cp -p`, still reads as another file)
 json Stamp(const fs::path &P)
@@ -318,15 +319,16 @@ json Stamp(const fs::path &P)
 
 std::mutex &CacheLock() { static std::mutex M; return M; }
 
-void WriteAtomically(const fs::path &F, const std::string &Bytes)
+bool WriteAtomically(const fs::path &F, const std::string &Bytes)
 {
     static std::atomic<unsigned> N{0};
     std::error_code Ec;
     fs::create_directories(F.parent_path(), Ec);
     const fs::path Tmp = F.string() + "." + std::to_string(::getpid()) + "." + std::to_string(++N) + ".tmp";
-    { std::ofstream O(Tmp, std::ios::binary | std::ios::trunc); O << Bytes; if (!O.good()) { fs::remove(Tmp, Ec); return; } }
+    { std::ofstream O(Tmp, std::ios::binary | std::ios::trunc); O << Bytes; O.close(); if (O.fail()) { fs::remove(Tmp, Ec); return false; } }
     fs::rename(Tmp, F, Ec);
-    if (Ec) fs::remove(Tmp, Ec);
+    if (Ec) { fs::remove(Tmp, Ec); return false; }
+    return true;
 }
 
 json Absolute(json R, const fs::path &Package)
@@ -388,75 +390,805 @@ std::string RecipeKey(const std::string &C, const json &R)
     return C + " " + Hex(Cid::Sha256(K)).substr(0, 24);
 }
 
+// ---- the store on disk -------------------------------------------------------------------------------------------
+//
+// A folder's records are kept in two files beside each other in the cache folder (<hash>: its path's):
+//   <hash>.v5.json      its index: per storage file (and per `open` line) its stamp, error, opens; a small record's
+//                       lines inline ("produced": [[CID, recipe, state], …]), as the old one-file cache kept them all
+//   <hash>.v5.<n>.tab   its table: the lines of the records marked "tabled", one per line, sorted by CID (then record
+//                       and place), mapped and searched: CID \t record \t place \t state \t recipe (compact JSON); the
+//                       record by its place in the index's "names" (the table's records, by name)
+//   <hash>.v5.<n>.off   where each of its lines starts (the search reads CIDs, never a line's length of bytes)
+// Lines go inline as files are hashed and into the table when they are many (InlineRecipes): the table is written
+// again then, once, from the one before (a stage folder taking a build at a time does not write it every build).
+// checked.json likewise: what was checked lately, beside checked.tab (key \t verdict, by key; checked.off), merged into it when it
+// grows past CheckedSideBytes. A whole cache of an older build (<hash>.json, version 4; a big checked.json) is turned
+// into these once, as it is read, streamed: nothing is hashed again.
+
+//A table line, its fields as views of it
+struct Line { std::string_view Cid, Name, Recipe; uint64_t Idx = 0; int State = 0; };
+
+bool U64v(std::string_view S, uint64_t &V)
+{
+    if (S.empty() || S.size() > 19) return false;
+    V = 0;
+    for (char C : S) { if (C < '0' || C > '9') return false; V = V * 10 + static_cast<uint64_t>(C - '0'); }
+    return true;
+}
+
+bool ParseLine(std::string_view L, Line &X)
+{
+    if (!L.empty() && L.back() == '\n') L.remove_suffix(1);
+    size_t F[4];
+    for (size_t I = 0, At = 0; I < 4; ++I) { F[I] = L.find('\t', At); if (F[I] == std::string_view::npos) return false; At = F[I] + 1; }
+    X.Cid = L.substr(0, F[0]);
+    X.Name = L.substr(F[0] + 1, F[1] - F[0] - 1);
+    if (!U64v(L.substr(F[1] + 1, F[2] - F[1] - 1), X.Idx)) return false;
+    const std::string_view S = L.substr(F[2] + 1, F[3] - F[2] - 1);
+    if (S == "1") X.State = 1; else if (S == "0") X.State = 0; else if (S == "-1") X.State = -1; else return false;
+    X.Recipe = L.substr(F[3] + 1);
+    return true;
+}
+
+//A record's name in a line: '\' and control bytes escaped (no tab, no newline in it)
+std::string EscName(const std::string &N)
+{
+    static const char *D = "0123456789abcdef";
+    std::string O;
+    O.reserve(N.size());
+    for (unsigned char C : N)
+        if (C == '\\') O += "\\\\";
+        else if (C < 0x20) { O += '\\'; O += D[C >> 4]; O += D[C & 15]; }
+        else O += static_cast<char>(C);
+    return O;
+}
+
+std::string UnescName(std::string_view S)
+{
+    const auto V = [](char C) { return C >= 'a' ? C - 'a' + 10 : C - '0'; };
+    std::string O;
+    O.reserve(S.size());
+    for (size_t I = 0; I < S.size(); ++I)
+    {
+        if (S[I] != '\\') { O += S[I]; continue; }
+        if (I + 1 < S.size() && S[I + 1] == '\\') { O += '\\'; ++I; }
+        else if (I + 2 < S.size()) { O += static_cast<char>(V(S[I + 1]) * 16 + V(S[I + 2])); I += 2; }
+    }
+    return O;
+}
+
+bool LineSafe(const std::string &C) { return !C.empty() && C.find_first_of("\t\n") == std::string::npos; }
+
+std::string RawLine(std::string_view Cid, std::string_view EscapedName, uint64_t Idx, int State, std::string_view Recipe)
+{
+    std::string L;
+    L.reserve(Cid.size() + EscapedName.size() + Recipe.size() + 32);
+    L.append(Cid).append("\t").append(EscapedName).append("\t").append(std::to_string(Idx)).append("\t").append(std::to_string(State)).append("\t").append(Recipe).append("\n");
+    return L;
+}
+
+std::string MakeLine(const std::string &Cid, const std::string &Name, uint64_t Idx, int State, const std::string &Recipe)
+{
+    return RawLine(Cid, EscName(Name), Idx, State, Recipe);
+}
+
+//A table's order: CID, then record, then place (a checked table's: its key alone)
+struct SortKey
+{
+    std::string A, B;
+    uint64_t C = 0;
+    bool operator<(const SortKey &O) const { if (A != O.A) return A < O.A; if (B != O.B) return B < O.B; return C < O.C; }
+};
+using KeyOf = SortKey (*)(std::string_view);
+
+std::string_view Field0(std::string_view L)
+{
+    size_t T = L.find('\t');
+    if (T == std::string_view::npos) { T = L.size(); if (T && L[T - 1] == '\n') --T; }
+    return L.substr(0, T);
+}
+
+SortKey LineKey(std::string_view L)
+{
+    Line X;
+    if (!ParseLine(L, X)) return { std::string(Field0(L)), std::string(), 0 };
+    return { std::string(X.Cid), UnescName(X.Name), X.Idx };
+}
+
+SortKey CheckedKey(std::string_view L) { return { std::string(Field0(L)), std::string(), 0 }; }
+
+//A table file, mapped (read-only; a table written again is another file: this one stays as it was while mapped), and
+//where its lines start (its .off file: the table's size, then each line's start, 8 bytes each), when it has them
+struct Mapped
+{
+    const char *P = nullptr;
+    size_t N = 0;
+    const uint64_t *Off = nullptr;
+    size_t Lines = 0, OffBytes = 0;
+    Mapped() = default;
+    Mapped(const Mapped &) = delete;
+    Mapped &operator=(const Mapped &) = delete;
+    ~Mapped() { if (P) ::munmap(const_cast<char *>(P), N); if (Off) ::munmap(const_cast<uint64_t *>(Off - 1), OffBytes); }
+    static const void *Map(const fs::path &F, size_t &Size, bool &Ok)
+    {
+        Ok = false;
+        const int Fd = ::open(F.c_str(), O_RDONLY | O_CLOEXEC);
+        if (Fd < 0) return nullptr;
+        struct stat St {};
+        if (::fstat(Fd, &St) != 0) { ::close(Fd); return nullptr; }
+        Size = static_cast<size_t>(St.st_size);
+        void *X = nullptr;
+        if (Size) { X = ::mmap(nullptr, Size, PROT_READ, MAP_SHARED, Fd, 0); if (X == MAP_FAILED) { ::close(Fd); return nullptr; } ::madvise(X, Size, MADV_RANDOM); }
+        ::close(Fd);
+        Ok = true;
+        return X;
+    }
+    static std::shared_ptr<Mapped> Open(const fs::path &F)
+    {
+        auto M = std::make_shared<Mapped>();
+        bool Ok = false;
+        M->P = static_cast<const char *>(Map(F, M->N, Ok));
+        if (!Ok) return nullptr;
+        fs::path OF = F;
+        OF.replace_extension(".off");
+        size_t OB = 0;
+        if (const auto *O = static_cast<const uint64_t *>(Map(OF, OB, Ok)); Ok && O)
+        {
+            const size_t K = OB / 8;
+            //(one that does not fit its table is not used: the search reads the table alone then)
+            if (OB % 8 == 0 && K >= 1 && O[0] == M->N && (K == 1 ? M->N == 0 : O[1] == 0 && O[K - 1] < M->N)) { M->Off = O + 1; M->Lines = K - 1; M->OffBytes = OB; }
+            else ::munmap(const_cast<uint64_t *>(O), OB);
+        }
+        return M;
+    }
+    void Sequential() const { if (P) ::madvise(const_cast<char *>(P), N, MADV_SEQUENTIAL); }
+    void Random() const { if (P) ::madvise(const_cast<char *>(P), N, MADV_RANDOM); }
+    //the line at At (its '\n' included) and where the next starts
+    std::string_view LineAt(size_t At, size_t &Next) const
+    {
+        const char *E = static_cast<const char *>(std::memchr(P + At, '\n', N - At));
+        Next = E ? static_cast<size_t>(E - P) + 1 : N;
+        return std::string_view(P + At, Next - At);
+    }
+    //the first field of the line at At (read no further than it)
+    std::string_view FirstAt(size_t At) const
+    {
+        const size_t Max = std::min<size_t>(N - At, 4096);
+        const void *T = std::memchr(P + At, '\t', Max);
+        return T ? std::string_view(P + At, static_cast<size_t>(static_cast<const char *>(T) - (P + At))) : Field0(std::string_view(P + At, Max));
+    }
+    //where the first line whose first field is K or after it starts (N: none)
+    size_t LowerBound(std::string_view K) const
+    {
+        if (Off)
+        {
+            size_t Lo = 0, Hi = Lines;
+            while (Lo < Hi) { const size_t Mid = Lo + (Hi - Lo) / 2; if (FirstAt(Off[Mid]) < K) Lo = Mid + 1; else Hi = Mid; }
+            return Lo < Lines ? Off[Lo] : N;
+        }
+        size_t Lo = 0, Hi = N;
+        while (Lo < Hi)
+        {
+            const size_t Mid = Lo + (Hi - Lo) / 2;
+            const void *Nl = Mid > Lo ? ::memrchr(P + Lo, '\n', Mid - Lo) : nullptr;
+            const size_t S = Nl ? static_cast<size_t>(static_cast<const char *>(Nl) - P) + 1 : Lo;
+            size_t E;
+            if (Field0(LineAt(S, E)) < K) Lo = E; else Hi = S;
+        }
+        return Lo;
+    }
+};
+
+//Lines in a table's order, one at a time (each line with its '\n')
+struct Source { virtual ~Source() = default; virtual bool Next(std::string &L) = 0; };
+struct FileSource : Source
+{
+    std::ifstream In;
+    explicit FileSource(const fs::path &P) : In(P, std::ios::binary) {}
+    bool Next(std::string &L) override { if (!std::getline(In, L)) return false; L += '\n'; return true; }
+};
+struct VecSource : Source
+{
+    std::vector<std::string> &V;
+    size_t I = 0;
+    explicit VecSource(std::vector<std::string> &X) : V(X) {}
+    bool Next(std::string &L) override { if (I >= V.size()) return false; L = std::move(V[I++]); return true; }
+};
+struct MapSource : Source   // a table's lines, each kept, left out or changed by Keep
+{
+    std::shared_ptr<Mapped> M;
+    std::function<bool(std::string_view, std::string &)> Keep;
+    size_t At = 0;
+    MapSource(std::shared_ptr<Mapped> X, std::function<bool(std::string_view, std::string &)> K) : M(std::move(X)), Keep(std::move(K)) { if (M) M->Sequential(); }
+    ~MapSource() override { if (M) M->Random(); }
+    bool Next(std::string &L) override
+    {
+        while (M && At < M->N)
+        {
+            size_t Nx;
+            const std::string_view X = M->LineAt(At, Nx);
+            At = Nx;
+            if (!Keep) { L.assign(X); return true; }
+            if (Keep(X, L)) return true;
+        }
+        return false;
+    }
+};
+
+//A table written from lines given in any order: sorted in runs of at most kRunBytes (spilled beside the table, on the
+//SSD the cache is on) and merged with the lines of older tables
+class Sorter
+{
+public:
+    static constexpr size_t kRunBytes = 64u << 20;
+    Sorter(fs::path Base, KeyOf K) : Base(std::move(Base)), Key(K) {}
+    ~Sorter() { std::error_code Ec; for (const auto &R : Runs) fs::remove(R, Ec); }
+    Sorter(const Sorter &) = delete;
+    Sorter &operator=(const Sorter &) = delete;
+    void Add(std::string L) { Bytes += L.size(); Buf.push_back(std::move(L)); if (Bytes >= kRunBytes) Spill(); }
+    bool Empty() const { return Buf.empty() && Runs.empty(); }
+    //Out: every line added and those of Older, in order. Unique: one line per key, the newest (Older the oldest, then
+    //what was added, later over earlier). Final: each line as it is written (false: left out); OffOut: where each starts
+    bool Finish(const fs::path &Out, std::vector<std::unique_ptr<Source>> Older, bool Unique, uint64_t &Lines,
+                const std::function<bool(std::string &)> &Final = nullptr, const fs::path &OffOut = {})
+    {
+        SortBuf();
+        std::vector<std::unique_ptr<Source>> Ss = std::move(Older);
+        for (const auto &R : Runs) Ss.push_back(std::make_unique<FileSource>(R));
+        Ss.push_back(std::make_unique<VecSource>(Buf));
+        struct Head { std::string L; SortKey K; bool Has = false; };
+        std::vector<Head> H(Ss.size());
+        const auto Pull = [&](size_t I) { H[I].Has = Ss[I]->Next(H[I].L); if (H[I].Has) H[I].K = Key(H[I].L); };
+        for (size_t I = 0; I < Ss.size(); ++I) Pull(I);
+        std::vector<char> OB(1u << 20);
+        std::ofstream O;
+        O.rdbuf()->pubsetbuf(OB.data(), static_cast<std::streamsize>(OB.size()));
+        O.open(Out, std::ios::binary | std::ios::trunc);
+        Lines = 0;
+        std::vector<uint64_t> Offs;                                      // (flushed as they come: millions of lines)
+        std::ofstream OO;
+        if (!OffOut.empty()) { OO.open(OffOut, std::ios::binary | std::ios::trunc); Offs.push_back(0); }   // (its first: the table's size, at the end)
+        uint64_t Pos = 0;
+        const auto FlushOffs = [&]() { if (!Offs.empty()) OO.write(reinterpret_cast<const char *>(Offs.data()), static_cast<std::streamsize>(Offs.size() * 8)); Offs.clear(); };
+        const auto Write = [&](std::string &L) {
+            if (Final && !Final(L)) return;
+            if (L.empty() || L.back() != '\n') L += '\n';
+            if (!OffOut.empty()) { Offs.push_back(Pos); if (Offs.size() >= 65536) FlushOffs(); }
+            O.write(L.data(), static_cast<std::streamsize>(L.size()));
+            Pos += L.size();
+            ++Lines;
+        };
+        for (;;)
+        {
+            size_t Min = SIZE_MAX;
+            for (size_t I = 0; I < H.size(); ++I)
+                if (H[I].Has && (Min == SIZE_MAX || H[I].K < H[Min].K || (Unique && !(H[Min].K < H[I].K)))) Min = I;
+            if (Min == SIZE_MAX) break;
+            if (!Unique) { Write(H[Min].L); Pull(Min); continue; }
+            const SortKey K = H[Min].K;
+            std::string Best = std::move(H[Min].L);
+            for (Pull(Min); H[Min].Has && !(K < H[Min].K); Pull(Min)) Best = std::move(H[Min].L);
+            for (size_t I = 0; I < H.size(); ++I) while (H[I].Has && !(K < H[I].K)) Pull(I);
+            Write(Best);
+        }
+        O.close();
+        Buf.clear(); Bytes = 0;
+        if (!OffOut.empty())
+        {
+            FlushOffs();
+            OO.seekp(0);
+            OO.write(reinterpret_cast<const char *>(&Pos), 8);
+            OO.close();
+            if (OO.fail()) return false;
+        }
+        return !O.fail();
+    }
+private:
+    void SortBuf()
+    {
+        std::vector<std::pair<SortKey, size_t>> Ks;
+        Ks.reserve(Buf.size());
+        for (size_t I = 0; I < Buf.size(); ++I) Ks.push_back({ Key(Buf[I]), I });
+        std::stable_sort(Ks.begin(), Ks.end(), [](const auto &A, const auto &B) { return A.first < B.first; });
+        std::vector<std::string> O;
+        O.reserve(Buf.size());
+        for (auto &K : Ks) O.push_back(std::move(Buf[K.second]));
+        Buf.swap(O);
+    }
+    void Spill()
+    {
+        SortBuf();
+        const fs::path R = Base.string() + ".run" + std::to_string(Runs.size()) + "." + std::to_string(::getpid()) + ".tmp";
+        std::ofstream O(R, std::ios::binary | std::ios::trunc);
+        for (const auto &L : Buf) O.write(L.data(), static_cast<std::streamsize>(L.size()));
+        Runs.push_back(R);
+        Buf.clear(); Bytes = 0;
+    }
+    fs::path Base;
+    KeyOf Key;
+    std::vector<std::string> Buf;
+    size_t Bytes = 0;
+    std::vector<fs::path> Runs;
+};
+
+//A produced record whose recipe is a range of its own CID: what an older build kept for a member that is its whole
+//opened file (never a way to make it).
+bool MadeOfItself(const std::string &C, const json &R)
+{
+    return R.is_object() && R.value("kind", std::string()) == "range" && R.value("src", std::string()) == C;
+}
+
+//The cache folder's lock on one of its files, across processes (a launch and a storage job on one data dir)
+struct FileLock
+{
+    int Fd = -1;
+    explicit FileLock(const fs::path &P)
+    {
+        std::error_code Ec;
+        fs::create_directories(P.parent_path(), Ec);
+        Fd = ::open(P.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (Fd >= 0) while (::flock(Fd, LOCK_EX) != 0 && errno == EINTR) {}
+    }
+    ~FileLock() { if (Fd >= 0) ::close(Fd); }
+    FileLock(const FileLock &) = delete;
+    FileLock &operator=(const FileLock &) = delete;
+};
+
+bool IsOpenKey(const std::string &N) { return N.rfind("\x01open ", 0) == 0; }
+
+bool ValidLine(const json &X) { return X.is_array() && X.size() == 3 && X[0].is_string() && X[1].is_object() && X[2].is_number_integer(); }
+
+//A recipe line as a lookup finds it: its record, place, state and recipe text (in the table, or in Pool)
+struct Hit { std::string Name; uint64_t Idx = 0; int State = 0; std::string_view Text; };
+
+//One folder's records, as Refresh leaves them
+struct Pkg
+{
+    fs::path Package;
+    json Files = json::object();                 // its records, by name ("\x01open …" for an open line's)
+    std::shared_ptr<Mapped> Table;               // the lines of the records marked "tabled"
+    std::vector<std::string> Dict;               // the table's records, by name (a line names its record by its place here)
+    bool TableReset = false;                     // the table's wrong verdicts are another build's: read as not checked
+    std::map<std::string, std::vector<std::pair<const std::string *, uint64_t>>> Inline;   // CID -> (record, place) of inline lines
+    size_t InlineLines = 0;
+
+    void Index(const std::string &N)
+    {
+        const auto It = Files.find(N);
+        if (It == Files.end() || !It->is_object() || !It->contains("produced") || !(*It)["produced"].is_array()) return;
+        const std::string *Key = &It.key();
+        uint64_t I = 0;
+        for (const auto &X : (*It)["produced"]) { if (ValidLine(X)) { Inline[X[0].get<std::string>()].push_back({ Key, I }); ++InlineLines; } ++I; }
+    }
+    void Unindex(const std::string &N)
+    {
+        const auto It = Files.find(N);
+        if (It == Files.end() || !It->is_object() || !It->contains("produced") || !(*It)["produced"].is_array()) return;
+        for (const auto &X : (*It)["produced"])
+            if (ValidLine(X))
+                if (const auto In = Inline.find(X[0].get<std::string>()); In != Inline.end())
+                {
+                    auto &V = In->second;
+                    const size_t Was = V.size();
+                    V.erase(std::remove_if(V.begin(), V.end(), [&](const auto &R) { return *R.first == N; }), V.end());
+                    InlineLines -= Was - V.size();
+                    if (V.empty()) Inline.erase(In);
+                }
+    }
+    void Put(const std::string &N, json Rec) { Unindex(N); Files[N] = std::move(Rec); Index(N); }
+    void Reindex() { Inline.clear(); InlineLines = 0; for (auto It = Files.begin(); It != Files.end(); ++It) Index(It.key()); }
+    bool Tabled(const std::string &N) const { const auto It = Files.find(N); return It != Files.end() && It->is_object() && It->contains("tabled"); }
+    const std::string *NameOf(std::string_view Field) const { uint64_t I = 0; return U64v(Field, I) && I < Dict.size() ? &Dict[I] : nullptr; }
+    int Eff(int State) const { return TableReset && State < 0 ? 0 : State; }
+
+    //Every line of C (whose record Use takes), in the order of their records' names and places
+    void Of(const std::string &C, const std::function<bool(const std::string &)> &Use, std::vector<Hit> &Out, std::deque<std::string> &Pool) const
+    {
+        const size_t From = Out.size();
+        if (const auto It = Inline.find(C); It != Inline.end())
+            for (const auto &[N, I] : It->second)
+            {
+                if (Use && !Use(*N)) continue;
+                const json &X = Files.at(*N).at("produced").at(I);
+                Pool.push_back(X[1].dump());
+                Out.push_back({ *N, I, X[2].get<int>(), Pool.back() });
+            }
+        if (Table)
+            for (size_t At = Table->LowerBound(C), Next; At < Table->N; At = Next)
+            {
+                const std::string_view L = Table->LineAt(At, Next);
+                if (Field0(L) != C) break;
+                Line X;
+                if (!ParseLine(L, X)) continue;
+                const std::string *N = NameOf(X.Name);
+                if (!N || !Tabled(*N) || (Use && !Use(*N))) continue;
+                Out.push_back({ *N, X.Idx, Eff(X.State), X.Recipe });
+            }
+        std::sort(Out.begin() + static_cast<std::ptrdiff_t>(From), Out.end(), [](const Hit &A, const Hit &B) { return A.Name != B.Name ? A.Name < B.Name : A.Idx < B.Idx; });
+    }
+    //Every live line of the table, in its order (state as it reads now)
+    template <class F> void EachTabled(F &&Fn) const
+    {
+        if (!Table) return;
+        Table->Sequential();
+        for (size_t At = 0, Next; At < Table->N; At = Next)
+        {
+            Line X;
+            if (!ParseLine(Table->LineAt(At, Next), X)) continue;
+            const std::string *N = NameOf(X.Name);
+            if (N && Tabled(*N)) Fn(*N, X, Eff(X.State));
+        }
+        Table->Random();
+    }
+};
+
+std::string FolderHash(const fs::path &Package)
+{
+    std::error_code Ec;
+    const fs::path A = fs::weakly_canonical(Package, Ec);
+    return Hex(Cid::Sha256((Ec ? Package : A).string())).substr(0, 32);
+}
+
+//An older build's whole cache of the folder (MetaPackageFormat 27 as it was: everything inline, version 4)
+fs::path LegacyFile(const fs::path &Package, const fs::path &Dir) { return Dir / (FolderHash(Package) + ".json"); }
+fs::path StemOf(const fs::path &Package, const fs::path &Dir) { return Dir / (FolderHash(Package) + ".v5"); }
+fs::path TablePath(const fs::path &Stem, uint64_t Gen) { return Stem.string() + "." + std::to_string(Gen) + ".tab"; }
+fs::path OffPath(fs::path Tab) { return Tab.replace_extension(".off"); }
+
+//A table written from lines that name their records (escaped): each record named by its place in Dict instead
+std::function<bool(std::string &)> ByPlace(const std::vector<std::string> &Dict)
+{
+    auto At = std::make_shared<std::map<std::string, size_t>>();
+    for (size_t I = 0; I < Dict.size(); ++I) (*At)[Dict[I]] = I;
+    return [At](std::string &L) {
+        Line X;
+        if (!ParseLine(L, X)) return false;
+        const auto It = At->find(UnescName(X.Name));
+        if (It == At->end()) return false;
+        L = RawLine(X.Cid, std::to_string(It->second), X.Idx, X.State, X.Recipe);
+        return true;
+    };
+}
+
+//A table and its offsets written to .tmp files put in place (the offsets first: a table is never there without them)
+bool PutTable(const fs::path &Tab)
+{
+    std::error_code Ec;
+    fs::rename(OffPath(Tab).string() + ".tmp", OffPath(Tab), Ec);
+    if (!Ec) fs::rename(Tab.string() + ".tmp", Tab, Ec);
+    if (Ec) { fs::remove(Tab.string() + ".tmp", Ec); fs::remove(OffPath(Tab).string() + ".tmp", Ec); return false; }
+    return true;
+}
+void DropTable(const fs::path &Tab) { std::error_code Ec; fs::remove(Tab, Ec); fs::remove(OffPath(Tab), Ec); fs::remove(Tab.string() + ".tmp", Ec); fs::remove(OffPath(Tab).string() + ".tmp", Ec); }
+
+//A JSON document read with its big parts handed over as each is read (never all of it in memory, nor a trace of it
+//left behind): Hand says, for a value about to be added where Path is (each open object's key, "[]" in an array),
+//whether Take gets it instead. The rest is built as json::parse builds it.
+class Streamed : public nlohmann::json_sax<json>
+{
+public:
+    using HandFn = std::function<bool(const std::vector<std::string> &)>;
+    using TakeFn = std::function<void(const std::vector<std::string> &, json &&)>;
+    Streamed(HandFn H, TakeFn T) : Hand(std::move(H)), Take(std::move(T)) {}
+    json Root;
+    bool Ok = true;
+    bool null() override { return Add(json(nullptr)); }
+    bool boolean(bool V) override { return Add(json(V)); }
+    bool number_integer(number_integer_t V) override { return Add(json(V)); }
+    bool number_unsigned(number_unsigned_t V) override { return Add(json(V)); }
+    bool number_float(number_float_t V, const string_t &) override { return Add(json(V)); }
+    bool string(string_t &V) override { return Add(json(std::move(V))); }
+    bool binary(binary_t &) override { return Add(json()); }               // (never in JSON text)
+    bool start_object(std::size_t) override { Open.push_back({ json::object(), {} }); Path.emplace_back(); return true; }
+    bool key(string_t &K) override { Open.back().Key = K; Path.back() = K; return true; }
+    bool end_object() override { return Close(); }
+    bool start_array(std::size_t) override { Open.push_back({ json::array(), {} }); Path.emplace_back("[]"); return true; }
+    bool end_array() override { return Close(); }
+    bool parse_error(std::size_t, const std::string &, const nlohmann::detail::exception &) override { Ok = false; return false; }
+private:
+    struct Frame { json V; std::string Key; };
+    std::vector<Frame> Open;
+    std::vector<std::string> Path;
+    HandFn Hand;
+    TakeFn Take;
+    bool Close() { json V = std::move(Open.back().V); Open.pop_back(); Path.pop_back(); return Add(std::move(V)); }
+    bool Add(json V)
+    {
+        if (Open.empty()) { Root = std::move(V); return true; }
+        if (Hand(Path)) { Take(Path, std::move(V)); return true; }
+        Frame &F = Open.back();
+        if (F.V.is_object()) F.V[F.Key] = std::move(V); else F.V.push_back(std::move(V));
+        return true;
+    }
+};
+
+//The folder's index as kept, and its table; a table gone (a cache copied without it) leaves its records out, so their
+//files are worked out again
+bool LoadIndex(const fs::path &Stem, json &Doc, std::shared_ptr<Mapped> &Table)
+{
+    std::ifstream In(Stem.string() + ".json", std::ios::binary);
+    if (!In) return false;
+    json D = json::parse(In, nullptr, false);
+    if (!D.is_object() || D.value("version", 0) != kVersion) return false;
+    if (D.contains("tablegen") && D["tablegen"].is_number_unsigned())
+    {
+        Table = Mapped::Open(TablePath(Stem, D["tablegen"].get<uint64_t>()));
+        if (!Table)
+        {
+            LogWarn("CidCache::Folder", Stem.string() + ": its table is gone: the files it held are read again");
+            if (D.contains("files") && D["files"].is_object())
+                for (auto It = D["files"].begin(); It != D["files"].end();)
+                {
+                    if (It->is_object() && It->contains("tabled")) It = D["files"].erase(It);
+                    else ++It;
+                }
+            D.erase("tablegen"); D.erase("tablejudge"); D.erase("tablelines"); D.erase("names");
+        }
+    }
+    Doc = std::move(D);
+    return true;
+}
+
+//An older build's cache (version 4) turned into an index and a table, streamed (its lines never all in memory at once),
+//nothing hashed again; written at once
+bool Convert(const fs::path &Legacy, const fs::path &Stem, json &Doc, std::shared_ptr<Mapped> &Table)
+{
+    std::ifstream In(Legacy, std::ios::binary);
+    if (!In) return false;
+    const auto T0 = std::chrono::steady_clock::now();
+    Sorter S(Stem.string() + ".conv", LineKey);
+    std::map<std::string, uint64_t> Places, Count;
+    Streamed X0([](const std::vector<std::string> &P) { return P.size() == 4 && P[0] == "files" && P[2] == "produced" && P[3] == "[]"; },
+                [&](const std::vector<std::string> &P, json &&V) {           // (kept in the table, not in the index)
+                    const uint64_t I = Places[P[1]]++;
+                    if (ValidLine(V) && LineSafe(V[0].get<std::string>())) { S.Add(MakeLine(V[0].get<std::string>(), P[1], I, V[2].get<int>(), V[1].dump())); ++Count[P[1]]; }
+                });
+    if (!json::sax_parse(In, &X0) || !X0.Ok) return false;
+    json D = std::move(X0.Root);
+    if (!D.is_object() || D.value("version", 0) != kLegacyVersion || !D.contains("files") || !D["files"].is_object()) return false;
+    for (auto &[N, Rec] : D["files"].items())
+        if (Rec.is_object() && Rec.contains("produced"))
+        {
+            const auto C = Count.find(N);
+            if (C == Count.end()) continue;                                // (none: as it was)
+            Rec.erase("produced");
+            Rec["tabled"] = C->second;
+        }
+    uint64_t Lines = 0;
+    const fs::path Tab = TablePath(Stem, 1);
+    std::vector<std::string> Dict;
+    for (const auto &[N, K] : Count) Dict.push_back(N);
+    if (!S.Finish(Tab.string() + ".tmp", {}, false, Lines, ByPlace(Dict), OffPath(Tab).string() + ".tmp") || !PutTable(Tab)) { DropTable(Tab); return false; }
+    json X = { {"version", kVersion}, {"judge", D.value("judge", std::string())}, {"package", D.value("package", std::string())},
+               {"tablegen", 1}, {"tablejudge", D.value("judge", std::string())}, {"tablelines", Lines}, {"names", Dict} };
+    X["files"] = std::move(D["files"]);
+    if (!WriteAtomically(Stem.string() + ".json", X.dump())) return false;
+    Table = Mapped::Open(Tab);
+    if (!Table) return false;
+    Doc = std::move(X);
+    LogOut("CidCache::Folder", Legacy.string() + ": an older build's cache, kept as an index and a table of " + std::to_string(Lines) + " lines in "
+           + std::to_string(static_cast<int>(std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count())) + " s");
+    return true;
+}
+
+//The table being written: the lines of records too big to keep inline, as they are hashed (Names: their records)
+struct Pending { std::unique_ptr<Sorter> S; std::set<std::string> Names; };
+
+//What the index says of its table
+struct TableState { uint64_t Gen = 0, Lines = 0; std::string Judge; std::vector<uint64_t> Obsolete; };
+
+//Every inline line, and the pending ones, into a new table written from the one before (the lines of its records
+//still tabled kept, and those of Also, records the index may yet take back as they were (an open line's, before the
+//opens are gone through); states Set changed; those of records gone or made again left out). The records become
+//"tabled".
+bool Merge(Pkg &P, const fs::path &Stem, Pending &Pend, TableState &T, const std::map<std::pair<std::string, uint64_t>, int> &Set,
+           const std::set<std::string> &Also = {})
+{
+    if (!Pend.S) Pend.S = std::make_unique<Sorter>(Stem.string() + ".merge", LineKey);
+    std::vector<std::unique_ptr<Source>> Older;
+    if (P.Table)
+    {
+        std::set<std::string> Live = Also;
+        for (auto It = P.Files.begin(); It != P.Files.end(); ++It) if (It->is_object() && It->contains("tabled")) Live.insert(It.key());
+        for (const std::string &N : Pend.Names) Live.erase(N);
+        for (auto It = P.Files.begin(); It != P.Files.end(); ++It) if (It->is_object() && It->contains("produced")) Live.erase(It.key());
+        Older.push_back(std::make_unique<MapSource>(P.Table, [Live = std::move(Live), &P, &Set](std::string_view L, std::string &Out) {
+            Line X;
+            if (!ParseLine(L, X)) return false;
+            const std::string *N = P.NameOf(X.Name);
+            if (!N || !Live.count(*N)) return false;
+            int S = P.Eff(X.State);
+            if (const auto It = Set.find({ *N, X.Idx }); It != Set.end()) S = It->second;
+            Out = RawLine(X.Cid, EscName(*N), X.Idx, S, X.Recipe);
+            return true;
+        }));
+    }
+    std::map<std::string, uint64_t> Moved;
+    for (auto It = P.Files.begin(); It != P.Files.end(); ++It)
+    {
+        json &R = *It;
+        if (!R.is_object() || !R.contains("produced") || !R["produced"].is_array() || R["produced"].empty()) continue;
+        uint64_t I = 0, K = 0;
+        for (const auto &X : R["produced"])
+        {
+            if (ValidLine(X) && LineSafe(X[0].get<std::string>())) { Pend.S->Add(MakeLine(X[0].get<std::string>(), It.key(), I, X[2].get<int>(), X[1].dump())); ++K; }
+            ++I;
+        }
+        Moved[It.key()] = K;
+    }
+    //the new table's records: those whose lines it keeps, and those it takes
+    std::set<std::string> Names(Pend.Names.begin(), Pend.Names.end());
+    for (const auto &[N, K] : Moved) Names.insert(N);
+    if (P.Table) for (auto It = P.Files.begin(); It != P.Files.end(); ++It) if (It->is_object() && It->contains("tabled")) Names.insert(It.key());
+    for (const std::string &N : Also) Names.insert(N);
+    std::vector<std::string> Dict(Names.begin(), Names.end());
+    const uint64_t Gen = T.Gen + 1;
+    const fs::path Tab = TablePath(Stem, Gen);
+    uint64_t Lines = 0;
+    if (!Pend.S->Finish(Tab.string() + ".tmp", std::move(Older), false, Lines, ByPlace(Dict), OffPath(Tab).string() + ".tmp") || !PutTable(Tab)) { DropTable(Tab); return false; }
+    auto M = Mapped::Open(Tab);
+    if (!M) return false;
+    for (const auto &[N, K] : Moved) { json &R = P.Files[N]; R.erase("produced"); R["tabled"] = K; }
+    if (T.Gen) T.Obsolete.push_back(T.Gen);
+    T.Gen = Gen; T.Lines = Lines; T.Judge = kJudge;
+    P.Table = std::move(M);
+    P.Dict = std::move(Dict);
+    P.TableReset = false;
+    Pend = Pending();
+    P.Reindex();
+    return true;
+}
+
+// ---- choosing ----------------------------------------------------------------------------------------------------
+
+//The CIDs a choice walks: from those needed, outward through every input of every recipe of each (the closure: what
+//any of them could be made of). Choosing over it chooses what choosing over everything would for each of them: when a
+//CID is chosen depends only on when its recipes' inputs are, all within the closure.
+struct Entry;
+struct Cand
+{
+    std::string_view Text;                       // the recipe as its folder keeps it (paths by name)
+    const fs::path *Pkg = nullptr;               // that folder
+    int State = 0, Was = 0, Pref = 0;
+    std::vector<Entry *> Deps;
+    const std::string *Name = nullptr;           // (a folder's own check: its record and place)
+    uint64_t Idx = 0;
+    json R() const { return Absolute(json::parse(Text.begin(), Text.end()), *Pkg); }
+};
+struct Entry
+{
+    const std::string *Cid = nullptr;
+    std::vector<Cand> Rs;
+    Cand *Chosen = nullptr;
+    bool Walked = false, Stored = false, Out = false;
+};
+using Graph = std::map<std::string, Entry>;
+
+//Verdict: a line not checked yet, given its recipe (paths absolute): what was kept of a check of it (its State set)
+void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Todo, std::deque<std::string> &Pool, std::set<std::string> *Names,
+            const std::function<void(const std::string &, Cand &, const json &)> &Verdict)
+{
+    std::vector<Hit> Hs;
+    while (!Todo.empty())
+    {
+        const std::string C = std::move(Todo.back());
+        Todo.pop_back();
+        const auto It = W.try_emplace(C).first;
+        Entry &E = It->second;
+        if (E.Walked) continue;
+        E.Walked = true;
+        E.Cid = &It->first;
+        for (Pkg *P : Ps)
+        {
+            Hs.clear();
+            P->Of(C, nullptr, Hs, Pool);
+            for (Hit &H : Hs)
+            {
+                if (H.State < 0) continue;                                  // (found not to make it: never chosen)
+                const json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+                if (!R.is_object()) continue;
+                Cand X;
+                X.Text = H.Text; X.Pkg = &P->Package; X.State = H.State; X.Pref = Preference(R);
+                if (Names) { X.Name = &*Names->insert(H.Name).first; X.Idx = H.Idx; }
+                if (X.State == 0 && Verdict) { Verdict(C, X, Absolute(R, P->Package)); if (X.State < 0) continue; }
+                X.Was = X.State;
+                for (const std::string &D : Deps(R))
+                {
+                    const auto Dt = W.try_emplace(D).first;
+                    Dt->second.Cid = &Dt->first;
+                    X.Deps.push_back(&Dt->second);
+                    if (!Dt->second.Walked) Todo.push_back(D);
+                }
+                E.Rs.push_back(std::move(X));
+            }
+        }
+        std::stable_sort(E.Rs.begin(), E.Rs.end(), [](const Cand &A, const Cand &B) { return A.Pref < B.Pref; });
+    }
+}
+
 //The least fixpoint, round by round: a CID is producible in the first round where one of its recipes' inputs all are
 //(from earlier rounds); that recipe is the one chosen, and one not yet checked is checked then (its bytes made and
 //hashed, over the recipes chosen before it: a recipe that does not make its CID is never handed a mount). What is
-//chosen never goes round in a circle; at most kMaxDepth rounds (deeper chains are not made).
-struct Candidate { const json *R; int *State; };
-std::map<std::string, const json *> Choose(std::map<std::string, std::vector<Candidate>> &By, const std::function<void(const std::string &, const json &, Made, const std::string &)> &Checked)
+//chosen never goes round in a circle; at most kMaxDepth rounds (deeper chains are not made). The store a check makes
+//its bytes with holds the recipes chosen for its inputs, all the way down, put there as a check first needs them.
+void Choose(Graph &W, const std::function<void(const std::string &, const json &, Made, const std::string &)> &Checked)
 {
-    std::map<std::string, const json *> Chosen;
     cidstore::Store St({});
+    const auto Stock = [&](const Cand &X) {
+        std::vector<Entry *> Todo(X.Deps.begin(), X.Deps.end());
+        while (!Todo.empty())
+        {
+            Entry *E = Todo.back();
+            Todo.pop_back();
+            if (E->Stored || !E->Chosen) continue;
+            E->Stored = true;
+            cidstore::Recipe Y;
+            std::string Why;
+            if (cidstore::ParseRecipe(E->Chosen->R(), Y, Why)) St.put(*E->Cid, std::move(Y));
+            for (Entry *D : E->Chosen->Deps) Todo.push_back(D);
+        }
+    };
     for (int Round = 0; Round < cidstore::Store::kMaxDepth; ++Round)
     {
-        std::vector<std::pair<std::string, const json *>> Now;
-        for (auto &[C, Rs] : By)
+        std::vector<std::pair<Entry *, Cand *>> Now;
+        for (auto &[C, E] : W)
         {
-            if (Chosen.count(C)) continue;
-            for (Candidate &X : Rs)
+            if (E.Chosen) continue;
+            for (Cand &X : E.Rs)
             {
-                if (*X.State < 0) continue;
-                const auto D = Deps(*X.R);
-                if (!std::all_of(D.begin(), D.end(), [&](const std::string &Y) { return Chosen.count(Y) > 0; })) continue;
+                if (X.State < 0) continue;
+                if (!std::all_of(X.Deps.begin(), X.Deps.end(), [](const Entry *D) { return D->Chosen != nullptr; })) continue;
                 std::string Why;
-                if (*X.State == 1) { cidstore::Recipe Y; if (!cidstore::ParseRecipe(*X.R, Y, Why)) continue; St.put(C, std::move(Y)); }   // (this build cannot read it: left as it was)
+                const json R = X.R();
+                if (X.State == 1) { cidstore::Recipe Y; if (!cidstore::ParseRecipe(R, Y, Why)) continue; }   // (this build cannot read it: left as it was)
                 else
                 {
-                    const Made M = Makes(St, C, *X.R, Why);
-                    if (M == Made::Wrong) *X.State = -1;
-                    if (M == Made::Yes) *X.State = 1;
-                    Checked(C, *X.R, M, Why);
+                    Stock(X);
+                    const Made M = Makes(St, C, R, Why);
+                    if (M == Made::Wrong) X.State = -1;
+                    if (M == Made::Yes) { X.State = 1; E.Stored = true; }   // (Makes keeps it in the store)
+                    Checked(C, R, M, Why);
                     if (M != Made::Yes) continue;
                 }
-                Now.push_back({ C, X.R });
+                Now.push_back({ &E, &X });
                 break;
             }
         }
         if (Now.empty()) break;
-        for (const auto &[C, R] : Now) Chosen[C] = R;
+        for (auto &[E, X] : Now) E->Chosen = X;
         St.forget();                                                     // (its files closed between rounds: a folder of thousands)
     }
-    return Chosen;
 }
 
-} // namespace
-
-//A produced record whose recipe is a range of its own CID: what an older build kept for a member that is its whole
-//opened file (never a way to make it).
-bool MadeOfItself(const json &X)
-{
-    return X[1].is_object() && X[1].value("kind", std::string()) == "range" && X[0].is_string() && X[1].value("src", std::string()) == X[0].get<std::string>();
-}
-
-std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::string *Err, bool CheckLines)
+//Refresh's work: the folder's records brought up to date (and kept), as Folder documents
+std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::string *Err, bool CheckLines)
 {
     std::lock_guard<std::mutex> G(CacheLock());
-    const fs::path CF = CacheFile(Package, Dir);
+    const fs::path Stem = StemOf(Package, Dir);
+    FileLock Fl(Stem.string() + ".lock");
+    auto P = std::make_unique<Pkg>();
+    P->Package = Package;
     json Old = json::object();
-    { std::ifstream In(CF, std::ios::binary); if (In) { Old = json::parse(In, nullptr, false); if (!Old.is_object() || Old.value("version", 0) != kVersion) Old = json::object(); } }
-    //(moved out, never copied: a record-level plugin's package holds millions of recipes, each a JSON object; copies
-    // of them held at once took Oblivion's validate past 8 GB, 12-09)
+    {
+        std::shared_ptr<Mapped> T;
+        if (!LoadIndex(Stem, Old, T) && !Convert(LegacyFile(Package, Dir), Stem, Old, T)) { Old = json::object(); T = nullptr; }
+        P->Table = std::move(T);
+    }
+    TableState Tab;
+    if (P->Table)
+    {
+        Tab.Gen = Old.value("tablegen", uint64_t(0));
+        Tab.Lines = Old.value("tablelines", uint64_t(0));
+        Tab.Judge = Old.value("tablejudge", std::string());
+        P->TableReset = Tab.Judge != kJudge;
+        if (Old.contains("names") && Old["names"].is_array()) for (const auto &X : Old["names"]) P->Dict.push_back(X.is_string() ? X.get<std::string>() : std::string());
+    }
+    const uint64_t GenAtStart = Tab.Gen;
+    //(moved out, never copied: a record-level plugin's package holds millions of recipes)
     json OldFiles = Old.contains("files") && Old["files"].is_object() ? std::move(Old["files"]) : json::object();
     if (Old.value("judge", std::string()) != kJudge)                  // another build's wrong verdicts: judged again
-        for (auto &[N, Rec] : OldFiles.items()) if (Rec.contains("produced") && Rec["produced"].is_array())
+        for (auto &[N, Rec] : OldFiles.items()) if (Rec.is_object() && Rec.contains("produced") && Rec["produced"].is_array())
             for (auto &X : Rec["produced"]) if (X.is_array() && X.size() == 3 && X[2].is_number_integer() && X[2].get<int>() < 0) X[2] = 0;
-    const auto FromRecords = [](json &Files) {                    // (its recipes moved out: Files is spent after)
-        std::vector<Produced> O;
-        for (auto &[N, Rec] : Files.items())
-            if (Rec.contains("produced")) for (auto &X : Rec["produced"])
-                if (X.is_array() && X.size() == 3 && X[0].is_string() && X[1].is_object() && X[2].is_number_integer() && X[2].get<int>() >= 0) O.push_back({ X[0].get<std::string>(), std::move(X[1]), X[2].get<int>() });
-        return O;
-    };
     std::error_code Ec;
     std::vector<fs::path> Es;
     //every file of the package, its folders' too (a library kept as libraries/<maven path>/x.jar; a linked folder into the
@@ -484,71 +1216,131 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
     if (Ec)                                                               // a folder that does not list: what was known stays
     {
         if (Err) *Err = "cannot list " + Package.string() + ": " + Ec.message();
-        return FromRecords(OldFiles);
+        P->Files = std::move(OldFiles);
+        P->Reindex();
+        return P;
     }
     std::sort(Es.begin(), Es.end());
-    json Files = json::object();
     bool Changed = !Old.contains("files");
-    for (const fs::path &P : Es)
+    Pending Pend;
+    for (const fs::path &F : Es)
     {
-        const std::string N = P.lexically_relative(Package).generic_string();   // (its path in the folder: names repeat across folders)
-        const json S = Stamp(P);
+        const std::string N = F.lexically_relative(Package).generic_string();   // (its path in the folder: names repeat across folders)
+        const json S = Stamp(F);
         json Rec;
         if (OldFiles.contains(N) && OldFiles[N].value("stamp", json()) == S && !S.is_null()) Rec = std::move(OldFiles[N]);
-        else if (P.extension() == ".json" && IsNodeFile(P)) { Changed = true; Rec = { {"stamp", S}, {"node", true} }; }   // a node file: no storage (kept, so not parsed again)
+        else if (F.extension() == ".json" && IsNodeFile(F)) { Changed = true; Rec = { {"stamp", S}, {"node", true} }; }   // a node file: no storage (kept, so not parsed again)
         else
         {
             Changed = true;
             std::vector<Produced> Pr; Opens Op; std::string Why;
             const auto T0 = std::chrono::steady_clock::now();
             Rec = { {"stamp", S} };
-            if (!Produce(P, N, Pr, Op, Why)) { Rec["error"] = Why; LogWarn("CidCache::Folder", P.string() + ": " + Why); }
-            json Ps = json::array(); for (auto &X : Pr) Ps.push_back(json::array({ X.Cid, std::move(X.Recipe), X.State }));
-            Rec["produced"] = std::move(Ps);
+            if (!Produce(F, N, Pr, Op, Why)) { Rec["error"] = Why; LogWarn("CidCache::Folder", F.string() + ": " + Why); }
+            if (Pr.size() > InlineRecipes)                                   // many lines: straight into the table being written
+            {
+                if (!Pend.S) Pend.S = std::make_unique<Sorter>(Stem.string() + ".merge", LineKey);
+                uint64_t K = 0;
+                for (size_t I = 0; I < Pr.size(); ++I)
+                    if (LineSafe(Pr[I].Cid)) { Pend.S->Add(MakeLine(Pr[I].Cid, N, I, Pr[I].State, Pr[I].Recipe.dump())); ++K; }
+                Rec["tabled"] = K;
+                Pend.Names.insert(N);
+            }
+            else { json Ps = json::array(); for (auto &X : Pr) Ps.push_back(json::array({ X.Cid, std::move(X.Recipe), X.State })); Rec["produced"] = std::move(Ps); }
             if (!Op.empty()) { json O = json::array(); for (auto &X : Op) O.push_back(json::array({ X.Cid, X.Plugin, X.Version, X.Desc, X.Sides })); Rec["opens"] = std::move(O); }
             const double Sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
-            if (Sec > 5) LogOut("CidCache::Folder", "hashed " + P.string() + " in " + std::to_string(static_cast<int>(Sec)) + " s");
+            if (Sec > 5) LogOut("CidCache::Folder", "hashed " + F.string() + " in " + std::to_string(static_cast<int>(Sec)) + " s");
         }
-        Files[N] = std::move(Rec);
+        P->Put(N, std::move(Rec));
+    }
+    const auto Fail = [&](const char *What) { LogErr("CidCache::Folder", Package.string() + ": its table could not be written (" + What + ")"); };
+    //what the opens and checks below look up is in the table first, when it is much (the open lines' records kept as
+    //they were come back below: their lines stay)
+    std::set<std::string> OldOpens;
+    for (auto It = OldFiles.begin(); It != OldFiles.end(); ++It) if (IsOpenKey(It.key()) && It->is_object() && It->contains("tabled")) OldOpens.insert(It.key());
+    if (Pend.S || P->InlineLines > InlineRecipes)
+    {
+        Changed = true;
+        if (!Merge(*P, Stem, Pend, Tab, {}, OldOpens))
+        {   //(the lines hashed straight for the table are lost: their files are hashed again next time)
+            Fail("lines hashed now");
+            for (const std::string &N : Pend.Names) P->Files.erase(N);
+            Pend = Pending();
+        }
     }
     //`open` lines: a file of this folder (a plain file, or one its storage makes: a disc's cooked user data) read through
     //a VIEW description or a native plugin; each member listed as ranges of it is a range (or pieces) of it, hashed as
     //it is listed. A member a plugin lists in its decoded content is made only by a tree's coded line (the container
     //from content + record), never here. Kept by what was opened: a plain file's stamp, else its CID.
     {
-        std::map<std::string, std::string> PlainName;                    // CID -> its plain file here
-        for (const auto &[N, Rec] : Files.items()) if (Rec.contains("produced")) for (const auto &X : Rec["produced"])
-            if (X[1].value("kind", std::string()) == "plain") PlainName.emplace(X[0].get<std::string>(), X[1].value("file", std::string()));
+        std::deque<std::string> Pool;
+        std::map<std::string, std::optional<std::string>> PlainName;     // CID -> its plain file here (none: nullopt), as looked up
+        const auto PlainOf = [&](const std::string &C) -> const std::string * {
+            auto [It, New] = PlainName.try_emplace(C);
+            if (New)
+            {
+                std::vector<Hit> Hs;
+                P->Of(C, [](const std::string &N) { return !IsOpenKey(N); }, Hs, Pool);   // (the files' records: the opens' come after)
+                for (const Hit &H : Hs)
+                {
+                    const json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+                    if (R.is_object() && R.value("kind", std::string()) == "plain") { It->second = R.value("file", std::string()); break; }
+                }
+            }
+            return It->second ? &*It->second : nullptr;
+        };
         Opens Want;
-        for (const auto &[N, Rec] : Files.items()) if (Rec.contains("opens") && Rec["opens"].is_array()) for (const auto &O : Rec["opens"])
+        for (const auto &[N, Rec] : P->Files.items()) if (Rec.is_object() && Rec.contains("opens") && Rec["opens"].is_array()) for (const auto &O : Rec["opens"])
             if (O.is_array() && O.size() == 5 && O[0].is_string() && O[1].is_string() && O[2].is_number_unsigned() && O[3].is_string() && O[4].is_array())
                 Want.push_back({ O[0].get<std::string>(), O[1].get<std::string>(), O[2].get<uint32_t>(), O[3].get<std::string>(), O[4].get<std::vector<std::string>>() });
-        std::unique_ptr<cidstore::Store> Made;                           // the folder's recipes, for an opened file no plain file holds
+        //the folder's recipes, for an opened file no plain file holds: those of its records (the open lines' done before
+        //the first such file was asked for), each CID's first that reads, put in as a file needs them
+        std::unique_ptr<cidstore::Store> Made;
+        std::set<std::string> Done, MadeOpens, MadeHas;
+        const auto Resolve = [&](const std::string &Want2) {
+            std::vector<std::string> Todo{ Want2 };
+            std::vector<Hit> Hs;
+            while (!Todo.empty())
+            {
+                const std::string X = std::move(Todo.back());
+                Todo.pop_back();
+                if (!MadeHas.insert(X).second) continue;
+                Hs.clear();
+                P->Of(X, [&](const std::string &N) { return !IsOpenKey(N) || MadeOpens.count(N) > 0; }, Hs, Pool);
+                for (const Hit &H : Hs)
+                {
+                    if (H.State < 0) continue;
+                    const json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+                    if (!R.is_object() || MadeOfItself(X, R)) continue;
+                    cidstore::Recipe Y; std::string W2;
+                    if (!cidstore::ParseRecipe(Absolute(R, Package), Y, W2)) continue;
+                    Made->put(X, std::move(Y));
+                    for (const std::string &D : Deps(R)) Todo.push_back(D);
+                    break;
+                }
+            }
+        };
         for (const Open &Op : Want)
         {
             const std::string &C = Op.Cid;
             std::string SideKey; for (const auto &X : Op.Sides) SideKey += "," + X;
             const std::string Key = "\x01open " + C + SideKey + " " + Op.Plugin + " " + std::to_string(Op.Version) + " " + Hex(Cid::Sha256(Op.Desc)).substr(0, 16);
-            const auto Pn = PlainName.find(C);
-            const json Of = Pn != PlainName.end() ? json::array({ Pn->second, Files[Pn->second].value("stamp", json()) }) : json(C);
+            const std::string *Pn = PlainOf(C);
+            json Of = json(C);
+            if (Pn) { const auto Fr = P->Files.find(*Pn); Of = json::array({ *Pn, Fr != P->Files.end() && Fr->is_object() ? Fr->value("stamp", json()) : json() }); }
             json Rec;
             //(an open that failed is tried again by another build: the failure may be this one's, a ring among the
             //folder's recipes in Vagrant Story's case)
-            if (OldFiles.contains(Key) && OldFiles[Key].value("of", json()) == Of && (!OldFiles[Key].contains("error") || OldFiles[Key].value("judge", std::string()) == kJudge)) { Files[Key] = OldFiles[Key]; continue; }
+            if (OldFiles.contains(Key) && OldFiles[Key].value("of", json()) == Of && (!OldFiles[Key].contains("error") || OldFiles[Key].value("judge", std::string()) == kJudge))
+            { P->Put(Key, OldFiles[Key]); Done.insert(Key); continue; }
             Changed = true;
             Rec = { {"of", Of} };
             std::string Why;
             //a file the folder holds: its plain file, else made from the folder's recipes (and checked to be its bytes)
             const auto Bytes = [&](const std::string &Want2, std::string &W) -> std::shared_ptr<ByteSource> {
-                if (const auto It = PlainName.find(Want2); It != PlainName.end()) return OpenSource(Package / It->second, W);
-                if (!Made)
-                {
-                    std::map<std::string, cidstore::Recipe> Rs;
-                    for (const auto &[N, R0] : Files.items()) if (R0.contains("produced") && R0["produced"].is_array()) for (const auto &X : R0["produced"])
-                        if (X.is_array() && X.size() == 3 && X[2].is_number_integer() && X[2].get<int>() >= 0 && !MadeOfItself(X))
-                        { cidstore::Recipe Y; std::string W2; if (cidstore::ParseRecipe(Absolute(X[1], Package), Y, W2)) Rs.emplace(X[0].get<std::string>(), std::move(Y)); }
-                    Made = std::make_unique<cidstore::Store>(std::move(Rs));
-                }
+                if (const std::string *F = PlainOf(Want2)) return OpenSource(Package / *F, W);
+                if (!Made) { Made = std::make_unique<cidstore::Store>(std::map<std::string, cidstore::Recipe>{}); MadeOpens = Done; }
+                Resolve(Want2);
                 auto B = Made->get(Want2, W);
                 if (B && CidOfSource(*B) != Want2) { B = nullptr; W = "what the folder makes of it is not its bytes"; }
                 return B;
@@ -559,11 +1351,11 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
             std::shared_ptr<ByteSource> Src;
             {
                 std::vector<std::shared_ptr<ByteSource>> Ps0; uint64_t At = 0;
-                for (const std::string &P : Parts)
+                for (const std::string &Pt : Parts)
                 {
-                    auto B = Bytes(P, Why);
-                    if (!B) { Ps0.clear(); if (Parts.size() > 1) Why = P + ": " + Why; break; }
-                    PartAt.push_back({ P, At }); At += B->size(); Ps0.push_back(std::move(B));
+                    auto B = Bytes(Pt, Why);
+                    if (!B) { Ps0.clear(); if (Parts.size() > 1) Why = Pt + ": " + Why; break; }
+                    PartAt.push_back({ Pt, At }); At += B->size(); Ps0.push_back(std::move(B));
                 }
                 if (!Ps0.empty()) Src = Ps0.size() == 1 ? Ps0[0] : std::make_shared<ConcatByteSource>(Ps0);
             }
@@ -572,8 +1364,8 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
             json Ps = json::array();
             //a member, by ranges of what it opens: hashed, and kept as a range or pieces of the files it lies in (a range
             //over joined files is split where they meet, each piece named by its own file's CID)
-            const auto Keep = [&](const std::vector<std::pair<uint64_t, uint64_t>> &Ext, uint64_t Size, const std::shared_ptr<ByteSource> &Bytes) {
-                const std::string MC = Bytes ? CidOfSource(*Bytes) : std::string();
+            const auto Keep = [&](const std::vector<std::pair<uint64_t, uint64_t>> &Ext, uint64_t Size, const std::shared_ptr<ByteSource> &Bs) {
+                const std::string MC = Bs ? CidOfSource(*Bs) : std::string();
                 if (MC.empty()) return;
                 json P2 = json::array();
                 for (const auto &[A0, Ln0] : Ext)
@@ -627,10 +1419,10 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
             }
             else
             {
-                const vg_plugin *P = plugins::Find(Op.Plugin, Op.Version);
+                const vg_plugin *Pl = plugins::Find(Op.Plugin, Op.Version);
                 std::vector<plugins::Member> Ms;
                 size_t Coded = 0;
-                if (!P || !plugins::List(*P, *Src, Ms, Why, SideBytes))
+                if (!Pl || !plugins::List(*Pl, *Src, Ms, Why, SideBytes))
                 { if (Why.empty()) Why = "no plugin " + Op.Plugin; Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": " + Why); }
                 else
                     for (const auto &M : Ms)
@@ -638,112 +1430,241 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
                         if (M.kind != VG_FILE) continue;
                         if (M.where != VG_IN_CONTAINER) { ++Coded; continue; }
                         std::vector<std::pair<uint64_t, uint64_t>> Ext;
-                        std::vector<std::shared_ptr<ByteSource>> Parts;
+                        std::vector<std::shared_ptr<ByteSource>> Pieces;
                         uint64_t Sum = 0; bool Bad = false;
                         for (const auto &E : M.extents)
                         {
                             if (E.at > Src->size() || E.n > Src->size() - E.at) { Bad = true; break; }
                             Ext.push_back({ E.at, E.n }); Sum += E.n;
-                            Parts.push_back(std::make_shared<SliceByteSource>(Src, E.at, E.n));
+                            Pieces.push_back(std::make_shared<SliceByteSource>(Src, E.at, E.n));
                         }
                         if (Bad || Sum != M.size) { LogWarn("CidCache::Folder", Package.string() + ": " + Op.Plugin + " lists " + M.path + " out of its container"); continue; }
-                        Keep(Ext, M.size, Parts.empty() ? std::make_shared<MemByteSource>(std::vector<uint8_t>()) : Parts.size() == 1 ? Parts[0] : std::make_shared<ConcatByteSource>(Parts));
+                        Keep(Ext, M.size, Pieces.empty() ? std::make_shared<MemByteSource>(std::vector<uint8_t>()) : Pieces.size() == 1 ? Pieces[0] : std::make_shared<ConcatByteSource>(Pieces));
                     }
                 if (Coded) LogOut("CidCache::Folder", Package.string() + ": " + std::to_string(Coded) + " member(s) of " + C + " are coded: a tree's coded line makes them");
             }
             Rec["produced"] = std::move(Ps);
             if (Rec.contains("error")) Rec["judge"] = kJudge;
-            Files[Key] = std::move(Rec);
+            P->Put(Key, std::move(Rec));
+            Done.insert(Key);
         }
     }
     //every line not yet checked whose inputs this folder makes: made and hashed now, once (what needs another folder's
     //storage is checked when a launch first chooses it, Recipes)
+    std::map<std::pair<std::string, uint64_t>, int> Set;                 // states found for tabled lines
+    if (CheckLines)
     {
-        std::vector<json> Abs;                                           // (stable addresses for the candidates)
-        std::map<std::string, std::vector<Candidate>> By;
-        std::vector<std::pair<std::string, int *>> Slots;
-        size_t Unchecked = 0;
-        for (auto &[N, Rec] : Files.items()) if (Rec.contains("produced")) for (auto &X : Rec["produced"]) Unchecked += X[2].get<int>() == 0;
-        if (Unchecked && CheckLines)
+        std::vector<std::string> Need;
+        for (const auto &[C, Refs] : P->Inline)
+            for (const auto &[N, I] : Refs) if (P->Files.at(*N).at("produced").at(I)[2].get<int>() == 0) { Need.push_back(C); break; }
+        std::string Last;
+        P->EachTabled([&](const std::string &, const Line &X, int S) { if (S == 0 && X.Cid != Last) { Last = std::string(X.Cid); Need.push_back(Last); } });
+        if (!Need.empty())
         {
-            std::vector<int> States;
-            std::vector<std::pair<json *, size_t>> Where;
-            for (auto &[N, Rec] : Files.items()) if (Rec.contains("produced")) for (auto &X : Rec["produced"]) { Abs.push_back(Absolute(X[1], Package)); States.push_back(X[2].get<int>()); Where.push_back({ &X, Abs.size() - 1 }); }
-            size_t I = 0;
-            for (auto &[N, Rec] : Files.items()) if (Rec.contains("produced")) for (auto &X : Rec["produced"]) { By[X[0].get<std::string>()].push_back({ &Abs[I], &States[I] }); ++I; }
-            for (auto &[C, Rs] : By) std::stable_sort(Rs.begin(), Rs.end(), [](const Candidate &A, const Candidate &B) { return Preference(*A.R) < Preference(*B.R); });
-            Choose(By, [&](const std::string &C, const json &, Made M, const std::string &Why) {
+            Graph W;
+            std::deque<std::string> Pool;
+            std::set<std::string> Names;
+            Gather(W, { P.get() }, std::move(Need), Pool, &Names, nullptr);
+            Choose(W, [&](const std::string &C, const json &, Made M, const std::string &Why) {
                 if (M != Made::Yes) LogWarn("CidCache::Folder", Package.string() + ": a line that should make " + C + (M == Made::Wrong ? " does not: " : " does not read now: ") + Why); });
-            for (size_t K = 0; K < Where.size(); ++K) if ((*Where[K].first)[2].get<int>() != States[K]) { (*Where[K].first)[2] = States[K]; Changed = true; }
+            for (auto &[C, E] : W)
+                for (const Cand &X : E.Rs)
+                {
+                    if (X.State == X.Was) continue;
+                    Changed = true;
+                    if (P->Tabled(*X.Name)) Set[{ *X.Name, X.Idx }] = X.State;
+                    else P->Files[*X.Name]["produced"][X.Idx][2] = X.State;
+                }
         }
     }
-    if (OldFiles.size() != Files.size()) Changed = true;                 // a file gone
+    if (OldFiles.size() != P->Files.size()) Changed = true;                 // a file gone
+    if (Changed)
+    {
+        uint64_t Live = 0;
+        for (const auto &R : P->Files) if (R.is_object() && R.contains("tabled") && R["tabled"].is_number_unsigned()) Live += R["tabled"].get<uint64_t>();
+        const uint64_t Dead = Tab.Lines > Live ? Tab.Lines - Live : 0;  // lines of records gone or made again
+        if (!Set.empty() || P->InlineLines > InlineRecipes || (P->Table && Dead > std::max<uint64_t>(InlineRecipes, Live)))
+            if (!Merge(*P, Stem, Pend, Tab, Set)) Fail("its recipes");    // (the index as it is: a check found now is made again)
+    }
     if (Changed)
     {
         json Doc = { {"version", kVersion}, {"judge", kJudge}, {"package", Package.string()} };
-        Doc["files"] = std::move(Files);
-        WriteAtomically(CF, Doc.dump());
-        Files = std::move(Doc["files"]);
+        if (Tab.Gen) { Doc["tablegen"] = Tab.Gen; Doc["tablejudge"] = Tab.Judge; Doc["tablelines"] = Tab.Lines; Doc["names"] = P->Dict; }
+        Doc["files"] = std::move(P->Files);
+        const bool Kept = WriteAtomically(Stem.string() + ".json", Doc.dump());
+        P->Files = std::move(Doc["files"]);
+        //the tables this one replaces go; not kept, the index before still names the one before, and those made now go
+        if (Kept) for (const uint64_t G0 : Tab.Obsolete) DropTable(TablePath(Stem, G0));
+        else for (uint64_t G0 = GenAtStart + 1; G0 <= Tab.Gen; ++G0) DropTable(TablePath(Stem, G0));
     }
-    return FromRecords(Files);
+    return P;
 }
 
-json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing, bool WantRecipes)
+// ---- checked -----------------------------------------------------------------------------------------------------
+
+//What was checked across folders (a line over another package's storage), by CID and recipe (RecipeKey): checked.json
+//(lately) over checked.tab (key \t verdict, by key)
+struct CheckedStore
 {
-    std::vector<json> Abs; std::vector<int> States; std::vector<std::string> Cids;
-    std::set<fs::path> Seen;
-    for (const fs::path &P : Packages)
+    fs::path Dir;
+    json Side = json::object();
+    std::shared_ptr<Mapped> Table;
+
+    json ReadSide() const
     {
-        if (!Seen.insert(P).second) continue;
-        for (auto &X : Folder(P, Dir, nullptr, /*CheckLines=*/false)) { Cids.push_back(X.Cid); Abs.push_back(Absolute(std::move(X.Recipe), P)); States.push_back(X.State); }
+        std::ifstream In(Dir / "checked.json", std::ios::binary);
+        if (!In) return json::object();
+        json J = json::parse(In, nullptr, false);
+        return J.is_object() ? J : json::object();
     }
-    //what was checked across folders before (a line over another package's storage): kept by CID and recipe
-    const fs::path VF = Dir / "checked.json";
-    json Checked = json::object();
-    { std::lock_guard<std::mutex> G(CacheLock()); std::ifstream In(VF, std::ios::binary); if (In) { Checked = json::parse(In, nullptr, false); if (!Checked.is_object()) Checked = json::object(); } }
-    bool NewChecks = false;
-    for (size_t I = 0; I < Abs.size(); ++I)
-        if (States[I] == 0) if (auto It = Checked.find(RecipeKey(Cids[I], Abs[I])); It != Checked.end())
-        {   //true: made; {"wrong": build}: wrong for that build only (another build judges it again); anything else: unchecked
-            if (It->is_boolean() && It->get<bool>()) States[I] = 1;
-            else if (It->is_object() && It->value("wrong", std::string()) == kJudge) States[I] = -1;
+    bool SideBig() const { std::error_code Ec; const auto N = fs::file_size(Dir / "checked.json", Ec); return !Ec && N > CheckedSideBytes; }
+    //checked.json into the table (Now: as read; else streamed from the file, an older build's whole one): the table
+    //written again, the newest verdict of each key kept; checked.json emptied
+    void MergeSide(const json *Now)
+    {
+        Sorter S(Dir / "checked.merge", CheckedKey);
+        const auto Add = [&](const std::string &K, const json &V) { if (LineSafe(K)) S.Add(K + "\t" + V.dump() + "\n"); };
+        if (Now) for (const auto &[K, V] : Now->items()) Add(K, V);
+        else
+        {
+            std::ifstream In(Dir / "checked.json", std::ios::binary);
+            Streamed X([](const std::vector<std::string> &P) { return P.size() == 1; }, [&](const std::vector<std::string> &P, json &&V) { Add(P[0], V); });
+            (void)json::sax_parse(In, &X);                                // (what read before an error is kept: each a verdict)
         }
-    std::map<std::string, std::vector<Candidate>> By;
-    for (size_t I = 0; I < Abs.size(); ++I) By[Cids[I]].push_back({ &Abs[I], &States[I] });
-    for (auto &[C, Rs] : By) std::stable_sort(Rs.begin(), Rs.end(), [](const Candidate &A, const Candidate &B) { return Preference(*A.R) < Preference(*B.R); });
+        std::vector<std::unique_ptr<Source>> Older;
+        if (auto T = Mapped::Open(Dir / "checked.tab")) Older.push_back(std::make_unique<MapSource>(std::move(T), nullptr));
+        uint64_t Lines = 0;
+        const fs::path Tab = Dir / "checked.tab";
+        if (!S.Finish(Tab.string() + ".tmp", std::move(Older), true, Lines, nullptr, OffPath(Tab).string() + ".tmp") || !PutTable(Tab))
+        {   //(the table before stays, and checked.json: nothing lost)
+            std::error_code Ec; fs::remove(Tab.string() + ".tmp", Ec); fs::remove(OffPath(Tab).string() + ".tmp", Ec);
+            return;
+        }
+        WriteAtomically(Dir / "checked.json", "{}");
+    }
+    void Open(const fs::path &D)
+    {
+        Dir = D;
+        std::lock_guard<std::mutex> G(CacheLock());
+        FileLock L(Dir / "checked.lock");
+        if (SideBig()) MergeSide(nullptr);
+        Side = ReadSide();
+        Table = Mapped::Open(Dir / "checked.tab");
+    }
+    //the verdict kept for K (null: none)
+    json Find(const std::string &K) const
+    {
+        if (const auto It = Side.find(K); It != Side.end()) return *It;
+        if (Table && LineSafe(K))
+        {
+            size_t Next;
+            const size_t At = Table->LowerBound(K);
+            if (At < Table->N)
+            {
+                const std::string_view L = Table->LineAt(At, Next);
+                if (Field0(L) == K)
+                {
+                    std::string_view V = L.substr(K.size() + 1);
+                    if (!V.empty() && V.back() == '\n') V.remove_suffix(1);
+                    return json::parse(V.begin(), V.end(), nullptr, false);
+                }
+            }
+        }
+        return nullptr;
+    }
+    //Fresh kept: read again under the locks and merged (two launches checking at once keep both)
+    void Save(const json &Fresh)
+    {
+        std::lock_guard<std::mutex> G(CacheLock());
+        FileLock L(Dir / "checked.lock");
+        if (SideBig()) MergeSide(nullptr);
+        json Now = ReadSide();
+        for (const auto &[K, V] : Fresh.items()) Now[K] = V;
+        std::string B = Now.dump();
+        if (B.size() > CheckedSideBytes) MergeSide(&Now);
+        else WriteAtomically(Dir / "checked.json", B);
+    }
+};
+
+//What Recipes does, its result handed to Sink (each CID it makes, in order, and its recipe, paths absolute)
+void Walk(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing, bool WantRecipes,
+          const std::function<void(const std::string &, const json &)> &Sink)
+{
+    std::vector<std::unique_ptr<Pkg>> Ps;
+    std::vector<Pkg *> Pp;
+    {
+        std::set<fs::path> Seen;
+        for (const fs::path &P : Packages) { if (!Seen.insert(P).second) continue; Ps.push_back(Refresh(P, Dir, nullptr, /*CheckLines=*/false)); Pp.push_back(Ps.back().get()); }
+    }
+    CheckedStore Ck;
+    Ck.Open(Dir);
+    Graph W;
+    std::deque<std::string> Pool;
+    //true: made; {"wrong": build}: wrong for that build only (another build judges it again); anything else: unchecked
+    Gather(W, Pp, std::vector<std::string>(Need.begin(), Need.end()), Pool, nullptr, [&](const std::string &C, Cand &X, const json &R) {
+        const json V = Ck.Find(RecipeKey(C, R));
+        if (V.is_boolean() && V.get<bool>()) X.State = 1;
+        else if (V.is_object() && V.value("wrong", std::string()) == kJudge) X.State = -1;
+    });
+    Ck.Side = json::object();                                            // (read: no longer needed)
     json Fresh = json::object();
+    bool NewChecks = false;
     //What was checked is kept as it goes (every minute), not only at the end: a check cut short (a validate killed at its
     //memory limit, 12-08 TotK after an hour of checks) starts again where it stopped, each recipe still checked once.
-    //Read again under the lock and merged: two launches checking at once keep both.
     auto LastSave = std::chrono::steady_clock::now();
     const auto Save = [&]() {
         if (Fresh.empty()) return;
-        std::lock_guard<std::mutex> G(CacheLock());
-        json Now = json::object();
-        { std::ifstream In(VF, std::ios::binary); if (In) { Now = json::parse(In, nullptr, false); if (!Now.is_object()) Now = json::object(); } }
-        for (const auto &[K, V] : Fresh.items()) Now[K] = V;
-        WriteAtomically(VF, Now.dump());
+        Ck.Save(Fresh);
         Fresh = json::object();
         LastSave = std::chrono::steady_clock::now();
         if (OnRecipesSaved) OnRecipesSaved();
     };
-    const auto Chosen = Choose(By, [&](const std::string &C, const json &R, Made M, const std::string &Why) {
+    Choose(W, [&](const std::string &C, const json &R, Made M, const std::string &Why) {
         if (M != Made::Unread) { Fresh[RecipeKey(C, R)] = M == Made::Yes ? json(true) : json({ {"wrong", kJudge} }); NewChecks = true; }   // (a read that failed: tried again)
         if (M != Made::Yes) LogWarn("CidCache::Recipes", "a recipe that should make " + C + (M == Made::Wrong ? " does not: " : " does not read now: ") + Why);
         if (std::chrono::steady_clock::now() - LastSave >= std::chrono::seconds(RecipeSaveSeconds)) Save(); });
     if (NewChecks) Save();
-    json Out = json::object();
-    std::vector<std::string> Todo(Need.begin(), Need.end());
+    std::vector<Entry *> Todo;
+    for (const std::string &C : Need) if (const auto It = W.find(C); It != W.end()) Todo.push_back(&It->second);
     while (!Todo.empty())
     {
-        const std::string C = Todo.back(); Todo.pop_back();
-        if (Out.contains(C)) continue;
-        const auto It = Chosen.find(C);
-        if (It == Chosen.end()) { Missing.insert(C); continue; }
-        if (!WantRecipes) { Out[C] = true; for (const std::string &D : Deps(*It->second)) Todo.push_back(D); continue; }   // (what nothing makes, only)
-        Out[C] = *It->second;
-        for (const std::string &D : Deps(*It->second)) Todo.push_back(D);
+        Entry *E = Todo.back();
+        Todo.pop_back();
+        if (E->Out) continue;
+        if (!E->Chosen) { Missing.insert(*E->Cid); continue; }
+        E->Out = true;
+        for (Entry *D : E->Chosen->Deps) Todo.push_back(D);
     }
+    if (!WantRecipes) return;                                            // (what nothing makes, only)
+    for (const auto &[C, E] : W) if (E.Out) Sink(C, E.Chosen->R());
+}
+
+} // namespace
+
+std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::string *Err, bool CheckLines)
+{
+    const auto P = Refresh(Package, Dir, Err, CheckLines);
+    struct At { std::string Name; uint64_t Idx; Produced X; };
+    std::vector<At> All;
+    for (auto It = P->Files.begin(); It != P->Files.end(); ++It)
+        if (It->is_object() && It->contains("produced") && (*It)["produced"].is_array())
+        {
+            uint64_t I = 0;
+            for (auto &X : (*It)["produced"]) { if (ValidLine(X) && X[2].get<int>() >= 0) All.push_back({ It.key(), I, { X[0].get<std::string>(), std::move(X[1]), X[2].get<int>() } }); ++I; }
+        }
+    P->EachTabled([&](const std::string &N, const Line &X, int S) {
+        if (S >= 0) All.push_back({ N, X.Idx, { std::string(X.Cid), json::parse(X.Recipe.begin(), X.Recipe.end(), nullptr, false), S } }); });
+    std::sort(All.begin(), All.end(), [](const At &A, const At &B) { return A.Name != B.Name ? A.Name < B.Name : A.Idx < B.Idx; });
+    std::vector<Produced> Out;
+    Out.reserve(All.size());
+    for (auto &A : All) Out.push_back(std::move(A.X));
+    return Out;
+}
+
+json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing, bool WantRecipes)
+{
+    json Out = json::object();
+    Walk(Packages, Need, Dir, Missing, WantRecipes, [&](const std::string &C, const json &R) { Out[C] = R; });
     return Out;
 }
 
@@ -765,11 +1686,29 @@ size_t UseRecipes(nlohmann::ordered_json &Spec, const fs::path &Dir)
     }
     if (Layers.empty()) return 0;
     std::set<std::string> Missing;
-    const json R = Recipes(Packages, Need, Dir / "cids", Missing);
-    const std::string Bytes = R.dump();
-    const fs::path File = Dir / "recipes" / (Hex(Cid::Sha256(Bytes)).substr(0, 32) + ".json");
+    //the recipes file, written as it is made (never whole in memory) and named by its content: {cid: recipe, …} as
+    //nlohmann writes an object, keys in order
+    static std::atomic<unsigned> Seq{0};
     std::error_code Ec;
-    if (!fs::exists(File, Ec)) WriteAtomically(File, Bytes);
+    fs::create_directories(Dir / "recipes", Ec);
+    const fs::path Tmp = Dir / "recipes" / (".writing." + std::to_string(::getpid()) + "." + std::to_string(++Seq));
+    Cid::Sha256Stream H;
+    {
+        std::vector<char> OB(1u << 20);
+        std::ofstream O;
+        O.rdbuf()->pubsetbuf(OB.data(), static_cast<std::streamsize>(OB.size()));
+        O.open(Tmp, std::ios::binary | std::ios::trunc);
+        const auto Put = [&](const std::string &S) { O.write(S.data(), static_cast<std::streamsize>(S.size())); H.Update(S.data(), S.size()); };
+        bool First = true;
+        Put("{");
+        Walk(Packages, Need, Dir / "cids", Missing, true, [&](const std::string &C, const json &R) { if (!First) Put(","); First = false; Put(json(C).dump()); Put(":"); Put(R.dump()); });
+        Put("}");
+        O.close();
+        if (O.fail()) LogErr("CidCache::UseRecipes", "cannot write " + Tmp.string());
+    }
+    const fs::path File = Dir / "recipes" / (Hex(H.Final()).substr(0, 32) + ".json");
+    if (fs::exists(File, Ec)) fs::remove(Tmp, Ec);
+    else { fs::rename(Tmp, File, Ec); if (Ec) fs::remove(Tmp, Ec); }
     for (size_t I : Layers) Spec["layers"][I]["source"] = File.string();
     size_t N = 0;
     for (size_t I : Layers)                                               // a listing that did not read (its node file changed)
