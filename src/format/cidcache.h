@@ -23,6 +23,8 @@
 #include <functional>
 #include <nlohmann/json.hpp>
 
+class Progress;   // progress.h
+
 namespace CidCache
 {
 //How often Recipes keeps what it has checked while it checks (seconds; 0: after every check, as tests use)
@@ -51,13 +53,16 @@ std::vector<Produced> Folder(const std::filesystem::path &Package, const std::fi
 //The recipes that make every CID of Need from the storage of these folders: each chosen, then those of what it is made
 //of, so the result makes them all ({cid: recipe}, paths absolute, as the mount reads it). Missing: what nothing makes.
 //Only Need and what it could be made of are read and chosen among. WantRecipes false: Missing only (the result empty).
+//Pr (--progress): told the phases index (the folders' files: each read again, or known by its stamp, with its size),
+//gather (the CIDs walked) and check (the recipes checked by making their bytes, and those bytes), and write (WantRecipes).
 nlohmann::json Recipes(const std::vector<std::filesystem::path> &Packages, const std::set<std::string> &Need,
-                       const std::filesystem::path &Dir, std::set<std::string> &Missing, bool WantRecipes = true);
+                       const std::filesystem::path &Dir, std::set<std::string> &Missing, bool WantRecipes = true,
+                       Progress *Pr = nullptr);
 
 //Every listing of files by CID in a mount spec ("cids", each naming its node's file): its source becomes the launch's
 //recipes file (in Dir, named by its content; written as it is made, never whole in memory), made from the caches of the
 //folders of those node files. Returns how many files of the listings nothing produces (each logged; they read as I/O
-//errors).
-size_t UseRecipes(nlohmann::ordered_json &Spec, const std::filesystem::path &Dir);
+//errors). Pr: as Recipes tells it, with write: the recipes written to the file, and its bytes.
+size_t UseRecipes(nlohmann::ordered_json &Spec, const std::filesystem::path &Dir, Progress *Pr = nullptr);
 
 } // namespace CidCache

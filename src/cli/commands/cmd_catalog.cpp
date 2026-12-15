@@ -16,12 +16,14 @@
 #include "cmdutil.h"
 #include "commonutils.h"   // LogBuffer
 #include "pkgdoc.h"       // PkgDoc::LibraryRefs / RepointLibrary
+#include "progress.h"     // --progress
 #include "instancestore.h"
 #include "platform/platform.h"
 #include <QEventLoop>
 
 #include <chrono>
 #include <fstream>
+#include <optional>
 
 namespace
 {
@@ -312,11 +314,16 @@ VG_COMMANDS
     Command::Register({
         "catalog validate", "check the library's nodes: errors and warnings",
         "Everything --validate-nodes checks (the format's rules, content, deltas, case, refused files) over the whole "
-        "library, or the package, UID or node given.",
-        { Command::Opt("scope", "a package UID, package folder name, or node id"), Command::Flag("errors-only", "leave the warnings out") },
-        { "catalog validate", "catalog validate --scope 749", "catalog validate --errors-only --json" },
+        "library, or the package, UID or node given. --progress: how far it has come, as JSON lines on stderr (phases index, "
+        "nodes, completeness; the findings on stdout as without it).",
+        { Command::Opt("scope", "a package UID, package folder name, or node id"), Command::Flag("errors-only", "leave the warnings out"),
+          Command::Flag("progress", "progress as JSON lines on stderr ({\"vgprogress\":1,…}, a last one with \"final\":true)") },
+        { "catalog validate", "catalog validate --scope 749", "catalog validate --errors-only --json", "catalog validate --progress --json" },
         { "Validate::Nodes", "Validate::ScopeOf", "Validate::Completeness", "ManifestModel::Closure" }, Needs::Config, false,
         [](Command::Context &C, const json &A) {
+            std::optional<Progress> Pr;   // (its last line when the work ends, here or in its destructor on an error)
+            if (Command::Bool(A, "progress", false)) Pr.emplace("catalog validate", std::vector<std::string>{ "index", "nodes", "completeness" });
+            Progress *P = Pr ? &*Pr : nullptr;
             const auto Snap = CmdUtil::Index(C);
             const NodeIndex &Idx = *Snap;
             std::set<std::string> Scope;
@@ -327,8 +334,9 @@ VG_COMMANDS
                 if (Scope.empty()) throw Command::BadArgs("scope '" + S + "' matched no package or node");
             }
             std::vector<std::string> Errors, Warnings;
-            Validate::Nodes(Idx, Errors, Warnings, Scope.empty() ? nullptr : &Scope);
-            Validate::Completeness(Idx, AppPaths::DataRoot() / "CACHE" / "cids", Errors, Scope.empty() ? nullptr : &Scope);   // gen 10
+            Validate::Nodes(Idx, Errors, Warnings, Scope.empty() ? nullptr : &Scope, P);
+            Validate::Completeness(Idx, AppPaths::DataRoot() / "CACHE" / "cids", Errors, Scope.empty() ? nullptr : &Scope, P);   // gen 10
+            if (P) P->Finish();
             json Out = json::array();
             for (const auto &E : Errors) Out.push_back({{"severity", "error"}, {"message", E}});
             if (!Command::Bool(A, "errors-only", false)) for (const auto &W : Warnings) Out.push_back({{"severity", "warning"}, {"message", W}});

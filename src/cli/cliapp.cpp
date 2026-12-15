@@ -776,7 +776,8 @@ int Main(int argc, char **argv, const Hooks &H)
     }
     // A path override is this process's: a call carrying one runs here, never in the app (whose launches keep theirs).
     const bool Overrides = !G.PackageDir.empty() || !G.RuntimeDir.empty() || !G.UserDataDir.empty();
-    if (!G.Verbose) g_Ticker.Start("VidyaGod " + S->Name);
+    //(--progress: the command's own lines on stderr, a spinner would only garble them)
+    if (!G.Verbose && !Args.value("progress", false)) g_Ticker.Start("VidyaGod " + S->Name);
     const bool Alone = Command::Standalone(S->Name);   // pure file work: no lock, no app
     if (!Overrides && !G.Beside && !Alone && CommandServer::Send(DataPath.toStdString(), S->Name, Args, Reply)) return Report(Reply, S, G, St, ErrSt);
 

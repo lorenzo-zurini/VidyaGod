@@ -7,6 +7,7 @@
 #include "manifestmodel.h"
 #include "nodegraph.h"
 #include "parallel.h"
+#include "progress.h"     // --progress: nodes checked, packages completed
 #include "contentfile.h"
 #include "commonutils.h"
 #include "fold.h"        // Fold::Resolve — a node's facts are folded, never inherited by graph distance
@@ -436,7 +437,7 @@ std::set<std::string> ScopeOf(const NodeIndex &Idx, const std::string &S)
 }
 
 void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<std::string> &Warnings,
-                       const std::set<std::string> *OnlyNodes)
+                       const std::set<std::string> *OnlyNodes, Progress *Pr)
 {
     const std::string Machine = MachinePlatform();
     const Fold::Library Lib = LibraryOf(Idx);
@@ -922,8 +923,18 @@ void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<s
         }
         FindCrossLayerCaseCollisions(DefaultTree ? *DefaultTree : LaunchTree::Of(P), Wk.Tree, Res.Collisions, Res.CollisionSeen, &Res.CollisionKeys);
     };
+    if (Pr)
+    {
+        int64_t N = 0;
+        for (const auto *Ns : Packages) N += static_cast<int64_t>(Ns->size());
+        Pr->Phase("nodes", N);
+    }
     Parallel::ForWith<Worker>(Packages.size(), [&](Worker &Wk, std::size_t K) {
-        for (const std::size_t I : *Packages[K]) CheckNode(Wk, Items[I]->first, Items[I]->second, Outs[I]);
+        for (const std::size_t I : *Packages[K])
+        {
+            CheckNode(Wk, Items[I]->first, Items[I]->second, Outs[I]);
+            if (Pr) Pr->Add(1, 0, Items[I]->second.BundleDir.filename().string());
+        }
         Wk = Worker{};   // a package's listings serve its own nodes: dropped, or every thread kept every package's
     });
     std::unordered_set<std::string> CrossLayerSeen;
@@ -1460,7 +1471,7 @@ int FixCaseConflicts(const NodeIndex &Idx, std::vector<std::string> &Log, const 
 
 
 void Completeness(const NodeIndex &Idx, const std::filesystem::path &CacheDir, std::vector<std::string> &Errors,
-                  const std::set<std::string> *OnlyNodes)
+                  const std::set<std::string> *OnlyNodes, Progress *Pr)
 {
     std::map<std::filesystem::path, std::vector<const Node *>> Packages;
     for (const auto &[K, N] : Idx.Nodes)
@@ -1469,8 +1480,10 @@ void Completeness(const NodeIndex &Idx, const std::filesystem::path &CacheDir, s
         if (OnlyNodes && !OnlyNodes->count(K)) continue;
         Packages[N.BundleDir].push_back(&N);
     }
+    if (Pr) Pr->Phase("completeness", static_cast<int64_t>(Packages.size()));
     for (const auto &[Dir, Ns] : Packages)
     {
+        if (Pr) Pr->Add(0, 0, Dir.filename().string());
         std::map<std::string, std::string> Need;                       // CID -> the first node file and path listing it
         std::vector<std::filesystem::path> Folders{ Dir };
         std::set<std::string> Seen;
@@ -1504,7 +1517,9 @@ void Completeness(const NodeIndex &Idx, const std::filesystem::path &CacheDir, s
         }
         std::set<std::string> Want, Missing;
         for (const auto &[C, Where] : Need) Want.insert(C);
-        CidCache::Recipes(Folders, Want, CacheDir, Missing, /*WantRecipes=*/false);   // (only what nothing makes)
+        if (Pr) Pr->Nest(true);
+        CidCache::Recipes(Folders, Want, CacheDir, Missing, /*WantRecipes=*/false, Pr);   // (only what nothing makes)
+        if (Pr) { Pr->Nest(false); Pr->Add(1, 0, Dir.filename().string()); }
         size_t Told = 0;
         for (const std::string &C : Missing)
         {

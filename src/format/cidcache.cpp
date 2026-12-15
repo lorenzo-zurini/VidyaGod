@@ -6,6 +6,7 @@
 #include "commonutils.h"    // Log*
 #include "hostio.h"         // VidyaGodFS: HostIO::Open
 #include "node10.h"         // Node10::Is: a folder's node files are not storage
+#include "progress.h"       // Progress: --progress lines (index, gather, check, write)
 #include "pluginsource.h"    // VidyaGodFS: native format plugins (src/plugins): open and coded lines by them
 #include "ziplayer.h"       // VidyaGodFS: BuildZipIndex, ZipDataOffset
 #include "viewmode.h"       // VidyaGodFS: RunView, ViewFileBytes (an `open` line's members)
@@ -1050,6 +1051,8 @@ struct Cand
     std::string_view Text;                       // the recipe as its folder keeps it (paths by name)
     const fs::path *Pkg = nullptr;               // that folder
     int State = 0, Was = 0, Pref = 0;
+    bool Tried = false;                          // (checked once at least: what --progress counts)
+    uint64_t Size = 0;                           // the bytes it makes (what checking it reads)
     std::vector<Entry *> Deps;
     const std::string *Name = nullptr;           // (a folder's own check: its record and place)
     uint64_t Idx = 0;
@@ -1065,8 +1068,9 @@ struct Entry
 using Graph = std::map<std::string, Entry>;
 
 //Verdict: a line not checked yet, given its recipe (paths absolute): what was kept of a check of it (its State set)
+//Pr: each CID walked counted (the closure's size is known only once it is walked)
 void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Todo, std::deque<std::string> &Pool, std::set<std::string> *Names,
-            const std::function<void(const std::string &, Cand &, const json &)> &Verdict)
+            const std::function<void(const std::string &, Cand &, const json &)> &Verdict, Progress *Pr = nullptr)
 {
     std::vector<Hit> Hs;
     while (!Todo.empty())
@@ -1078,6 +1082,7 @@ void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Tod
         if (E.Walked) continue;
         E.Walked = true;
         E.Cid = &It->first;
+        if (Pr) Pr->Add(1, 0, C);
         for (Pkg *P : Ps)
         {
             Hs.clear();
@@ -1089,6 +1094,7 @@ void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Tod
                 if (!R.is_object()) continue;
                 Cand X;
                 X.Text = H.Text; X.Pkg = &P->Package; X.State = H.State; X.Pref = Preference(R);
+                if (const auto Sz = R.find("size"); Sz != R.end() && Sz->is_number_unsigned()) X.Size = Sz->get<uint64_t>();
                 if (Names) { X.Name = &*Names->insert(H.Name).first; X.Idx = H.Idx; }
                 if (X.State == 0 && Verdict) { Verdict(C, X, Absolute(R, P->Package)); if (X.State < 0) continue; }
                 X.Was = X.State;
@@ -1111,7 +1117,9 @@ void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Tod
 //hashed, over the recipes chosen before it: a recipe that does not make its CID is never handed a mount). What is
 //chosen never goes round in a circle; at most kMaxDepth rounds (deeper chains are not made). The store a check makes
 //its bytes with holds the recipes chosen for its inputs, all the way down, put there as a check first needs them.
-void Choose(Graph &W, const std::function<void(const std::string &, const json &, Made, const std::string &)> &Checked)
+//Pr: each recipe checked counted with the bytes it makes, the first time it is checked (one that did not read is checked
+//again in a later round); a CID chosen takes the checks its other recipes will never need off the total.
+void Choose(Graph &W, const std::function<void(const std::string &, const json &, Made, const std::string &)> &Checked, Progress *Pr = nullptr)
 {
     cidstore::Store St({});
     const auto Stock = [&](const Cand &X) {
@@ -1143,8 +1151,11 @@ void Choose(Graph &W, const std::function<void(const std::string &, const json &
                 if (X.State == 1) { cidstore::Recipe Y; if (!cidstore::ParseRecipe(R, Y, Why)) continue; }   // (this build cannot read it: left as it was)
                 else
                 {
+                    if (Pr) Pr->Add(0, 0, C);                                   // (what a slow check is at)
                     Stock(X);
                     const Made M = Makes(St, C, R, Why);
+                    if (Pr && !X.Tried) Pr->Add(1, static_cast<int64_t>(X.Size));
+                    X.Tried = true;
                     if (M == Made::Wrong) X.State = -1;
                     if (M == Made::Yes) { X.State = 1; E.Stored = true; }   // (Makes keeps it in the store)
                     Checked(C, R, M, Why);
@@ -1156,12 +1167,40 @@ void Choose(Graph &W, const std::function<void(const std::string &, const json &
         }
         if (Now.empty()) break;
         for (auto &[E, X] : Now) E->Chosen = X;
+        if (Pr)
+            for (auto &[E, X] : Now)
+                for (const Cand &Y : E->Rs) if (Y.State == 0 && !Y.Tried) Pr->AddTotal(-1, -static_cast<int64_t>(Y.Size));
         St.forget();                                                     // (its files closed between rounds: a folder of thousands)
     }
 }
 
+//Every file of a package, its folders' too (a library kept as libraries/<maven path>/x.jar; a linked folder into the
+//live library, as the stage keeps unchanged storage): followed, each folder once (a link that comes back is not walked
+//again), at most 32 deep; hidden names are scratch, never storage. Ec: the folder did not list.
+void ListFiles(const fs::path &Package, std::vector<fs::path> &Es, std::error_code &Ec)
+{
+    std::set<fs::path> Seen;
+    { std::error_code Ce; Seen.insert(fs::canonical(Package, Ce)); }
+    fs::recursive_directory_iterator It(Package, fs::directory_options::follow_directory_symlink | fs::directory_options::skip_permission_denied, Ec), End;
+    for (; !Ec && It != End; It.increment(Ec))
+    {
+        std::error_code Fe;
+        const std::string N = It->path().filename().string();
+        if (N.empty() || N[0] == '.') { if (It->is_directory(Fe)) It.disable_recursion_pending(); continue; }
+        if (It->is_directory(Fe))
+        {
+            std::error_code Ce;
+            if (It.depth() >= 31 || !Seen.insert(fs::canonical(It->path(), Ce)).second) It.disable_recursion_pending();
+            continue;
+        }
+        if (!It->is_regular_file(Fe)) continue;
+        Es.push_back(It->path());
+    }
+}
+
 //Refresh's work: the folder's records brought up to date (and kept), as Folder documents
-std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::string *Err, bool CheckLines)
+//Prog: each file counted with its size once it is known again or hashed (and named while it is hashed), each open named
+std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::string *Err, bool CheckLines, Progress *Prog = nullptr)
 {
     std::lock_guard<std::mutex> G(CacheLock());
     const fs::path Stem = StemOf(Package, Dir);
@@ -1191,28 +1230,7 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
             for (auto &X : Rec["produced"]) if (X.is_array() && X.size() == 3 && X[2].is_number_integer() && X[2].get<int>() < 0) X[2] = 0;
     std::error_code Ec;
     std::vector<fs::path> Es;
-    //every file of the package, its folders' too (a library kept as libraries/<maven path>/x.jar; a linked folder into the
-    //live library, as the stage keeps unchanged storage): followed, each folder once (a link that comes back is not
-    //walked again), at most 32 deep; hidden names are scratch, never storage
-    {
-        std::set<fs::path> Seen;
-        { std::error_code Ce; Seen.insert(fs::canonical(Package, Ce)); }
-        fs::recursive_directory_iterator It(Package, fs::directory_options::follow_directory_symlink | fs::directory_options::skip_permission_denied, Ec), End;
-        for (; !Ec && It != End; It.increment(Ec))
-        {
-            std::error_code Fe;
-            const std::string N = It->path().filename().string();
-            if (N.empty() || N[0] == '.') { if (It->is_directory(Fe)) It.disable_recursion_pending(); continue; }
-            if (It->is_directory(Fe))
-            {
-                std::error_code Ce;
-                if (It.depth() >= 31 || !Seen.insert(fs::canonical(It->path(), Ce)).second) It.disable_recursion_pending();
-                continue;
-            }
-            if (!It->is_regular_file(Fe)) continue;
-            Es.push_back(It->path());
-        }
-    }
+    ListFiles(Package, Es, Ec);
     if (Ec)                                                               // a folder that does not list: what was known stays
     {
         if (Err) *Err = "cannot list " + Package.string() + ": " + Ec.message();
@@ -1227,6 +1245,7 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
     {
         const std::string N = F.lexically_relative(Package).generic_string();   // (its path in the folder: names repeat across folders)
         const json S = Stamp(F);
+        if (Prog) Prog->Add(0, 0, N);
         json Rec;
         if (OldFiles.contains(N) && OldFiles[N].value("stamp", json()) == S && !S.is_null()) Rec = std::move(OldFiles[N]);
         else if (F.extension() == ".json" && IsNodeFile(F)) { Changed = true; Rec = { {"stamp", S}, {"node", true} }; }   // a node file: no storage (kept, so not parsed again)
@@ -1252,6 +1271,7 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
             if (Sec > 5) LogOut("CidCache::Folder", "hashed " + F.string() + " in " + std::to_string(static_cast<int>(Sec)) + " s");
         }
         P->Put(N, std::move(Rec));
+        if (Prog) Prog->Add(1, S.is_array() && !S.empty() && S[0].is_number_unsigned() ? static_cast<int64_t>(S[0].get<uint64_t>()) : 0);
     }
     const auto Fail = [&](const char *What) { LogErr("CidCache::Folder", Package.string() + ": its table could not be written (" + What + ")"); };
     //what the opens and checks below look up is in the table first, when it is much (the open lines' records kept as
@@ -1326,6 +1346,7 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
             std::string SideKey; for (const auto &X : Op.Sides) SideKey += "," + X;
             const std::string Key = "\x01open " + C + SideKey + " " + Op.Plugin + " " + std::to_string(Op.Version) + " " + Hex(Cid::Sha256(Op.Desc)).substr(0, 16);
             const std::string *Pn = PlainOf(C);
+            if (Prog) Prog->Add(0, 0, "open " + C);
             json Of = json(C);
             if (Pn) { const auto Fr = P->Files.find(*Pn); Of = json::array({ *Pn, Fr != P->Files.end() && Fr->is_object() ? Fr->value("stamp", json()) : json() }); }
             json Rec;
@@ -1587,15 +1608,32 @@ struct CheckedStore
 };
 
 //What Recipes does, its result handed to Sink (each CID it makes, in order, and its recipe, paths absolute)
+//Pr: its phases, index (every file of the folders, read again or known by its stamp), gather (the CIDs walked), check
+//(the recipes checked by making their bytes), and write (the recipes handed to Sink, which says the bytes it wrote)
 void Walk(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing, bool WantRecipes,
-          const std::function<void(const std::string &, const json &)> &Sink)
+          const std::function<uint64_t(const std::string &, const json &)> &Sink, Progress *Pr = nullptr)
 {
     std::vector<std::unique_ptr<Pkg>> Ps;
     std::vector<Pkg *> Pp;
     {
         std::set<fs::path> Seen;
-        for (const fs::path &P : Packages) { if (!Seen.insert(P).second) continue; Ps.push_back(Refresh(P, Dir, nullptr, /*CheckLines=*/false)); Pp.push_back(Ps.back().get()); }
+        std::vector<fs::path> Folders;
+        for (const fs::path &P : Packages) if (Seen.insert(P).second) Folders.push_back(P);
+        if (Pr)
+        {   //(the folders listed once more, for the totals: Refresh lists each again under the cache's lock)
+            int64_t N = 0, B = 0;
+            for (const fs::path &P : Folders)
+            {
+                std::vector<fs::path> Es; std::error_code Ec;
+                ListFiles(P, Es, Ec);
+                N += static_cast<int64_t>(Es.size());
+                for (const fs::path &F : Es) { std::error_code Fe; const auto Sz = fs::file_size(F, Fe); if (!Fe) B += static_cast<int64_t>(Sz); }
+            }
+            Pr->Phase("index", N, B);
+        }
+        for (const fs::path &P : Folders) { Ps.push_back(Refresh(P, Dir, nullptr, /*CheckLines=*/false, Pr)); Pp.push_back(Ps.back().get()); }
     }
+    if (Pr) Pr->Phase("gather");
     CheckedStore Ck;
     Ck.Open(Dir);
     Graph W;
@@ -1605,7 +1643,13 @@ void Walk(const std::vector<fs::path> &Packages, const std::set<std::string> &Ne
         const json V = Ck.Find(RecipeKey(C, R));
         if (V.is_boolean() && V.get<bool>()) X.State = 1;
         else if (V.is_object() && V.value("wrong", std::string()) == kJudge) X.State = -1;
-    });
+    }, Pr);
+    if (Pr)
+    {   //every recipe not checked yet, at most (a CID chosen spares its others)
+        int64_t N = 0, B = 0;
+        for (const auto &[C, E] : W) for (const Cand &X : E.Rs) if (X.State == 0) { ++N; B += static_cast<int64_t>(X.Size); }
+        Pr->Phase("check", N, B);
+    }
     Ck.Side = json::object();                                            // (read: no longer needed)
     json Fresh = json::object();
     bool NewChecks = false;
@@ -1622,7 +1666,7 @@ void Walk(const std::vector<fs::path> &Packages, const std::set<std::string> &Ne
     Choose(W, [&](const std::string &C, const json &R, Made M, const std::string &Why) {
         if (M != Made::Unread) { Fresh[RecipeKey(C, R)] = M == Made::Yes ? json(true) : json({ {"wrong", kJudge} }); NewChecks = true; }   // (a read that failed: tried again)
         if (M != Made::Yes) LogWarn("CidCache::Recipes", "a recipe that should make " + C + (M == Made::Wrong ? " does not: " : " does not read now: ") + Why);
-        if (std::chrono::steady_clock::now() - LastSave >= std::chrono::seconds(RecipeSaveSeconds)) Save(); });
+        if (std::chrono::steady_clock::now() - LastSave >= std::chrono::seconds(RecipeSaveSeconds)) Save(); }, Pr);
     if (NewChecks) Save();
     std::vector<Entry *> Todo;
     for (const std::string &C : Need) if (const auto It = W.find(C); It != W.end()) Todo.push_back(&It->second);
@@ -1636,7 +1680,14 @@ void Walk(const std::vector<fs::path> &Packages, const std::set<std::string> &Ne
         for (Entry *D : E->Chosen->Deps) Todo.push_back(D);
     }
     if (!WantRecipes) return;                                            // (what nothing makes, only)
-    for (const auto &[C, E] : W) if (E.Out) Sink(C, E.Chosen->R());
+    if (Pr)
+    {
+        int64_t N = 0;
+        for (const auto &[C, E] : W) N += E.Out;
+        Pr->Phase("write", N);
+    }
+    for (const auto &[C, E] : W)
+        if (E.Out) { const uint64_t B = Sink(C, E.Chosen->R()); if (Pr) Pr->Add(1, static_cast<int64_t>(B), C); }
 }
 
 } // namespace
@@ -1661,14 +1712,15 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
     return Out;
 }
 
-json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing, bool WantRecipes)
+json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing, bool WantRecipes,
+             Progress *Pr)
 {
     json Out = json::object();
-    Walk(Packages, Need, Dir, Missing, WantRecipes, [&](const std::string &C, const json &R) { Out[C] = R; });
+    Walk(Packages, Need, Dir, Missing, WantRecipes, [&](const std::string &C, const json &R) -> uint64_t { Out[C] = R; return 0; }, Pr);
     return Out;
 }
 
-size_t UseRecipes(nlohmann::ordered_json &Spec, const fs::path &Dir)
+size_t UseRecipes(nlohmann::ordered_json &Spec, const fs::path &Dir, Progress *Pr)
 {
     if (!Spec.contains("layers") || !Spec["layers"].is_array()) return 0;
     std::set<std::string> Need;
@@ -1701,7 +1753,12 @@ size_t UseRecipes(nlohmann::ordered_json &Spec, const fs::path &Dir)
         const auto Put = [&](const std::string &S) { O.write(S.data(), static_cast<std::streamsize>(S.size())); H.Update(S.data(), S.size()); };
         bool First = true;
         Put("{");
-        Walk(Packages, Need, Dir / "cids", Missing, true, [&](const std::string &C, const json &R) { if (!First) Put(","); First = false; Put(json(C).dump()); Put(":"); Put(R.dump()); });
+        Walk(Packages, Need, Dir / "cids", Missing, true, [&](const std::string &C, const json &R) -> uint64_t {
+            const std::string K = json(C).dump(), V = R.dump();
+            const uint64_t N = K.size() + 1 + V.size() + (First ? 0 : 1);   // (what it writes: --progress counts it)
+            if (!First) Put(",");
+            First = false; Put(K); Put(":"); Put(V);
+            return N; }, Pr);
         Put("}");
         O.close();
         if (O.fail()) LogErr("CidCache::UseRecipes", "cannot write " + Tmp.string());

@@ -12,6 +12,7 @@
 #include "node10.h"
 #include "nodegraph.h"
 #include "pluginsource.h"
+#include "progress.h"
 #include <fcntl.h>
 #include "hostio.h"
 
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -460,43 +462,62 @@ VG_COMMANDS
         "What a launch does before it mounts: every \"cids\" layer of the spec (a launch's vidyagodfs.spec.json, or `launch "
         "plan`'s) gets the launch's recipes file, chosen from the CID caches of the folders of its nodes' files. Reports "
         "what nothing makes. --read: make every listed file from its recipes and check it against its CID (slow: every "
-        "byte). --out: write the spec reading the recipes.",
+        "byte). --out: write the spec reading the recipes. --progress: how far it has come, as JSON lines on stderr (phases "
+        "index, gather, check, write, and read with --read; the result on stdout as without it).",
         { AsPath(Pos("spec", "a vidyagodfs mount spec (JSON)")), Flag("read", "make every file and check its CID"),
-          AsPath(Opt("out", "write the spec with its recipes here")) },
-        { "cids recipes /tmp/vg/vidyagodfs.spec.json", "cids recipes spec.json --read" },
+          AsPath(Opt("out", "write the spec with its recipes here")),
+          Flag("progress", "progress as JSON lines on stderr ({\"vgprogress\":1,…}, a last one with \"final\":true)") },
+        { "cids recipes /tmp/vg/vidyagodfs.spec.json", "cids recipes spec.json --read", "cids recipes spec.json --progress --json" },
         { "CidCache::UseRecipes", "CidCache::Recipes", "cidstore::ParseRecipe", "cidstore::Store::Store", "cidstore::Store::get",
           "cidstore::Store::recipes", "vgdelta::ScratchDir" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             json Spec = json::parse(ReadText(Command::Str(A, "spec")), nullptr, false);
             if (!Spec.is_object()) throw Command::BadArgs(Command::Str(A, "spec") + " is not a mount spec");
+            const bool Read = Command::Bool(A, "read", false);
+            std::optional<Progress> Pr;
+            if (Command::Bool(A, "progress", false))
+                Pr.emplace("cids recipes", Read ? std::vector<std::string>{ "index", "gather", "check", "write", "read" }
+                                                : std::vector<std::string>{ "index", "gather", "check", "write" });
             const double T0 = Now();
-            const size_t Missing = CidCache::UseRecipes(Spec, AppPaths::DataRoot() / "CACHE");
+            const size_t Missing = CidCache::UseRecipes(Spec, AppPaths::DataRoot() / "CACHE", Pr ? &*Pr : nullptr);
             json Out = { {"missing", Missing}, {"seconds", Now() - T0} };
             std::string Recipes;
             for (const auto &L : Spec.value("layers", json::array())) if (L.value("type", std::string()) == "cids") { Recipes = L.value("source", std::string()); break; }
             Out["recipes"] = Recipes;
-            if (Command::Bool(A, "read", false) && !Recipes.empty())
+            if (Read && !Recipes.empty())
             {
                 const nlohmann::json R = nlohmann::json::parse(ReadText(Recipes), nullptr, false);
                 std::map<std::string, cidstore::Recipe> Rs;
                 for (const auto &[C, X] : R.items()) { cidstore::Recipe Y; std::string E; if (!cidstore::ParseRecipe(X, Y, E)) throw std::runtime_error("the recipe of " + C + ": " + E); Rs.emplace(C, std::move(Y)); }
                 cidstore::Store St(std::move(Rs));
                 size_t Ok = 0, Bad = 0; json First = json::array();
+                //(the size a listing gives: [name, size, cid])
+                const auto SizeOf = [](const json &F) -> int64_t { return F[1].is_number_unsigned() ? static_cast<int64_t>(F[1].get<uint64_t>()) : 0; };
+                if (Pr)
+                {
+                    int64_t N = 0, B = 0;
+                    for (const auto &L : Spec.value("layers", json::array()))
+                        for (const auto &F : L.value("files", json::array())) if (F.is_array() && F.size() >= 3) { ++N; B += SizeOf(F); }
+                    Pr->Phase("read", N, B);
+                }
                 for (const auto &L : Spec.value("layers", json::array()))
                     for (const auto &F : L.value("files", json::array()))
                     {
                         if (!F.is_array() || F.size() < 3) continue;
                         const std::string C = F[2].get<std::string>();
+                        if (Pr) Pr->Add(0, 0, F[0].is_string() ? F[0].get<std::string>() : C);
                         std::string E;
                         auto S = St.get(C, E);
                         uint64_t At = 0;
                         const std::string Got = S ? Cid::OfContent([&](char *B, size_t N) -> size_t { const ssize_t K = S->pread(B, N, At); if (K <= 0) return 0; At += (uint64_t)K; return (size_t)K; }) : std::string();
                         if (Got == C) ++Ok;
                         else { ++Bad; if (First.size() < 20) First.push_back({ {"file", F[0]}, {"cid", C}, {"why", S ? "made other bytes (" + Got + ")" : E} }); }
+                        if (Pr) Pr->Add(1, SizeOf(F));
                     }
                 Out["read"] = { {"identical", Ok}, {"wrong", Bad}, {"first", First}, {"recipes", St.recipes()} };
             }
             if (A.contains("out")) { std::ofstream O(Command::Str(A, "out"), std::ios::binary); O << Spec.dump(2); }
+            if (Pr) Pr->Finish();
             return Out;
         }, {} });
 }

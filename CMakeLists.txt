@@ -323,6 +323,8 @@ set(SHARED_SOURCES
 
     src/base/commonutils.h
     src/base/commonutils.cpp
+    src/base/progress.h
+    src/base/progress.cpp
     src/base/qrcode.h
     src/base/qrcode.cpp
 
@@ -564,6 +566,7 @@ add_executable(vg_tests
     tests/test_cidcache.cpp
     tests/test_optionreadback.cpp
     tests/test_parallel.cpp
+    tests/test_progress.cpp
     src/format/manifestmodel.cpp
     src/format/launchtree.cpp
     src/format/fold.cpp
@@ -589,6 +592,7 @@ add_executable(vg_tests
     src/library/pkgdoc.cpp
     src/format/noderefs.cpp
     src/base/commonutils.cpp
+    src/base/progress.cpp          # --progress lines (cidcache, validate)
     src/engine/depcheck.cpp        # Qt-free dependency detection engine (ParseLdconfig/Check)
     ${VG_PLATFORM_SRC}      # Platform::SelfExe (used by depcheck) — POSIX or Win32 impl
     src/base/platform/platform_fs.cpp   # Platform::IsLink / RemoveTree (boxprefix)
