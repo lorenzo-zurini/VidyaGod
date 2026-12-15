@@ -201,7 +201,8 @@ VG_COMMANDS
     Command::Register({
         "catalog cache", "the on-disk index cache: whether it matches the library now; check it, or clear it",
         "Every index build is kept at <data dir>/CACHE/index.cbor with what it was built from (every node file's size and "
-        "time, this program); a build whose inputs are unchanged loads it instead of reading the files. --check builds the "
+        "time, this program); a build whose inputs are unchanged loads it instead of reading the files, and one whose inputs "
+        "changed reads again only the node files that changed (the cache keeps what reading each file gave, by its stamp). --check builds the "
         "index from the files and compares it with the cached one, node by node and field by field (it writes nothing); "
         "--clear deletes the cache (the next build makes it again). The app starts from the last index kept, whatever "
         "changed since (last: its nodes), and from what of it was on disk then (hydration: its nodes, kept at "
@@ -210,7 +211,7 @@ VG_COMMANDS
         { "catalog cache", "catalog cache --check", "catalog cache --clear" },
         { "PackageCatalog::IndexCacheStatus", "PackageCatalog::ClearIndexCache", "Platform::FileStamp", "PackageCatalog::ScanCatalogIndex",
           "PackageCatalog::CurrentIndex", "PackageCatalog::ReadIndexCache", "ManifestModel::NodeToJson", "ManifestModel::NodeFromJson", "ManifestModel::IndexTablesToJson",
-          "ManifestModel::IndexTablesFromJson", "NodeGraph::ListTreeFiles", "NodeGraph::TopoLevels", "Node::LoweredLayers",
+          "ManifestModel::IndexTablesFromJson", "NodeGraph::ListTreeFiles", "NodeGraph::ReadTreeFile", "NodeGraph::TopoLevels", "Node::LoweredLayers",
           "PackageCatalog::LastCatalogIndex", "PackageCatalog::LastHydration" },
         Needs::Config, false,
         [](Command::Context &C, const json &A) {

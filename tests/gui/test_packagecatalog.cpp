@@ -4275,9 +4275,9 @@ private slots:
                                                          {{"VARIANT", "Edition 1"}}));
         writeJson(Pkg + "/bad.json", json{{"LABEL", "bad"}, {"LAYERS", json::array({ json{{"ZIP", "a.zip"}, {"FILE", "b"}} })}});
         //Node files written just now are too fresh to cache (a rewrite within the same clock tick could look the same):
-        //a build over them scans and keeps nothing. Teeth: drop the freshness guard and a cache appears here.
+        //a build over them is never taken whole for those inputs. Teeth: drop the freshness guard and the cache is current.
         QVERIFY(!PackageCatalog::BuildCatalogIndex(Cfg).Nodes.empty());
-        QVERIFY2(!PackageCatalog::IndexCacheStatus(Cfg).Exists, "a build over node files written this second is not kept");
+        QVERIFY2(!PackageCatalog::IndexCacheStatus(Cfg).Current, "a build over node files written this second is not a cache of them");
         //Age them past it, as any library is by the time it is opened again.
         const auto Age = [&] {
             for (const auto &E : std::filesystem::directory_iterator(Pkg.toStdString()))
@@ -4344,6 +4344,119 @@ private slots:
         { std::ofstream F((Data.path() + "/CACHE/index.cbor").toStdString(), std::ios::trunc); F << "not an index"; }
         QVERIFY(Same(PackageCatalog::BuildCatalogIndex(Cfg), Edited));
         QVERIFY(PackageCatalog::IndexCacheStatus(Cfg).Current);
+    }
+
+    // THE INDEX CACHE READS ONLY WHAT CHANGED: a build whose inputs differ from the cache's reads again only the node
+    // files whose stamp changed (and the new ones); every other file's read is the one the cache kept — the index the
+    // same as a scan of the files, field by field, and saying what reading them said. A read of a file written in the
+    // last seconds is not kept, and a cache written by another program keeps no read.
+    // Teeth: pass no reader to the scan (every file read again) and the counts fail; compare no stamp and the edited
+    // LABEL is served stale; drop the replay of a kept read's log and the too-deep file's warning goes quiet; drop the
+    // freshness guard and the fresh file's read is kept; drop the program check and another program's reads are used.
+    void the_index_cache_reads_only_what_changed()
+    {
+        QTemporaryDir Data; QVERIFY(Data.isValid());
+        const std::string Saved = AppPaths::DataRootSet() ? AppPaths::DataRoot().string() : std::string();   // "" = unset
+        const auto Restore = qScopeGuard([&] { AppPaths::SetDataRoot(Saved); });
+        AppPaths::SetDataRoot(Data.path().toStdString());
+        const json Cfg = json{{"Settings", {{"Paths", {{"LibraryRoot", (Data.path() + "/LIBRARY").toStdString()}}}}}};
+        const QString A = Data.path() + "/LIBRARY/VidyaGod/[1] A", B = Data.path() + "/LIBRARY/VidyaGod/[2] B";
+        QDir().mkpath(A); QDir().mkpath(B);
+        const auto Game = [](const std::string &Label, const std::string &Uid) {
+            return NodeFixture::Chain(Label, {NodeFixture::Merge({NodeFixture::Exec("win32", "g.exe"), NodeFixture::Tile(Uid, "Game " + Uid), NodeFixture::Recommended()})});
+        };
+        writeJson(A + "/a.json", Game("a", "1"));
+        writeJson(A + "/sidecar.json", json{{"not", "a node"}});   // a .json that is no node: read, and kept as none
+        writeJson(B + "/b.json", Game("b", "2"));
+        { std::ofstream F((B + "/deep.json").toStdString()); F << std::string(100, '[') << std::string(100, ']'); }   // refused by the read, with a warning
+        const auto Age = [](const QString &File) {
+            std::filesystem::last_write_time(File.toStdString(), std::filesystem::file_time_type::clock::now() - std::chrono::minutes(1));
+        };
+        for (const QString &F : {A + "/a.json", A + "/sidecar.json", B + "/b.json", B + "/deep.json"}) Age(F);
+
+        const auto Same = [](const NodeIndex &X, const NodeIndex &Y) {
+            if (X.Nodes.size() != Y.Nodes.size()) return false;
+            for (const auto &[K, N] : X.Nodes)
+            {
+                const Node *M = Y.Find(K);
+                if (!M || ManifestModel::NodeToJson(N) != ManifestModel::NodeToJson(*M) || N.LoweredLayers() != M->LoweredLayers()) return false;
+            }
+            return ManifestModel::IndexTablesToJson(X) == ManifestModel::IndexTablesToJson(Y);
+        };
+        const auto Labels = [](const NodeIndex &X) {
+            std::set<std::string> L;
+            for (const auto &[K, N] : X.Nodes) L.insert(N.NodeId);
+            return L;
+        };
+        //A build, with what it said: how many files it read and kept, and whether the too-deep file was warned about.
+        struct Built { NodeIndex Idx; std::string Counts; bool Deep = false; };
+        const auto Build = [&] {
+            Built R;
+            {
+                const LogSink Said([&](LogLevel, const std::string &Context, const std::string &Message) {
+                    if (Context == "PackageCatalog::BuildCatalogIndex" && Message.rfind("Read ", 0) == 0) R.Counts = Message;
+                    if (Message.find("too-deep JSON") != std::string::npos && Message.find("deep.json") != std::string::npos) R.Deep = true;
+                });
+                R.Idx = PackageCatalog::BuildCatalogIndex(Cfg);
+            }
+            return R;
+        };
+        const auto Counts = [](int Read, int Kept) {
+            return "Read " + std::to_string(Read) + " node file(s); " + std::to_string(Kept) + " unchanged since the index cache was written were not read again";
+        };
+
+        Built First = Build();
+        QCOMPARE(First.Counts, Counts(4, 0));
+        QVERIFY(First.Deep);
+        QVERIFY(PackageCatalog::IndexCacheStatus(Cfg).Current);
+        QVERIFY(Same(First.Idx, PackageCatalog::ScanCatalogIndex(Cfg)));
+
+        //One package's node edited, one file added to the other: those two are read, the other three are not.
+        writeJson(B + "/b.json", Game("b renamed", "2"));
+        writeJson(A + "/c.json", Game("c", "3"));
+        Age(B + "/b.json"); Age(A + "/c.json");
+        QVERIFY(!PackageCatalog::IndexCacheStatus(Cfg).Current);
+        Built Second = Build();
+        QCOMPARE(Second.Counts, Counts(2, 3));
+        QVERIFY2(Second.Deep, "a kept read says again what reading the file said");
+        QCOMPARE(Labels(Second.Idx), (std::set<std::string>{"a", "b renamed", "c"}));
+        QVERIFY2(Same(Second.Idx, PackageCatalog::ScanCatalogIndex(Cfg)), "the index is the one a scan of the files builds");
+        QVERIFY(PackageCatalog::IndexCacheStatus(Cfg).Current);
+
+        //A file removed: nothing read, and it is gone from the index.
+        QVERIFY(QFile::remove(A + "/c.json"));
+        Built Third = Build();
+        QCOMPARE(Third.Counts, Counts(0, 4));
+        QCOMPARE(Labels(Third.Idx), (std::set<std::string>{"a", "b renamed"}));
+        QVERIFY(Same(Third.Idx, PackageCatalog::ScanCatalogIndex(Cfg)));
+
+        //A file written just now: read, but its read is not kept (a rewrite in the same clock tick could look the same),
+        //so the next build reads it again; the cache is no cache of those inputs.
+        writeJson(A + "/a.json", Game("a fresh", "1"));
+        QCOMPARE(Build().Counts, Counts(1, 3));
+        QVERIFY(!PackageCatalog::IndexCacheStatus(Cfg).Current);
+        Built Fresh = Build();
+        QCOMPARE(Fresh.Counts, Counts(1, 3));
+        QVERIFY(Labels(Fresh.Idx).count("a fresh"));
+        Age(A + "/a.json");
+        QCOMPARE(Build().Counts, Counts(1, 3));
+        QCOMPARE(Build().Counts, std::string());   // the whole cache: nothing built, nothing read
+        QVERIFY(PackageCatalog::IndexCacheStatus(Cfg).Current);
+
+        //A cache another program wrote keeps no read: every file is read again.
+        const std::string Path = (Data.path() + "/CACHE/index.cbor").toStdString();
+        {
+            std::ifstream In(Path, std::ios::binary);
+            const std::vector<std::uint8_t> Bytes((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+            json H = json::from_cbor(Bytes);
+            QVERIFY(H.contains("program") && H.contains("files"));
+            H["program"] = H["program"].get<std::string>() + "another\n";
+            H["inputs"] = "";
+            const std::vector<std::uint8_t> Out = json::to_cbor(H);
+            std::ofstream O(Path, std::ios::binary | std::ios::trunc);
+            O.write(reinterpret_cast<const char *>(Out.data()), static_cast<std::streamsize>(Out.size()));
+        }
+        QCOMPARE(Build().Counts, Counts(4, 0));
     }
 
     // THE LAST INDEX: the app's window starts from the index the last run kept, whatever changed since, and from what of

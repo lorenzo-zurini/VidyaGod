@@ -16,6 +16,8 @@
 #include "platform/platform.h"   // SelfExe — the program an index cache was built by
 #include <optional>
 #include <mutex>
+#include <atomic>
+#include <unordered_map>
 #include "commonutils.h"
 #include "jsonoperations.h"
 #include "ipfswrapper.h"
@@ -53,7 +55,11 @@ using namespace Installed;
 // The last full index built for a data dir, kept beside it with what it was built from: this program, the machine,
 // the roots in scan order, and every node file in them with its size and modification time. A build whose inputs are
 // the same loads it — one file instead of thousands, and none of the freeze and fold — and says again what the build
-// that made it logged. Any difference (a node edited, added, removed; another binary) builds afresh and replaces it.
+// that made it logged. Any difference (a node edited, added, removed; another binary) builds again and replaces it.
+// That build reads only the files that changed: the cache also keeps what reading each file gave (its node, lowered,
+// and what the read logged) with the file's stamp then, and a file whose stamp is the same now gives that back. The
+// read is the costly part (every byte of every node file parsed, hashed and lowered: minutes of CPU on a large
+// library); the merge, freeze and facts after it run over the whole library every time, as a build from the files does.
 namespace
 {
 namespace fs = std::filesystem;
@@ -71,13 +77,19 @@ const std::string kIndexShape = "vgindex 2 ";
 std::string IndexFormat() { return kIndexShape + VIDYAGOD_VERSION + "\n"; }
 const std::string kHydrationShape = "vghydration 1";
 
-std::string IndexInputs(const nlohmann::ordered_json &Config, long long *Newest = nullptr)
+//The start of the inputs: the cache's shape and version, the program, the machine. What reading a node file gives
+//depends on nothing else (NodeGraph::ReadTreeFile), so the reads a cache keeps are reused only by the same program.
+std::string IndexProgram()
 {
     //The program: an AppImage's own file (its mounted binary sits at a new /tmp path every run), else the binary.
     const char *AppImage = std::getenv("APPIMAGE");
     const fs::path Exe = AppImage && *AppImage ? fs::path(AppImage) : Platform::SelfExe();
-    std::string S = IndexFormat() + Exe.string() + '\t' + Platform::FileStamp(Exe) + '\n'
-                    + ManifestModel::MachinePlatform() + '\n';
+    return IndexFormat() + Exe.string() + '\t' + Platform::FileStamp(Exe) + '\n' + ManifestModel::MachinePlatform() + '\n';
+}
+
+std::string IndexInputs(const nlohmann::ordered_json &Config, long long *Newest = nullptr)
+{
+    std::string S = IndexProgram();
     std::vector<fs::path> Roots = { LibraryRootDir(Config), CatalogRootDir(Config) };
     for (const auto &D : LocalPackageDirs(Config)) Roots.push_back(D);
     for (const fs::path &Root : Roots)
@@ -93,21 +105,40 @@ std::string IndexInputs(const nlohmann::ordered_json &Config, long long *Newest 
     return S;
 }
 
-//Want: the inputs it must have been built from; null takes whatever it was built from (of this format), into *Had.
-std::optional<NodeIndex> LoadIndexCache(const std::string *Want, std::vector<Diagnostics::Entry> &Said, std::string *Had = nullptr)
+//The cache file as it is on disk (its nodes and reads still CBOR inside it), or nothing.
+std::optional<nlohmann::ordered_json> ReadIndexCacheFile()
 {
     if (!AppPaths::DataRootSet()) return std::nullopt;   // no data dir of its own: no cache (see SaveIndexCache)
     try
     {
         std::ifstream In(IndexCachePath(), std::ios::binary | std::ios::ate);
         if (!In) return std::nullopt;
-        std::vector<std::uint8_t> Bytes(static_cast<std::size_t>(In.tellg()));
+        const std::streamoff Size = In.tellg();
+        std::vector<std::uint8_t> Bytes(Size > 0 ? static_cast<std::size_t>(Size) : 0);
         In.seekg(0);
         if (!In.read(reinterpret_cast<char *>(Bytes.data()), static_cast<std::streamsize>(Bytes.size()))) return std::nullopt;
         nlohmann::ordered_json H = nlohmann::ordered_json::from_cbor(Bytes, true, false);
         if (H.is_discarded() || !H.is_object()) return std::nullopt;
+        return H;
+    }
+    catch (const std::exception &) { return std::nullopt; }
+}
+
+//Whether the cache is the index of exactly these inputs. A build that read a node file written in its last few
+//seconds is not (racy: see BuildFrom), though the reads it kept of the other files are good.
+bool CacheIsOf(const nlohmann::ordered_json &H, const std::string &Inputs)
+{
+    return H.value("inputs", std::string()) == Inputs && !H.value("racy", false);
+}
+
+//Want: the inputs it must have been built from; null takes whatever it was built from (of this format), into *Had.
+std::optional<NodeIndex> LoadIndexFrom(const nlohmann::ordered_json &H, const std::string *Want, std::vector<Diagnostics::Entry> &Said,
+                                       std::string *Had = nullptr)
+{
+    try
+    {
         const std::string Inputs = H.value("inputs", std::string());
-        if (Want ? Inputs != *Want : Inputs.rfind(kIndexShape, 0) != 0) return std::nullopt;
+        if (Want ? !CacheIsOf(H, *Want) : Inputs.rfind(kIndexShape, 0) != 0) return std::nullopt;
         if (Had) *Had = Inputs;
         NodeIndex Idx;
         auto &Blobs = H.at("nodes");
@@ -127,7 +158,111 @@ std::optional<NodeIndex> LoadIndexCache(const std::string *Want, std::vector<Dia
     catch (const std::exception &) { return std::nullopt; }   // a cache of another shape, or damaged: built afresh, then replaced
 }
 
-void SaveIndexCache(const std::string &Inputs, const NodeIndex &Idx, const std::vector<Diagnostics::Entry> &Said)
+std::optional<NodeIndex> LoadIndexCache(const std::string *Want, std::vector<Diagnostics::Entry> &Said, std::string *Had = nullptr)
+{
+    const std::optional<nlohmann::ordered_json> H = ReadIndexCacheFile();
+    return H ? LoadIndexFrom(*H, Want, Said, Had) : std::nullopt;
+}
+
+//What reading each node file gave, by its path, with the file's stamp (Platform::FileStamp: size, modification and
+//change times, inode — of the file a symlink leads to) when it was read: whether it is a node, the node as the read
+//gave it (CBOR), and what the read logged. A build reads a file only when its stamp is not the one kept; otherwise
+//the kept read is given back, its log said again — the same as reading it, since a read depends on nothing but the
+//file's path and bytes (NodeGraph::ReadTreeFile) and the program (a cache of another program keeps none: see Kept).
+class FileReads
+{
+public:
+    struct Read { std::string Stamp; bool Ok = false; nlohmann::ordered_json::binary_t Node; std::vector<Diagnostics::Entry> Said; };
+
+    //Settled: a file last modified at or after this second (Unix time) is read but its read is not kept — it may be
+    //written again within the same tick of its drive's clock at the same size and look unchanged (git's "racy" files).
+    FileReads(std::unordered_map<std::string, Read> Kept, long long Settled) : Had(std::move(Kept)), Settled(Settled) {}
+
+    //The reads a cache file keeps, when the program that wrote it is this one (else none: another program may read
+    //the same bytes differently). The cache's CBOR is moved out of H.
+    static std::unordered_map<std::string, Read> Kept(nlohmann::ordered_json &H)
+    {
+        std::unordered_map<std::string, Read> Out;
+        try
+        {
+            if (H.value("program", std::string()) != IndexProgram() || !H.contains("files") || !H["files"].is_array()) return Out;
+            for (auto &F : H["files"])
+            {
+                Read R;
+                R.Stamp = F.at(1).get<std::string>();
+                R.Ok = F.at(2).get<bool>();
+                if (R.Ok) R.Node = std::move(F.at(3).get_binary());
+                for (const auto &E : F.at(4))
+                    R.Said.push_back({static_cast<LogLevel>(E.at(0).get<int>()), E.at(1).get<std::string>(), E.at(2).get<std::string>()});
+                Out[F.at(0).get<std::string>()] = std::move(R);
+            }
+        }
+        catch (const std::exception &) { Out.clear(); }   // damaged: every file is read
+        return Out;
+    }
+
+    //A NodeGraph::TreeFileReader (called on every core at once).
+    bool operator()(const fs::path &File, nlohmann::ordered_json &Node)
+    {
+        long long Modified = 0;
+        const std::string Stamp = Platform::FileStamp(File, &Modified);   // before the read: a change during it shows next time
+        const std::string Path = File.string();
+        Read R;
+        const auto It = Had.find(Path);
+        if (!Stamp.empty() && It != Had.end() && It->second.Stamp == Stamp)
+        {
+            R = It->second;
+            Node = R.Ok ? nlohmann::ordered_json::from_cbor(R.Node, true, true) : nlohmann::ordered_json();
+            ++Reused;
+        }
+        else
+        {
+            {
+                LogBuffer Quiet;   // what the read says is kept with it, and said below (as a kept read's is)
+                R.Ok = NodeGraph::ReadTreeFile(File, Node);
+                R.Said = Quiet.Take();
+            }
+            R.Stamp = Stamp;
+            if (R.Ok) R.Node = nlohmann::ordered_json::to_cbor(Node);
+            ++Fresh;
+        }
+        LogReplay(R.Said);
+        const bool Ok = R.Ok;
+        if (Stamp.empty()) return Ok;   // gone, or never there: nothing to keep
+        if (Modified >= Settled) { Unsettled = true; return Ok; }
+        std::lock_guard<std::mutex> Lk(Mu);
+        Now[Path] = std::move(R);
+        return Ok;
+    }
+
+    //This build's reads, for the cache.
+    nlohmann::ordered_json ToJson() const
+    {
+        nlohmann::ordered_json Files = nlohmann::ordered_json::array();
+        for (const auto &[Path, R] : Now)
+        {
+            nlohmann::ordered_json Log = nlohmann::ordered_json::array();
+            for (const auto &E : R.Said) Log.push_back(nlohmann::ordered_json::array({static_cast<int>(E.Level), E.Context, E.Message}));
+            Files.push_back(nlohmann::ordered_json::array({Path, R.Stamp, R.Ok, R.Ok ? nlohmann::ordered_json::binary(R.Node) : nlohmann::ordered_json(), std::move(Log)}));
+        }
+        return Files;
+    }
+
+    bool Racy() const { return Unsettled; }   // a file read was modified too recently to trust its stamp
+    std::size_t ReusedCount() const { return Reused; }
+    std::size_t ReadCount() const { return Fresh; }
+
+private:
+    const std::unordered_map<std::string, Read> Had;
+    const long long Settled;
+    std::mutex Mu;
+    std::map<std::string, Read> Now;
+    std::atomic<bool> Unsettled{ false };
+    std::atomic<std::size_t> Reused{ 0 }, Fresh{ 0 };
+};
+
+void SaveIndexCache(const std::string &Inputs, bool Racy, const NodeIndex &Idx, const std::vector<Diagnostics::Entry> &Said,
+                    const FileReads &Reads)
 {
     if (!AppPaths::DataRootSet()) return;   // a test or tool that set no data dir never writes into ~/.VidyaGod
     std::vector<const std::pair<const std::string, Node> *> Items;
@@ -139,7 +274,10 @@ void SaveIndexCache(const std::string &Inputs, const NodeIndex &Idx, const std::
     nlohmann::ordered_json Log = nlohmann::ordered_json::array();
     for (const auto &E : Said) Log.push_back(nlohmann::ordered_json::array({static_cast<int>(E.Level), E.Context, E.Message}));
     nlohmann::ordered_json H = {{"inputs", Inputs}, {"tables", ManifestModel::IndexTablesToJson(Idx)}, {"log", Log}};
+    if (Racy) H["racy"] = true;   // its nodes are not those inputs' for sure: never a cache hit (its reads still are)
+    H["program"] = IndexProgram();
     H["nodes"] = std::move(Blobs);
+    H["files"] = Reads.ToJson();
     const std::vector<std::uint8_t> Bytes = nlohmann::ordered_json::to_cbor(H);
     //One writer at a time in this process, each into a temp of its own (another process has another pid), renamed
     //over the cache whole: a reader sees the old cache or the new one, never part of one.
@@ -169,12 +307,17 @@ void SaveIndexCache(const std::string &Inputs, const NodeIndex &Idx, const std::
 
 namespace
 {
+NodeIndex Scan(const nlohmann::ordered_json &GlobalConfigJSON, const NodeGraph::TreeFileReader *Read);
+
+long long UnixNow() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+
 //BuildCatalogIndex once its inputs are known (Newest: the latest node file's time among them).
 NodeIndex BuildFrom(const nlohmann::ordered_json &GlobalConfigJSON, const std::string &Inputs, long long Newest,
                     std::chrono::steady_clock::time_point T0, std::vector<Diagnostics::Entry> *SaidOut)
 {
     std::vector<Diagnostics::Entry> Replayed;
-    if (std::optional<NodeIndex> Cached = LoadIndexCache(&Inputs, Replayed))
+    std::optional<nlohmann::ordered_json> H = ReadIndexCacheFile();
+    if (std::optional<NodeIndex> Cached = H ? LoadIndexFrom(*H, &Inputs, Replayed) : std::nullopt)
     {
         if (SaidOut) *SaidOut = std::move(Replayed);
         LogOut("PackageCatalog::BuildCatalogIndex", "Indexed " + std::to_string(Cached->Nodes.size()) + " node(s) from "
@@ -182,13 +325,23 @@ NodeIndex BuildFrom(const nlohmann::ordered_json &GlobalConfigJSON, const std::s
                      std::chrono::steady_clock::now() - T0).count()) + " ms (the cached index: no node file changed)");
         return std::move(*Cached);
     }
-    LogRecorder Said(kIndexLogContexts);
-    NodeIndex Idx = ScanCatalogIndex(GlobalConfigJSON);
-    std::vector<Diagnostics::Entry> Lines = Said.Take();
+    //Every file whose stamp is the one the cache kept is not read again (FileReads); the rest of the build is whole.
+    FileReads Reads(H ? FileReads::Kept(*H) : std::unordered_map<std::string, FileReads::Read>(), UnixNow() - 3);
+    H.reset();
+    const NodeGraph::TreeFileReader Read = std::ref(Reads);
+    std::vector<Diagnostics::Entry> Lines;
+    NodeIndex Idx;
+    {
+        LogRecorder Said(kIndexLogContexts);
+        Idx = Scan(GlobalConfigJSON, &Read);
+        Lines = Said.Take();
+    }
+    LogOut("PackageCatalog::BuildCatalogIndex", "Read " + std::to_string(Reads.ReadCount()) + " node file(s); "
+           + std::to_string(Reads.ReusedCount()) + " unchanged since the index cache was written were not read again");
     //A node file written in the last few seconds could be written again within the same tick of its drive's clock
-    //(two seconds on FAT) at the same size, and look unchanged: such a build is not kept (git's "racy" files).
-    const long long Now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    if (Newest < Now - 3) SaveIndexCache(Inputs, Idx, Lines);
+    //(two seconds on FAT) at the same size, and look unchanged: such a build is kept for its other files' reads, but
+    //is never taken whole for those inputs (git's "racy" files).
+    SaveIndexCache(Inputs, Newest >= UnixNow() - 3 || Reads.Racy(), Idx, Lines, Reads);
     if (SaidOut) *SaidOut = std::move(Lines);
     return Idx;
 }
@@ -289,17 +442,7 @@ IndexCacheState IndexCacheStatus(const nlohmann::ordered_json &GlobalConfigJSON)
     if (St.Exists) St.Bytes = fs::file_size(P, Ec);
     const std::string Inputs = IndexInputs(GlobalConfigJSON);
     St.Files = static_cast<std::size_t>(std::count(Inputs.begin(), Inputs.end(), '\n'));
-    if (std::ifstream In(P, std::ios::binary | std::ios::ate); St.Exists && In)   // gone meanwhile: not current
-    {
-        const std::streamoff Size = In.tellg();
-        std::vector<std::uint8_t> Bytes(Size > 0 ? static_cast<std::size_t>(Size) : 0);
-        In.seekg(0);
-        if (In.read(reinterpret_cast<char *>(Bytes.data()), static_cast<std::streamsize>(Bytes.size())))
-        {
-            const nlohmann::ordered_json H = nlohmann::ordered_json::from_cbor(Bytes, true, false);
-            St.Current = !H.is_discarded() && H.is_object() && H.value("inputs", std::string()) == Inputs;
-        }
-    }
+    if (const auto H = St.Exists ? ReadIndexCacheFile() : std::nullopt) St.Current = CacheIsOf(*H, Inputs);   // gone meanwhile: not current
     return St;
 }
 
@@ -339,20 +482,25 @@ std::shared_ptr<const NodeIndex> CurrentIndex(const nlohmann::ordered_json &Glob
     return std::make_shared<const NodeIndex>(BuildCatalogIndex(GlobalConfigJSON));
 }
 
-NodeIndex ScanCatalogIndex(const nlohmann::ordered_json &GlobalConfigJSON)
+NodeIndex ScanCatalogIndex(const nlohmann::ordered_json &GlobalConfigJSON) { return Scan(GlobalConfigJSON, nullptr); }
+
+namespace
+{
+//ScanCatalogIndex, each node file read by Read (null: read from the disk).
+NodeIndex Scan(const nlohmann::ordered_json &GlobalConfigJSON, const NodeGraph::TreeFileReader *Read)
 {
     using Clock = std::chrono::steady_clock;
     const auto Ms = [](Clock::time_point A, Clock::time_point B) { return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(B - A).count()); };
     const auto T0 = Clock::now();
     std::map<std::string, nlohmann::ordered_json> Tree;
     std::map<std::string, std::filesystem::path>  Dirs;
-    NodeGraph::GatherWorkingTree(LibraryRootDir(GlobalConfigJSON), Tree, Dirs);   // OUR nodes: stored CID handle trusted
+    NodeGraph::GatherWorkingTree(LibraryRootDir(GlobalConfigJSON), Tree, Dirs, false, true, Read);   // OUR nodes: stored CID handle trusted
     // Received browse stubs (a peer controls their bytes): gather with TrustStoredCid=FALSE so a crafted "CID" can't
     // hijack a local handle or a local node's external-dep ref, or forge an "authored" handle to steal a BundleDir.
     // They still merge in and resolve by their DERIVED CID in the frozen index (browse tiles link exec→tile fine).
-    NodeGraph::GatherWorkingTree(CatalogRootDir(GlobalConfigJSON), Tree, Dirs, /*SkipReserved=*/false, /*TrustStoredCid=*/false);
+    NodeGraph::GatherWorkingTree(CatalogRootDir(GlobalConfigJSON), Tree, Dirs, /*SkipReserved=*/false, /*TrustStoredCid=*/false, Read);
     for (const auto &D : LocalPackageDirs(GlobalConfigJSON))   // externally-added bundles that live OUTSIDE LIBRARY
-        NodeGraph::GatherWorkingTree(D, Tree, Dirs);
+        NodeGraph::GatherWorkingTree(D, Tree, Dirs, false, true, Read);
     //Runners every install has (a Windows game on Windows runs as itself): nothing to download for them.
     BuiltinRunners::AddTo(Tree, Dirs, LibraryRootDir(GlobalConfigJSON), ManifestModel::MachinePlatform());
     const auto T1 = Clock::now();
@@ -396,6 +544,7 @@ NodeIndex ScanCatalogIndex(const nlohmann::ordered_json &GlobalConfigJSON)
 
     return Idx;
 }
+} // namespace
 
 std::shared_ptr<const NodeIndex> FreshCatalogIndex(const nlohmann::ordered_json &GlobalConfigJSON)
 {

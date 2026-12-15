@@ -4,6 +4,7 @@
 #include "manifestmodel.h"   // NodeIndex, Node
 #include <nlohmann/json.hpp>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -73,10 +74,17 @@ bool Gen10Bytes(const nlohmann::ordered_json &Node, std::string &Bytes, std::str
 // local node's external-dep CID to make that dep resolve intra-tree to hostile content (or forge an "authored"
 // handle to steal a launch's BundleDir). An honest frozen stub never carries "CID" (stripped at freeze), so ignoring
 // it costs nothing and makes every received node synthetic-keyed (browse-only, un-referenceable, never a handle).
+//
+// Read: how each file is read (it is called on every core at once). By default ReadTreeFile; the index cache passes one
+// that gives back what an earlier read of the same file (same stamp) gave, and reads only the files that changed.
+using TreeFileReader = std::function<bool(const std::filesystem::path &File, nlohmann::ordered_json &Node)>;
 void GatherWorkingTree(const std::filesystem::path &Root,
                        std::map<std::string, nlohmann::ordered_json> &Tree,
                        std::map<std::string, std::filesystem::path> &Dirs,
-                       bool SkipReserved = false, bool TrustStoredCid = true);
+                       bool SkipReserved = false, bool TrustStoredCid = true, const TreeFileReader *Read = nullptr);
+// One file of a working tree as GatherWorkingTree reads it: true with its node (as ReadNodeBytes gives it) when the
+// file is one. Depends on nothing but the file's path and bytes — what it logs included.
+bool ReadTreeFile(const std::filesystem::path &File, nlohmann::ordered_json &Node);
 // The node files a GatherWorkingTree of Root reads, in the order it reads them (the same skips: fetch scratch dirs,
 // and "_peer_*" when SkipReserved). What the index cache stats to know nothing changed.
 std::vector<std::filesystem::path> ListTreeFiles(const std::filesystem::path &Root, bool SkipReserved = false);

@@ -196,10 +196,15 @@ std::vector<std::filesystem::path> ListTreeFiles(const std::filesystem::path &Ro
     return Files;
 }
 
+bool ReadTreeFile(const std::filesystem::path &File, nlohmann::ordered_json &Node)
+{
+    return ReadTreeJsonBounded(File, Node) && ManifestModel::IsNodeObject(Node);
+}
+
 void GatherWorkingTree(const std::filesystem::path &Root,
                        std::map<std::string, nlohmann::ordered_json> &Tree,
                        std::map<std::string, std::filesystem::path> &Dirs,
-                       bool SkipReserved, bool TrustStoredCid)
+                       bool SkipReserved, bool TrustStoredCid, const TreeFileReader *Read)
 {
     namespace fs = std::filesystem;
     // 1. The walk, in its order (first-seen decides below): every .json file the scan reads.
@@ -210,9 +215,7 @@ void GatherWorkingTree(const std::filesystem::path &Root,
     // overflow that crashes EVERY startup scan.
     std::vector<nlohmann::ordered_json> Parsed(Files.size());
     std::vector<char> Ok(Files.size(), 0);
-    Parallel::For(Files.size(), [&](std::size_t I) {
-        Ok[I] = ReadTreeJsonBounded(Files[I], Parsed[I]) && ManifestModel::IsNodeObject(Parsed[I]);
-    });
+    Parallel::For(Files.size(), [&](std::size_t I) { Ok[I] = Read ? (*Read)(Files[I], Parsed[I]) : ReadTreeFile(Files[I], Parsed[I]); });
     // 3. Into the tree, in walk order.
     for (std::size_t F = 0; F < Files.size(); ++F)
     {

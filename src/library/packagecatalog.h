@@ -510,7 +510,8 @@ std::set<std::filesystem::path> PackagesToAdopt(const NodeIndex &Idx, const std:
 
 // ----- node-graph catalog (everything-is-a-node) -----
 // Build the global cross-bundle node graph from the configured CID package sources + locally-added bundles — the
-// node-native catalog source. Loaded from the on-disk index cache when no node file changed since it was written.
+// node-native catalog source. Loaded from the on-disk index cache when no node file changed since it was written;
+// otherwise built with only the node files that changed read again (the cache keeps every file's read by its stamp).
 // *Inputs (if given) receives what it was built from: the files and their stamps (see CurrentIndex); *Said what the
 // build logged as warnings and errors (the scan's, or the ones a cache hit logs again).
 NodeIndex BuildCatalogIndex(const nlohmann::ordered_json &GlobalConfigJSON, std::string *Inputs = nullptr,
