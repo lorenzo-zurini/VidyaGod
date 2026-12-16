@@ -69,6 +69,13 @@ std::unordered_map<std::string, NodeHydration> HydrationMap(const NodeIndex &Idx
 void ForEachContentLayer(const NodeIndex &Idx, const std::string &LaunchNodeId, const Shelf::GraftChoice &Grafts,
     const std::function<void(const nlohmann::ordered_json&, const std::filesystem::path&, const std::string&)> &Fn,
     bool WithGrafts = false, bool WithBase = true);
+// The nodes ForEachContentLayer walks, in its order (index keys).
+std::vector<std::string> ContentClosure(const NodeIndex &Idx, const std::string &LaunchNodeId, const Shelf::GraftChoice &Grafts,
+                                        bool WithGrafts = false, bool WithBase = true);
+// True when a package folder's RECEIVED storage listing (storagelisting.h: what the peer it came from says it holds) names
+// a file the folder does not hold: the package is not installed until a download fetches it. False for a package of
+// one's own (no received listing): its published listing drifting from its files never makes it read uninstalled.
+bool StorageMissing(const std::filesystem::path &Package);
 
 } // namespace Installed
 

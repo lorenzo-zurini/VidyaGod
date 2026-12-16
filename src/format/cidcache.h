@@ -50,6 +50,11 @@ struct Produced { std::string Cid; nlohmann::json Recipe; int State = 0; };
 std::vector<Produced> Folder(const std::filesystem::path &Package, const std::filesystem::path &Dir, std::string *Err = nullptr,
                              bool CheckLines = true);
 
+//The files of a package folder that are its storage, as Folder reads them: every regular file, its folders' too (linked
+//folders followed, each once, at most 32 deep), except hidden names and the folder's node files (gen 9 or gen 10). In
+//path order. Ec: the folder did not list.
+std::vector<std::filesystem::path> StorageFiles(const std::filesystem::path &Package, std::error_code &Ec);
+
 //The recipes that make every CID of Need from the storage of these folders: each chosen, then those of what it is made
 //of, so the result makes them all ({cid: recipe}, paths absolute, as the mount reads it). Missing: what nothing makes.
 //Only Need and what it could be made of are read and chosen among. WantRecipes false: Missing only (the result empty).

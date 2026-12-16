@@ -187,16 +187,26 @@ std::string HydratePackage(const std::filesystem::path &DestRoot, const std::str
 
 namespace {
 //A gen 10 node (read lowered, NodeGraph::ReadNodeBytes) is stored as its file's bytes, never frozen again: true when Raw
-//is one (Bytes/Want set, or Want empty and Err why not: its file changed, or it is over one block, which publishing does
-//not do yet); false for a gen 9 node.
-bool Gen10Block(const nlohmann::ordered_json &Raw, std::string &Bytes, std::string &Want, std::string &Err)
+//is one (Bytes/Want set, or Want empty and Err why not: its file changed); false for a gen 9 node. One over one block is a
+//file DAG ("Qm…", spec 27.1): File is its file, which the node holds by reference (a block is put for the others).
+bool Gen10Block(const nlohmann::ordered_json &Raw, std::string &Bytes, std::string &Want, std::string &Err, std::string &File)
 {
+    File.clear();
     if (!Raw.contains("GEN10")) return false;
     Want.clear();
     if (!NodeGraph::Gen10Bytes(Raw, Bytes, &Err)) return true;
-    if (Bytes.size() > Cid::MaxNodeBytes) { Err = "a gen 10 node over one block (256 KiB): publishing it is not built yet"; return true; }
     Want = Raw["GEN10"].value("CID", std::string());
+    if (Bytes.size() > Cid::MaxNodeBytes) File = Raw["GEN10"].value("PATH", std::string());
     return true;
+}
+
+//A gen 10 node over one block, stored: its file added by reference, only as the CID it must be (read once). The CID it
+//was stored as, "" (Err) when it could not be.
+std::string StoreLargeNode(const std::string &File, const std::string &Want, std::string &Err)
+{
+    const std::string Got = IpfsWrapper::AddNoCopyIf(File, Want, &Err);
+    if (Got.empty() && Err.empty()) Err = "its file " + File + " could not be added";
+    return Got;
 }
 
 //Mint, a node at a time: what Mint falls back to when the nodes cannot be stored as one batch.
@@ -207,14 +217,14 @@ bool MintEach(const std::map<std::string, nlohmann::ordered_json> &WorkingTree, 
     for (const std::string &Handle : Order)
     {
         const nlohmann::ordered_json &Raw = WorkingTree.at(Handle);
-        std::string Dangling, Err, Bytes, Want;
-        if (!Gen10Block(Raw, Bytes, Want, Err))
+        std::string Dangling, Err, Bytes, Want, File;
+        if (!Gen10Block(Raw, Bytes, Want, Err, File))
         {
             Bytes = Cid::Canonical(FreezeNodeJson(Raw, Out.HandleToCid, &WorkingTree, &Dangling));
             if (!Dangling.empty()) Err = "it references '" + Dangling + "', which did not freeze";
             Want = Dangling.empty() ? Cid::OfBytes(Bytes, &Err) : std::string();
         }
-        const std::string Cid = Want.empty() ? std::string() : IpfsWrapper::BlockPut(Bytes, &Err);
+        const std::string Cid = Want.empty() ? std::string() : !File.empty() ? StoreLargeNode(File, Want, Err) : IpfsWrapper::BlockPut(Bytes, &Err);
         if (!Cid.empty() && Cid != Want)
         {   // the node stored something else than the app computes: every reference to it would dangle
             if (Error) *Error = "node '" + Handle + "' stored as " + Cid + " but its bytes hash to " + Want;
@@ -253,12 +263,13 @@ bool Mint(const std::map<std::string, nlohmann::ordered_json> &WorkingTree, Mint
     MintResult Planned;
     Planned.HandleToCid = Out.HandleToCid;   // what the caller has named already (another package's nodes) is named so
     std::vector<std::string> Handles, Blocks;
+    std::vector<std::pair<std::string, std::string>> Large;   // a gen 10 node over one block: (handle, its file)
     int Skipped = 0;
     for (const std::string &Handle : Order)
     {
         const nlohmann::ordered_json &Raw = WorkingTree.at(Handle);
-        std::string Dangling, Err, Bytes, Want;
-        if (!Gen10Block(Raw, Bytes, Want, Err))
+        std::string Dangling, Err, Bytes, Want, File;
+        if (!Gen10Block(Raw, Bytes, Want, Err, File))
         {
             Bytes = Cid::Canonical(FreezeNodeJson(Raw, Planned.HandleToCid, &WorkingTree, &Dangling));
             if (!Dangling.empty()) Err = "it references '" + Dangling + "', which did not freeze";
@@ -273,12 +284,22 @@ bool Mint(const std::map<std::string, nlohmann::ordered_json> &WorkingTree, Mint
         }
         Planned.HandleToCid[Handle] = Want;
         if (Raw.contains("VARIANT")) Planned.Launchables.push_back(Want);
+        if (!File.empty()) { Large.push_back({ Handle, File }); continue; }
         Handles.push_back(Handle);
         Blocks.push_back(Bytes);
     }
+    //Those over one block, each its file by reference: one that cannot be stored as the CID it must be is not minted —
+    //what names it then names a node nobody can fetch, so the batch below goes a node at a time, as on any failure.
+    bool LargeFailed = false;
+    for (const auto &[Handle, File] : Large)
+        if (std::string Err; StoreLargeNode(File, Planned.HandleToCid[Handle], Err) != Planned.HandleToCid[Handle])
+        {
+            LogWarn("NodeStore::Mint", "node '" + Handle + "' (over one block) could not be stored: " + Err);
+            LargeFailed = true;
+        }
     std::string PutErr;
-    const std::vector<std::string> Stored = IpfsWrapper::BlockPutMany(Blocks, &PutErr);
-    if (Stored.size() != Blocks.size())
+    const std::vector<std::string> Stored = LargeFailed ? std::vector<std::string>() : IpfsWrapper::BlockPutMany(Blocks, &PutErr);
+    if (LargeFailed || Stored.size() != Blocks.size())
     {
         LogWarn("NodeStore::Mint", "storing the nodes as one batch failed (" + PutErr + "): one at a time instead");
         if (!MintEach(WorkingTree, Order, Out, Error)) return false;

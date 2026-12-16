@@ -1692,6 +1692,15 @@ void Walk(const std::vector<fs::path> &Packages, const std::set<std::string> &Ne
 
 } // namespace
 
+std::vector<fs::path> StorageFiles(const fs::path &Package, std::error_code &Ec)
+{
+    std::vector<fs::path> Es, Out;
+    ListFiles(Package, Es, Ec);
+    for (fs::path &F : Es) if (!(F.extension() == ".json" && IsNodeFile(F))) Out.push_back(std::move(F));
+    std::sort(Out.begin(), Out.end());
+    return Out;
+}
+
 std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::string *Err, bool CheckLines)
 {
     const auto P = Refresh(Package, Dir, Err, CheckLines);

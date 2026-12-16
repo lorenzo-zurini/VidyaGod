@@ -16,6 +16,9 @@
 #include "packagecatalog.h"
 #include "packagecatalog_p.h"
 #include "nodefiles.h"
+#include "storagelisting.h"
+#include "cidcache.h"
+#include "apppaths.h"
 #include "ipfswrapper.h"
 #include "manifestmodel.h"
 
@@ -272,26 +275,94 @@ VG_COMMANDS
         "packages hydrated", "whether a game is installed here, and what it would fetch",
         "A game's install state from its node: every content file present (hydrated), any content at all, a package it "
         "contains not landed yet; and the content CIDs (with their sizes) a download would fetch, the targets it would "
-        "write, and the runner chain's build targets.",
+        "write, the runner chain's build targets, and (gen 10) the package folders the download reaches with the storage "
+        "their listings name and they do not hold.",
         { GameArg(), Opt("grafts", "the grafts ticked (a,b,c; default: as saved)") },
         { "packages hydrated 'Patch 2.0a'" },
         { "Installed::NodeHydrated", "Installed::NodeHasContent", "PackageCatalog::NodeClosureIncomplete",
           "PackageCatalog::NodeContentCids", "PackageCatalog::NodeContentSizes", "PackageCatalog::CollectContentTargets",
-          "PackageCatalog::CollectRunnerChainTargets" }, Needs::Config, false,
+          "PackageCatalog::CollectRunnerChainTargets", "PackageCatalog::DownloadFolders", "PackageCatalog::CollectStorageTargets",
+          "Installed::ContentClosure", "Installed::StorageMissing" }, Needs::Config, false,
         [](Command::Context &C, const json &A) {
             const auto I = Index(C);
             const Node &N = *NodeOf(*I, Command::Str(A, "game"));
-            std::vector<IpfsWrapper::FetchTarget> T, R;
+            std::vector<IpfsWrapper::FetchTarget> T, R, S;
             std::string Err;
             const bool Ok = PackageCatalog::CollectContentTargets(*I, N.Key(), Grafts(A), T, &Err);
             PackageCatalog::CollectRunnerChainTargets(*I, N.Key(), *C.Config, R);
+            const auto Folders = PackageCatalog::DownloadFolders(*I, { N.Key() }, {}, Grafts(A), *C.Config);
+            PackageCatalog::CollectStorageTargets(Folders, S);
             json Sizes = json::object();
             for (const auto &[Cid, Sz] : PackageCatalog::NodeContentSizes(*I, N.Key(), Grafts(A))) Sizes[Cid] = Sz;
+            json Dirs = json::array();
+            for (const auto &D : Folders) Dirs.push_back({{"folder", D.string()}, {"storage_missing", Installed::StorageMissing(D)}});
             return json{{"node", N.Key()}, {"hydrated", Installed::NodeHydrated(*I, N.Key())},
                         {"has_content", Installed::NodeHasContent(*I, N.Key())},
                         {"incomplete", PackageCatalog::NodeClosureIncomplete(*I, N.Key())},
                         {"content_cids", PackageCatalog::NodeContentCids(*I, N.Key(), Grafts(A))}, {"sizes", Sizes},
-                        {"targets", Ok ? Targets(T) : json(Err)}, {"runner_targets", Targets(R)}};
+                        {"targets", Ok ? Targets(T) : json(Err)}, {"runner_targets", Targets(R)},
+                        {"closure", Installed::ContentClosure(*I, N.Key(), Grafts(A), true)},
+                        {"package_folders", Dirs}, {"storage_targets", Targets(S)}};
+        }, {} });
+
+    Command::Register({
+        "packages storage", "a package's storage as shared: its listing, what differs on disk, what is missing",
+        "Gen 10: a package folder's storage — every file of it but its node files and hidden names, as the CID cache "
+        "reads it — as shared, {path: [size, CID]}: <package>/.vgstorage is what this machine's publish seeded and offers, "
+        "<package>/.vgreceived what the peer a package came from said it holds. Shows both, what differs on disk since "
+        "the publish (what makes the package stale for sharing), and the received files that are not here (a download "
+        "fetches them). With --seed, the storage is seeded now (each file added by reference, or kept unread when "
+        "unchanged since) and what its listing would be is shown; the listing itself is written by a publish only. With "
+        "--check, what a download checks when it lands: every listed file there whole, at its size (each piece was checked against its CID as it arrived). "
+        "With --path or --cid, whether a peer could name that path or CID (with --size).",
+        { Command::MaybeAPath(Opt("package", "a folder path, its name, its UID, or part of its title")), Flag("seed", "seed its storage now"),
+          Flag("check", "every listed file there whole, at its size"), Opt("path", "a storage path to judge"),
+          Opt("cid", "a CID to judge (with --size)"), Opt("size", "the size the CID is given with", Command::Type::Int) },
+        { "packages storage 'Jazz Jackrabbit 2'", "packages storage 749 --seed", "packages storage --path 'libraries/a/b.jar'",
+          "packages storage --cid bafkrei… --size 1200" },
+        { "StorageListing::Read", "StorageListing::Entries", "StorageListing::Missing", "StorageListing::PathRefused",
+          "StorageListing::CidRefused", "StorageListing::Write", "PackageCatalog::StorageDrift", "PackageCatalog::SeedPackageStorage",
+          "PackageCatalog::CheckStorage", "CidCache::StorageFiles" }, Needs::Config, true,
+        [](Command::Context &C, const json &A) {
+            if (A.contains("path") || A.contains("cid"))
+            {
+                json Out = json::object();
+                if (A.contains("path")) Out["path_refused"] = StorageListing::PathRefused(Command::Str(A, "path"));
+                if (A.contains("cid")) Out["cid_refused"] = StorageListing::CidRefused(Command::Str(A, "cid"), Command::Int(A, "size", -1));
+                return Out;
+            }
+            const auto D = PackageDir(C, Command::Str(A, "package"));
+            json Listing;
+            std::string Why;
+            bool Has = false;
+            const bool Ok = StorageListing::Read(D, Listing, &Why, &Has);
+            json Received;
+            std::string RWhy;
+            bool RHas = false;
+            const bool ROk = StorageListing::Read(D, Received, &RWhy, &RHas, StorageListing::ReceivedName);
+            json Missing = json::array();
+            for (const auto &E : StorageListing::Missing(D, StorageListing::ReceivedName)) Missing.push_back({{"path", E.Path}, {"cid", E.Cid}, {"size", E.Size}});
+            std::error_code Ec;
+            json Files = json::array();
+            for (const auto &F : CidCache::StorageFiles(D, Ec)) Files.push_back(F.lexically_relative(D).generic_string());
+            json Out = {{"package", D.string()}, {"listing", Ok ? Listing : json()}, {"listing_refused", Ok || !Has ? json() : json(Why)},
+                        {"received", ROk ? Received : json()}, {"received_refused", ROk || !RHas ? json() : json(RWhy)},
+                        {"storage_files", Files}, {"drift", PackageCatalog::StorageDrift(D)}, {"missing", Missing}};
+            if (Command::Bool(A, "seed", false))
+            {
+                json L;
+                std::string SErr;
+                PackageCatalog::SeedReport R;
+                const bool Seeded = PackageCatalog::SeedPackageStorage(D, L, &SErr, &R);
+                Out["seeded"] = {{"ok", Seeded}, {"why", SErr}, {"listing", L}, {"files", R.Walked}, {"read", R.Read}};
+            }
+            if (Command::Bool(A, "check", false))
+            {
+                std::string CErr;
+                const bool Checked = PackageCatalog::CheckStorage({ D }, AppPaths::DataRoot() / "CACHE" / "cids", nullptr, &CErr);
+                Out["checked"] = {{"ok", Checked}, {"why", CErr}};
+            }
+            return Out;
         }, {} });
 
     Command::Register({
@@ -373,20 +444,52 @@ VG_COMMANDS
         "packages sheet", "the share sheet: each published node and where it lives",
         "What publishing recorded and peers are given: node CID → <library>/<package>/<file>. With a package, its "
         "entries only; with --cid, where that node lives (ours, or a peer's sheet); with --peer, what that peer "
-        "shares with us; with --wire, the entries as they travel ({library: [{cid, pkg, node}]}).",
-        { Opt("package", "<library>/<package>"), Opt("cid", "a node CID"), Opt("peer", "a peer's peer ID"), Flag("wire", "as it travels") },
-        { "packages sheet --package 'VidyaGodLibraries/xinput'", "packages sheet --cid bafkrei…", "packages sheet --peer 12D3KooW… --wire" },
-        { "PackageCatalog::SheetEntries", "PackageCatalog::SheetPath", "PackageCatalog::WireEntries", "PackageCatalog::Wire" }, Needs::Config, false,
+        "shares with us; with --wire, the entries as they travel ({library: [{cid, pkg, node, size}]}), each package's "
+        "storage with them ({cid, pkg, file, size}: ours as its listing names it, a peer's as its snapshot does) — what a "
+        "peer is given is `packages sheet --shared-with <peer>`.",
+        { Opt("package", "<library>/<package>"), Opt("cid", "a node CID"), Opt("peer", "a peer's peer ID"), Flag("wire", "as it travels"),
+          Opt("shared-with", "a peer's peer ID: the snapshot it is sent (every library shared with it, and what they contain)") },
+        { "packages sheet --package 'VidyaGodLibraries/xinput'", "packages sheet --cid bafkrei…", "packages sheet --peer 12D3KooW… --wire",
+          "packages sheet --shared-with 12D3KooW…" },
+        { "PackageCatalog::SheetEntries", "PackageCatalog::SheetPath", "PackageCatalog::WireEntries", "PackageCatalog::Wire",
+          "PackageCatalog::WireStorage", "PackageCatalog::SharedWith", "PeerSharing::sharedWith" }, Needs::Config, false,
         [](Command::Context &C, const json &A) {
             if (const std::string Cid = Command::Str(A, "cid", ""); !Cid.empty())
                 return json{{"cid", Cid}, {"path", PackageCatalog::SheetPath(*C.Config, Cid)}};
+            if (const std::string To = Command::Str(A, "shared-with", ""); !To.empty())
+            {
+                if (C.Model) return C.Model->peers().sharedWith(To);
+                std::vector<std::string> Libs;
+                const json Sh = C.Config->value("Sharing", json::object());
+                if (Sh.contains(To) && Sh[To].is_array()) for (const auto &L : Sh[To]) if (L.is_string()) Libs.push_back(L.get<std::string>());
+                const auto I = Index(C);
+                return PackageCatalog::SharedWith(C.Config->value("ShareSheet", json::object()), Libs,
+                    [&](const std::string &Cid) { return PackageCatalog::NodeContains(*I, Cid); }, PackageCatalog::LibraryRootDir(*C.Config));
+            }
             const std::string Pkg = Command::Str(A, "package", ""), Peer = Command::Str(A, "peer", "");
             const json Peers = C.Config->value("PeerLibraries", json::object());
             const auto All = Peer.empty() ? PackageCatalog::SheetEntries(C.Config->value("ShareSheet", json::object()))
                                             : PackageCatalog::WireEntries(Peers.value(Peer, json::object()));
             std::vector<PackageCatalog::SheetEntry> Some;
             for (const auto &E : All) if (Pkg.empty() || E.Lib + "/" + E.Pkg == Pkg) Some.push_back(E);
-            if (Command::Bool(A, "wire", false)) return PackageCatalog::Wire(Some);
+            if (Command::Bool(A, "wire", false))
+            {
+                std::vector<PackageCatalog::StorageEntry> Storage;
+                if (!Peer.empty())
+                {
+                    for (const auto &S : PackageCatalog::WireStorage(Peers.value(Peer, json::object())))
+                        if (Pkg.empty() || S.Lib + "/" + S.Pkg == Pkg) Storage.push_back(S);
+                }
+                else
+                {
+                    std::set<std::pair<std::string, std::string>> Done;
+                    const std::filesystem::path Root = PackageCatalog::LibraryRootDir(*C.Config);
+                    for (const auto &E : Some)
+                        if (json L; Done.insert({ E.Lib, E.Pkg }).second && StorageListing::Read(Root / E.Lib / E.Pkg, L))
+                            for (const auto &S : StorageListing::Entries(Root / E.Lib / E.Pkg, L)) Storage.push_back({ S.Cid, E.Lib, E.Pkg, S.Path, S.Size });
+                }
+                return PackageCatalog::Wire(Some, Storage);
+            }
             json Out = json::object();
             for (const auto &E : Some) Out[E.Cid] = E.Lib + "/" + E.Pkg + "/" + E.File;
             return Out;

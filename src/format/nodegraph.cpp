@@ -3,6 +3,7 @@
 #include "node10.h"
 #include "noderefs.h"
 #include "cid.h"
+#include "storagelisting.h"   // a peer's storage .json is never read as a node
 #include "commonutils.h"   // LogWarn/LogErr — surface duplicate-handle conflicts (never silent)
 #include "parallel.h"
 
@@ -47,6 +48,53 @@ bool VerifyNodeBytes(const std::string &Bytes, const std::string &ExpectCid, nlo
     return true;
 }
 
+namespace {
+//A node's JSON is never dense: a real node spends tens of bytes on every value (an address, a size, a CID). Bytes whose
+//values come every few bytes ("[0,0,0,…]") would make a parse tree tens of times their size: a peer's 256 MiB of them,
+//its own CID, gigabytes. Counted before anything is parsed (string-aware, as the depth scan).
+bool DenseLikeANode(const std::string &S)
+{
+    size_t Values = 0;
+    bool InStr = false, Esc = false;
+    for (const char C : S)
+    {
+        if (InStr) { if (Esc) Esc = false; else if (C == '\\') Esc = true; else if (C == '"') InStr = false; continue; }
+        if (C == '"') InStr = true;
+        else if (C == ',' || C == ':' || C == '[' || C == '{') ++Values;
+    }
+    return Values <= S.size() / 8 + 4096;
+}
+
+//The gen 10 checks over bytes whose CID was checked: nesting, density, one parse, a gen 10 node in its canonical form.
+bool Gen10Checks(const std::string &Bytes, nlohmann::ordered_json &J, std::string *Error)
+{
+    const auto No = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
+    if (!JsonDepthWithinLimit(Bytes, 64)) return No("nested too deep");
+    if (!DenseLikeANode(Bytes)) return No("denser than any node (a value every few bytes)");
+    J = nlohmann::ordered_json::parse(Bytes, nullptr, false);
+    if (J.is_discarded() || !J.is_object()) return No("not a JSON object");
+    if (!Node10::Is(J)) return No("not a gen 10 node");
+    if (Node10::Canonical(J) != Bytes) return No("not in canonical form (compact, its keys as written)");
+    if (const std::string Why = Node10::Check(J); !Why.empty()) return No("not a well-formed node: " + Why);
+    return true;
+}
+
+std::string ContentCidOf(const std::string &Bytes)
+{
+    size_t At = 0;
+    return Cid::OfContent([&](char *B, size_t N) {
+        const size_t K = std::min(N, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, K); At += K; return K; });
+}
+}
+
+bool VerifyGen10Bytes(const std::string &Bytes, const std::string &ExpectCid, nlohmann::ordered_json &J, std::string *Error)
+{
+    const auto No = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
+    if (Bytes.size() > MaxNodeFileBytes) return No("over the 256 MiB a node file may be");
+    if (ContentCidOf(Bytes) != ExpectCid) return No("its bytes do not hash to " + ExpectCid);
+    return Gen10Checks(Bytes, J, Error);
+}
+
 bool VerifyLanded(const std::filesystem::path &File, const std::string &ExpectCid, nlohmann::ordered_json *Out, std::string *Error)
 {
     std::ifstream In(File, std::ios::binary);
@@ -56,10 +104,15 @@ bool VerifyLanded(const std::filesystem::path &File, const std::string &ExpectCi
     while (In.read(Buf, sizeof Buf) || In.gcount() > 0)
     {
         Bytes.append(Buf, static_cast<size_t>(In.gcount()));
-        if (Bytes.size() > Cid::MaxNodeBytes) { if (Error) *Error = "over the 256 KiB a node may be"; return false; }
+        if (Bytes.size() > MaxNodeFileBytes) { if (Error) *Error = "over the 256 MiB a node file may be"; return false; }
     }
     nlohmann::ordered_json J;
-    if (!VerifyNodeBytes(Bytes, ExpectCid, J, Error)) return false;
+    //Its CID first, nothing parsed before it: bytes that are not the CID's are refused for what they are. Then one parse:
+    //a gen 9 node always has LAYERS and is one block (its own checks), anything else is checked as gen 10.
+    if (ContentCidOf(Bytes) != ExpectCid) { if (Error) *Error = "its bytes do not hash to " + ExpectCid; return false; }
+    const bool Gen9 = Bytes.size() <= Cid::MaxNodeBytes && Bytes.find("\"LAYERS\"") != std::string::npos;
+    if (Gen9 && VerifyNodeBytes(Bytes, ExpectCid, J, nullptr)) { if (Out) *Out = std::move(J); return true; }
+    if (!Gen10Checks(Bytes, J, Error)) return false;
     if (Out) *Out = std::move(J);
     return true;
 }
@@ -180,6 +233,7 @@ std::vector<std::filesystem::path> ListTreeFiles(const std::filesystem::path &Ro
     if (!fs::is_directory(Root, Ec)) return Files;
     // error_code iteration with explicit increment: the range-for's operator++ THROWS (a permission-denied subdir
     // mid-walk would terminate the GUI thread). skip_permission_denied + increment(Ec) walks defensively.
+    std::map<fs::path, std::set<std::string>> Received;   // a folder → the names its received storage listing gives
     fs::recursive_directory_iterator It(Root, fs::directory_options::skip_permission_denied, Ec), End;
     for (; !Ec && It != End; It.increment(Ec))
     {
@@ -191,6 +245,19 @@ std::vector<std::filesystem::path> ListTreeFiles(const std::filesystem::path &Ro
         if (E.is_directory(Ec) && IsFetchScratchDir(E.path())) { It.disable_recursion_pending(); continue; }
         if (!E.is_regular_file(Ec) || E.path().extension() != ".json") continue;
         Ec.clear();
+        //A .json a peer listed as a package's storage is never read as a node of it (a node lands only through the node
+        //checks). Each folder's received listing read once.
+        const auto Dir = E.path().parent_path();
+        auto R = Received.find(Dir);
+        if (R == Received.end())
+        {
+            std::set<std::string> Names;
+            nlohmann::ordered_json L;
+            if (StorageListing::Read(Dir, L, nullptr, nullptr, StorageListing::ReceivedName))
+                for (const auto &[P, V] : L.items()) Names.insert(P);
+            R = Received.emplace(Dir, std::move(Names)).first;
+        }
+        if (R->second.count(E.path().filename().string())) continue;
         Files.push_back(E.path());
     }
     return Files;

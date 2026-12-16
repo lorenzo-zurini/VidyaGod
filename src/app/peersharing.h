@@ -189,6 +189,7 @@ private:
     bool WholeInFlight = false;                        // a first publish of the whole library (prepareSharing) runs
     std::map<std::string, QString> FailedPackages;     // "<lib>/<pkg>" -> why its publish failed
     QString LastPublishError;                          // a publish of the user's own (not queued here) that failed
+    QString LastPublishGaps;          // the last publish's verdict on what it left out
     mutable unsigned NamesOf = ~0u;                    // myLibraryNames' cache: the catalog generation it was read at…
     mutable size_t NamesSheet = 0;                     // …and the sheet's size then
     mutable QStringList Names;

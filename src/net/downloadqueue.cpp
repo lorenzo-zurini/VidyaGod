@@ -1,5 +1,4 @@
 #include "downloadqueue.h"
-#include "cid.h"   // MaxNodeBytes
 #include "ipfswrapper.h"
 #include "commonutils.h"
 #include "nodegraph.h"   // PathWithin
@@ -35,7 +34,7 @@ struct Job {
     bool                     Optional = true;   // required if ANY requester is required (AND of requesters' Optional)
     bool                     Dir      = false;  // directory (meta) CID
     bool                     Verify   = false;  // any requester asked for refresh semantics (dest verified in Go)
-    bool                     Small    = false;  // every requester names a node file: bounded to a node's size
+    long long                MaxBytes = 0;      // > 0: every requester names a file a peer's snapshot sizes: bounded to it
     std::set<std::string>    Keep;              // dests never replaced (redirected into an installed package): filled if missing
     enum State : std::uint8_t { Queued, Active, Done, Failed } State = Queued;
     bool                     Wrote = false;      // Done by writing a dest (a fetch, a copy); not when found already here
@@ -257,7 +256,7 @@ bool AlreadyHere(const std::string &Cid, const std::vector<std::string> &Dests)
 
 // Perform one job's fetch (off the dispatcher, holding a DownloadSlot). Fetches the CID to the first missing dest,
 // then materializes into the others, and records the terminal state.
-void RunJob(const std::string &Cid, std::vector<std::string> Dests, bool Dir, bool Verify, const std::set<std::string> &Keep, bool Small)
+void RunJob(const std::string &Cid, std::vector<std::string> Dests, bool Dir, bool Verify, const std::set<std::string> &Keep, long long MaxBytes)
 {
     // Primary = a destination that still needs the node to run. Prefer one that is MISSING; but a dest that EXISTS
     // WITH a `<dest>.part` marker is a crashed finalize that must be repaired (referenced/pinned), so it also needs
@@ -274,7 +273,7 @@ void RunJob(const std::string &Cid, std::vector<std::string> Dests, bool Dir, bo
     //received node file, on every start (the queue's record of what it landed lives only as long as the app), went to
     //the node one by one — read twice, hashed twice, a Started and a Finished each, through the download slots.
     const bool Here = Verify && !Dir && AlreadyHere(Cid, Dests);
-    const int Rc = Here ? 0 : FetchOnce(Cid, Primary, Dir, &Err, Verify && !Keep.count(Primary), Small);   // 0=Done 1=Retryable 2=Terminal — ONE attempt
+    const int Rc = Here ? 0 : FetchOnce(Cid, Primary, Dir, &Err, Verify && !Keep.count(Primary), MaxBytes);   // 0=Done 1=Retryable 2=Terminal — ONE attempt
     bool MatFail = false;
     if (Rc == 0 && !Here)
         for (const std::string &D : Dests)
@@ -372,14 +371,14 @@ void DispatcherLoop()
         const std::string Cid = J->Cid;
         const bool Dir = J->Dir;
         const bool Verify = J->Verify;
-        const bool Small = J->Small;
+        const long long MaxBytes = J->MaxBytes;
         std::vector<std::string> Dests = J->Dests;
         std::set<std::string> Keep = J->Keep;
         Lk.unlock();
 
         // Hand the slot to a detached worker; loop back to fill the next slot (up to MaxConcurrentDownloads workers).
-        std::thread([Cid, Dests = std::move(Dests), Dir, Verify, Small, Keep = std::move(Keep), Slot = std::move(Slot)]() mutable {
-            RunJob(Cid, Dests, Dir, Verify, Keep, Small);
+        std::thread([Cid, Dests = std::move(Dests), Dir, Verify, MaxBytes, Keep = std::move(Keep), Slot = std::move(Slot)]() mutable {
+            RunJob(Cid, Dests, Dir, Verify, Keep, MaxBytes);
         }).detach();
     }
 }
@@ -443,10 +442,12 @@ BatchHandle EnqueueBatch(const std::vector<FetchTarget> &Targets)
                 if (Keep) J.Keep.insert(T.LocalPath);
                 J.Optional = J.Optional && T.Optional;   // required if any requester is required
                 J.Verify   = J.Verify || T.Verify;
-                J.Small    = J.Small && T.Small;   // a requester that wants the file whatever its size lifts the bound
-                //A node file never comes from a folder, nor from a file larger than a node someone else fetched: the
-                //bound is the node file's own, whatever else this run fetched under its CID.
-                if (T.Small && J.Dir) { LogWarn("DownloadQueue", "not a node file (a folder): " + T.Cid); continue; }
+                //A requester that wants the file whatever its size lifts the bound; two that size it keep the larger
+                //(one CID is one file: they name one size, or one of them is wrong and the fetch decides).
+                J.MaxBytes = J.MaxBytes > 0 && T.MaxBytes > 0 ? std::max(J.MaxBytes, T.MaxBytes) : 0;
+                //A sized file never comes from a folder, nor from a larger file someone else fetched: the bound is the
+                //file's own, whatever else this run fetched under its CID.
+                if (T.MaxBytes > 0 && J.Dir) { LogWarn("DownloadQueue", "not a file (a folder): " + T.Cid); continue; }
                 switch (J.State) {
                     case Job::Queued:
                     case Job::Active:
@@ -462,9 +463,9 @@ BatchHandle EnqueueBatch(const std::vector<FetchTarget> &Targets)
                             && std::find(J.Dests.begin(), J.Dests.end(), T.LocalPath) != J.Dests.end()) break;
                         if (!T.Verify && PathExists(T.LocalPath)) { AddDest(J, T.LocalPath); break; }   // already there
                         const std::string Src = FirstExisting(J);
-                        if (std::error_code Ec; T.Small && !Src.empty()
-                            && (!std::filesystem::is_regular_file(Src, Ec) || std::filesystem::file_size(Src, Ec) > Cid::MaxNodeBytes))
-                        { LogWarn("DownloadQueue", "not a node file (larger than a node): " + T.Cid); break; }
+                        if (std::error_code Ec; T.MaxBytes > 0 && !Src.empty()
+                            && (!std::filesystem::is_regular_file(Src, Ec) || (long long)std::filesystem::file_size(Src, Ec) > T.MaxBytes))
+                        { LogWarn("DownloadQueue", "not the file its sender sized (larger): " + T.Cid); break; }
                         if (!Src.empty()) { AddDest(J, T.LocalPath); Late.push_back({T.Cid, Src, T.LocalPath, T.Verify && !Keep}); }
                         else { J.State = Job::Queued; J.Seq = ++Q().Seq; ++FailEpoch; AddDest(J, T.LocalPath); Woke = true; NewlyQueued.push_back(T.Cid); Handle.Fetching.push_back(T.Cid); }
                         break;
@@ -490,7 +491,7 @@ BatchHandle EnqueueBatch(const std::vector<FetchTarget> &Targets)
             NewJob.Optional = T.Optional;
             NewJob.Dir = T.Dir;
             NewJob.Verify = T.Verify;
-            NewJob.Small = T.Small;
+            NewJob.MaxBytes = T.MaxBytes;
             if (Keep) NewJob.Keep.insert(T.LocalPath);
             // A Verify target ALWAYS goes to the Go fetch (it hash-verifies the dest and overwrites a stale file):
             // for a reused dest neither presence nor a local block proves the file holds THIS cid.

@@ -10,6 +10,7 @@
 #include <QScopeGuard>
 
 #include "appmodel.h"
+#include "storagelisting.h"
 #include "jsonoperations.h"
 #include "cid.h"
 #include "peersharing.h"
@@ -102,6 +103,7 @@ private slots:
         auto put = [&](const std::string &Pkg, const json &N) {               // a published node, as it lies on disk
             std::filesystem::create_directories(Lib + "/" + Pkg);
             std::ofstream(Lib + "/" + Pkg + "/" + N.value("LABEL", std::string()) + ".json", std::ios::binary) << Cid::Canonical(N);
+            StorageListing::Write(Lib + "/" + Pkg, json::object());   // its storage, as its publish listed it: none
             return Cid::OfNode(N);
         };
         const json Dx = json{{"LABEL", "dxwnd"}, {"LAYERS", json::array({ json{{"DIR", "d"}} })}};
@@ -894,7 +896,7 @@ private slots:
         AppModel m(&cfg, &appDir);
         const QString peer = "12D3KooWSeeder";
         const std::string P = peer.toStdString();
-        m.peers().applyPeerLibrarySnapshot(peer, R"({"Games":[{"cid":"bafkreiold","pkg":"Old Game","node":"old.json"}]})");
+        m.peers().applyPeerLibrarySnapshot(peer, QString::fromStdString(R"({"Games":[{"cid":")" + Cid::OfBytes("old") + R"(","pkg":"Old Game","node":"old.json"}]})"));
         const auto Plan = PackageCatalog::PlanReceivedFetches(cfg, P.substr(P.size() - 8), cfg["PeerLibraries"][P]);
         QVERIFY(!Plan.empty());
         const std::filesystem::path Pkg = std::filesystem::path(Plan.front().Dest).parent_path();

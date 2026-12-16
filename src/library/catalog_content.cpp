@@ -4,6 +4,8 @@
 #include "sessions.h"
 #include "nodestore.h"
 #include "contentfile.h"
+#include "storagelisting.h"   // gen 10: a package's storage as shared
+#include "validate.h"         // gen 10: Completeness — what a downloaded package's storage makes
 #include "builtinrunners.h"
 #include "fold.h"   // Fold — a row's grafts are what its resolution offers
 #include "packagecatalog_p.h"
@@ -283,9 +285,37 @@ int DehydrateNode(const NodeIndex &Idx, const std::string &LaunchNodeId)
         Cids.insert(Cid);                                    // unpinned whether or not its file is still there
         if (std::filesystem::is_regular_file(Local, Ec) && std::filesystem::remove(Local, Ec)) ++Removed;
     }, false, false);
+    //Gen 10: the storage a peer listed for it (a package downloaded from one): what a download fetched, and fetches again
+    //(the listing stays). A package of one's own has no such listing: its files are its masters and stay.
+    nlohmann::ordered_json Listing;
+    if (StorageListing::Read(Own, Listing, nullptr, nullptr, StorageListing::ReceivedName))
+        for (const StorageListing::Entry &E : StorageListing::Entries(Own, Listing))
+        {
+            std::error_code Ec;
+            if (!NodeGraph::PathWithin(Own, E.File)) continue;
+            Cids.insert(E.Cid);
+            if (std::filesystem::is_regular_file(E.File, Ec) && std::filesystem::remove(E.File, Ec)) ++Removed;
+        }
     for (const std::string &C : Cids) IpfsWrapper::Unpin(C);
     IpfsWrapper::DropRefs({ Cids.begin(), Cids.end() });   // together: a drop each was its own commit and compaction
     return Removed;
+}
+
+namespace {
+//Gen 10: the storage the listings of a launchable's package folders name (its content closure, the grafts ticked).
+std::vector<StorageListing::Entry> ListedStorage(const NodeIndex &Idx, const std::string &LaunchNodeId, const GraftChoice &Grafts)
+{
+    std::vector<StorageListing::Entry> Out;
+    std::set<std::filesystem::path> Dirs;
+    for (const std::string &Id : ContentClosure(Idx, LaunchNodeId, Grafts, /*WithGrafts=*/true))
+        if (const Node *N = Idx.Find(Id); N && !N->BundleDir.empty() && Dirs.insert(N->BundleDir).second)
+        {
+            nlohmann::ordered_json L;
+            if (StorageListing::Read(N->BundleDir, L, nullptr, nullptr, StorageListing::ReceivedName))
+                for (StorageListing::Entry &E : StorageListing::Entries(N->BundleDir, L)) Out.push_back(std::move(E));
+        }
+    return Out;
+}
 }
 
 std::vector<std::string> NodeContentCids(const NodeIndex &Idx, const std::string &LaunchNodeId, const GraftChoice &Grafts)
@@ -295,6 +325,8 @@ std::vector<std::string> NodeContentCids(const NodeIndex &Idx, const std::string
     ForEachContentLayer(Idx, LaunchNodeId, Grafts, [&](const nlohmann::ordered_json&, const std::filesystem::path&, const std::string &Cid){
         if (!Cid.empty() && Seen.insert(Cid).second) Cids.push_back(Cid);
     });
+    for (const StorageListing::Entry &E : ListedStorage(Idx, LaunchNodeId, Grafts))
+        if (Seen.insert(E.Cid).second) Cids.push_back(E.Cid);
     return Cids;
 }
 
@@ -310,6 +342,7 @@ std::map<std::string, long long> NodeContentSizes(const NodeIndex &Idx, const st
         const long long Sz = L["SOURCE"].value("SIZE", (long long)0);
         if (Sz > 0) Out[Cid] = Sz;
     });
+    for (const StorageListing::Entry &E : ListedStorage(Idx, LaunchNodeId, Grafts)) if (E.Size > 0) Out[E.Cid] = E.Size;
     return Out;
 }
 
@@ -434,6 +467,111 @@ void CollectRunnerChainTargets(const NodeIndex &Idx, const std::string &LaunchNo
     }
 }
 
+std::set<std::filesystem::path> DownloadFolders(const NodeIndex &Idx, const std::vector<std::string> &LaunchIds,
+                                                const std::vector<std::string> &RunnerIds, const GraftChoice &Grafts,
+                                                const nlohmann::ordered_json &GlobalConfigJSON)
+{
+    std::set<std::filesystem::path> Out;
+    const auto Take = [&](const std::vector<std::string> &Ids) {
+        for (const std::string &Id : Ids)
+            if (const Node *N = Idx.Find(Id); N && !N->BundleDir.empty()) Out.insert(std::filesystem::path(N->BundleDir).lexically_normal());
+    };
+    for (const std::string &Lid : LaunchIds)
+    {
+        Take(ContentClosure(Idx, Lid, Grafts, /*WithGrafts=*/true));
+        for (const std::string &Rid : RunnerChainIds(Idx, Lid, GlobalConfigJSON, /*EveryEntry=*/true)) Take(ManifestModel::Closure(Idx, Rid));
+    }
+    for (const std::string &Rid : RunnerIds) Take(ManifestModel::Closure(Idx, Rid));
+    return Out;
+}
+
+void CollectStorageTargets(const std::set<std::filesystem::path> &Folders, std::vector<IpfsWrapper::FetchTarget> &Out,
+                           std::set<std::filesystem::path> *Fetching, std::vector<std::string> *Conflicts)
+{
+    //Only what a peer listed for a package of theirs (its received listing): a package of one's own is never fetched into.
+    for (const std::filesystem::path &Dir : Folders)
+        for (const StorageListing::Entry &E : StorageListing::Missing(Dir, StorageListing::ReceivedName))
+        {
+            //Its folders are the package's own (a link inside it leading elsewhere is never fetched into).
+            if (!NodeGraph::PathWithin(Dir, E.File))
+            { LogWarn("PackageCatalog::CollectStorageTargets", E.File.string() + " lies outside its package — not fetched"); continue; }
+            //Another file there at another size is never replaced: whatever it is, it is not ours to delete.
+            if (std::error_code Ec; std::filesystem::exists(E.File, Ec) || std::filesystem::is_symlink(E.File, Ec))
+            {
+                const std::string Why = Dir.filename().string() + "/" + E.Path + " is there at another size than its peer listed: "
+                                        "move it away to download it again";
+                LogWarn("PackageCatalog::CollectStorageTargets", Why);
+                if (Conflicts) Conflicts->push_back(Why);
+                continue;
+            }
+            IpfsWrapper::FetchTarget T{ E.Cid, E.File.string(), /*Optional=*/false, /*Dir=*/false, /*Verify=*/false };
+            T.MaxBytes = std::max<long long>(E.Size, 1);
+            IpfsWrapper::SetExpectedSize(E.Cid, E.Size);
+            Out.push_back(std::move(T));
+            if (Fetching) Fetching->insert(Dir);
+        }
+}
+
+namespace {
+//A storage file is never a node: a peer's .json that reads as one would join the package's nodes unchecked (a node file
+//lands only through the node checks; the index skips what a received listing names, and this takes it away). Each one
+//found goes, named in Bad.
+void RemoveNodeShapedStorage(const std::filesystem::path &Dir, const nlohmann::ordered_json &L, std::vector<std::string> &Bad)
+{
+    for (const StorageListing::Entry &E : StorageListing::Entries(Dir, L))
+    {
+        std::error_code Ec;
+        if (E.File.extension() != ".json" || !std::filesystem::is_regular_file(E.File, Ec)) continue;
+        nlohmann::ordered_json J;
+        if (!NodeGraph::ReadTreeJsonBounded(E.File, J) || !J.is_object()) continue;
+        if (!J.contains("LAYERS") && !J.contains("GEN10")) continue;   // (ReadTreeJsonBounded marks a gen 10 node GEN10)
+        IpfsWrapper::DropRef(E.Cid);
+        std::filesystem::remove(E.File, Ec);
+        Bad.push_back(Dir.filename().string() + "/" + E.Path + " is a node, not storage: removed");
+    }
+}
+}
+
+bool CheckStorage(const std::set<std::filesystem::path> &Folders, const std::filesystem::path &CacheDir, const NodeIndex *Idx,
+                  std::string *Error)
+{
+    //Every piece of a file was checked against its CID as it arrived (the node takes a block only when it hashes to the
+    //CID its DAG names, and the DAG is the listed CID's, bounded by the listed size): what is left to see is that every
+    //file the listing names landed whole, at its size. Nothing is read again here.
+    std::vector<std::string> Bad;
+    std::set<std::string> Nodes;   // the folders' gen 10 nodes: what Completeness looks at
+    for (const std::filesystem::path &Dir : Folders)
+    {
+        nlohmann::ordered_json L;
+        std::string Why;
+        bool Has = false;
+        if (!StorageListing::Read(Dir, L, &Why, &Has, StorageListing::ReceivedName)) { if (Has) Bad.push_back(Dir.filename().string() + ": " + Why); continue; }
+        for (const StorageListing::Entry &E : StorageListing::Missing(Dir, StorageListing::ReceivedName))
+            Bad.push_back(Dir.filename().string() + "/" + E.Path + " did not land (" + std::to_string(E.Size) + " bytes, " + E.Cid + ")");
+        RemoveNodeShapedStorage(Dir, L, Bad);
+        if (Idx)
+            for (const auto &[K, N] : Idx->Nodes)
+                if (!N.Received && N.Json->contains("GEN10") && std::filesystem::path(N.BundleDir).lexically_normal() == Dir) Nodes.insert(K);
+    }
+    //What the package's nodes list that its storage (and what it takes from) does not make: the seeder's package has the
+    //same gaps, so they are told, not refused.
+    if (Idx && !Nodes.empty() && Bad.empty())
+    {
+        std::vector<std::string> Gaps;
+        Validate::Completeness(*Idx, CacheDir, Gaps, &Nodes);
+        for (const std::string &G : Gaps) LogWarn("PackageCatalog::CheckStorage", G);
+    }
+    if (Bad.empty()) return true;
+    if (Error)
+    {
+        *Error = std::to_string(Bad.size()) + " storage file(s) did not land as their peer listed them: ";
+        for (size_t I = 0; I < Bad.size() && I < 5; ++I) *Error += (I ? "; " : "") + Bad[I];
+        if (Bad.size() > 5) *Error += " and " + std::to_string(Bad.size() - 5) + " more";
+    }
+    for (const std::string &B : Bad) LogErr("PackageCatalog::CheckStorage", B);
+    return false;
+}
+
 bool Download(std::shared_ptr<const NodeIndex> Idx, const std::vector<std::string> &LaunchIds,
               const std::vector<std::string> &RunnerIds, const GraftChoice &Grafts,
               nlohmann::ordered_json Config, std::string *Error)
@@ -460,6 +598,7 @@ bool Download(std::shared_ptr<const NodeIndex> Idx, const std::vector<std::strin
     // runners asked for. Collected twice: first as a dry run over the received index, so a download that cannot
     // complete (content naming no source) fails BEFORE anything moves; then over the adopted packages' new home.
     // Moved first, a failed download left a package out of CATALOG and not installed: gone from both tabs.
+    std::set<std::filesystem::path> Fetching;   // the package folders whose storage this download fetches
     const auto Collect = [&](const NodeIndex &I, std::vector<IpfsWrapper::FetchTarget> &T) {
         for (const std::string &Lid : LaunchIds)
         {
@@ -468,9 +607,15 @@ bool Download(std::shared_ptr<const NodeIndex> Idx, const std::vector<std::strin
         }
         for (const std::string &Rid : RunnerIds)
             if (!CollectRunnerNodeTargets(I, Rid, T, &Err)) return false;
+        //Gen 10: every package the download reaches, whole — the storage its listing names (a peer's package: what its
+        //snapshot says it holds).
+        std::vector<std::string> Conflicts;
+        CollectStorageTargets(DownloadFolders(I, LaunchIds, RunnerIds, Grafts, Config), T, &Fetching, &Conflicts);
+        if (!Conflicts.empty()) { Err = Conflicts.front() + (Conflicts.size() > 1 ? " (and " + std::to_string(Conflicts.size() - 1) + " more)" : ""); return false; }
         return true;
     };
     if (std::vector<IpfsWrapper::FetchTarget> Dry; !Collect(*Idx, Dry)) return Fail(Err);
+    Fetching.clear();
     // INSTALL = ADOPT: a received package (its nodes live under CATALOG) moves into LIBRARY/<lib>/<pkg> before a byte
     // of content is fetched, so the content lands in the library and the package is ours from here on — launchable,
     // its grafts offered, re-published with our library. Every package the closures reach: adopt, then re-index once.
@@ -482,7 +627,23 @@ bool Download(std::shared_ptr<const NodeIndex> Idx, const std::vector<std::strin
     std::vector<IpfsWrapper::FetchTarget> Targets;
     if (!Collect(*Idx, Targets)) return Fail(Err);
     Idx.reset();   // targets collected: the index is not held through the (long) fetch
-    if (!IpfsWrapper::FetchTargetsConcurrent(Targets, &Err)) return Fail(Err);
+    if (!IpfsWrapper::FetchTargetsConcurrent(Targets, &Err))
+    {
+        //What landed before the download failed is looked at too: a node-shaped storage file goes whatever else did not land.
+        std::vector<std::string> Planted;
+        for (const std::filesystem::path &Dir : Fetching)
+            if (nlohmann::ordered_json L; StorageListing::Read(Dir, L, nullptr, nullptr, StorageListing::ReceivedName))
+                RemoveNodeShapedStorage(Dir, L, Planted);
+        for (const std::string &P : Planted) LogErr("PackageCatalog::Download", P);
+        return Fail(Err);
+    }
+    //Gen 10: every file the listings name landed whole (each piece was checked against its CID as it came), and what the
+    //packages' nodes list is made by their storage (told, not refused).
+    if (!Fetching.empty())
+    {
+        const auto Fresh = FreshCatalogIndex(Config);
+        if (!CheckStorage(Fetching, AppPaths::DataRoot() / "CACHE" / "cids", Fresh.get(), &Err)) return Fail(Err);
+    }
     // Builds are now present locally → the runner is ready: its prefix assembles from the build at launch, so
     // fetching the build IS the install.
     LogSucc("PackageCatalog::Download", "Downloaded " + std::to_string(Targets.size()) + " file(s).");

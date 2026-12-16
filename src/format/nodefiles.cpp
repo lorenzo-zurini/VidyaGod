@@ -1,4 +1,5 @@
 #include "nodefiles.h"
+#include "storagelisting.h"
 
 #include "cid.h"
 #include "contentfile.h"
@@ -64,10 +65,15 @@ std::map<std::string, File> In(const fs::path &Dir, std::vector<fs::path> *Twins
     std::map<std::string, File> Out;
     std::error_code Ec;
     std::vector<fs::path> Paths;
+    std::set<std::string> Storage;   // what a peer listed as the package's storage: never a node, whatever it holds
+    if (nlohmann::ordered_json L; StorageListing::Read(Dir, L, nullptr, nullptr, StorageListing::ReceivedName))
+        for (const auto &[P, V] : L.items()) Storage.insert(P);
     for (const auto &E : fs::directory_iterator(Dir, Ec))
     {
         std::error_code Fe;
-        if (E.is_regular_file(Fe) && E.path().extension() == ".json" && !(Skip && Skip->count(E.path()))) Paths.push_back(E.path());
+        if (E.is_regular_file(Fe) && E.path().extension() == ".json" && !(Skip && Skip->count(E.path()))
+            && !Storage.count(E.path().filename().string()))
+            Paths.push_back(E.path());
     }
     std::sort(Paths.begin(), Paths.end());   // the same file wins a twin on every machine
     for (const fs::path &P : Paths)

@@ -262,19 +262,21 @@ VG_COMMANDS
         }, {} });
 
     Command::Register({
-        "node verify", "check node bytes a peer sent: one block, its CID, a node, canonical, no handle",
-        "What a received node file goes through before anything reads it: at most one block, hashing to the CID it was "
-        "asked for, a node object (depth-checked), canonical, and carrying no working-tree field (CID, POS).",
+        "node verify", "check node bytes a peer sent: its CID, a node, canonical, no handle",
+        "What a received node file goes through before anything reads it. A gen 10 node: at most 256 MiB, hashing to the "
+        "CID it was asked for by the library's content recipe (one raw block up to 256 KiB, a file DAG above), nested no "
+        "deeper than a node may be, in its canonical form (compact, keys as written) and well-formed. A gen 9 node: one "
+        "block, hashing to the CID, a node object (depth-checked), canonical, and carrying no working-tree field (CID, POS).",
         { Command::AsPath(Pos("file", "the node file")), Opt("cid", "the CID it must be (default: its file name)") },
-        { "node verify ~/.VidyaGod/CATALOG/x/bafkrei….json" }, { "NodeGraph::VerifyLanded", "NodeGraph::VerifyNodeBytes" }, Needs::Config, false,
+        { "node verify ~/.VidyaGod/CATALOG/x/bafkrei….json --cid bafkrei…" },
+        { "NodeGraph::VerifyLanded", "NodeGraph::VerifyNodeBytes", "NodeGraph::VerifyGen10Bytes" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const std::string F = Command::Str(A, "file");
             const std::string Want = Command::Str(A, "cid", fs::path(F).stem().string());
-            std::string Err, Err2;
+            std::string Err;
             json J;
             const bool Ok = NodeGraph::VerifyLanded(F, Want, &J, &Err);
-            const bool BytesOk = NodeGraph::VerifyNodeBytes(ReadFile(F), Want, J, &Err2);
-            return json{{"ok", Ok && BytesOk}, {"cid", Want}, {"why", Ok ? Err2 : Err}};
+            return json{{"ok", Ok}, {"cid", Want}, {"why", Err}, {"generation", !Ok ? json() : json(J.contains("LAYERS") ? 9 : 10)}};
         }, {} });
 
     // ---------------- fold ----------------
