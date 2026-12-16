@@ -1467,7 +1467,7 @@ VG_COMMANDS
         "(a chain of deltas composed into one flat map), never written out, and named as a file of them would be: the "
         "CID a tree's line makes them by (a kept opaque delta's coded line, USER 2026-12-16).",
         { AsPath(Pos("bytes", "the bytes JSON")) }, { "tree cid target.json" },
-        { "Cid::OfContent", "vgdelta::DeltaByteSource" }, Needs::Config, false,
+        { "Cid::OfContent", "Cid::Sha256Stream::Update", "Cid::Sha256Stream::Final" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const auto J = Slurp(Command::Str(A, "bytes"));
             auto S = TreeBytes(json::parse(J.begin(), J.end()));

@@ -469,7 +469,8 @@ VG_COMMANDS
           Flag("progress", "progress as JSON lines on stderr ({\"vgprogress\":1,…}, a last one with \"final\":true)") },
         { "cids recipes /tmp/vg/vidyagodfs.spec.json", "cids recipes spec.json --read", "cids recipes spec.json --progress --json" },
         { "CidCache::UseRecipes", "CidCache::Recipes", "cidstore::ParseRecipe", "cidstore::Store::Store", "cidstore::Store::get",
-          "cidstore::Store::recipes", "vgdelta::ScratchDir" }, Needs::Config, false,
+          "cidstore::Store::recipes", "vgdelta::ScratchDir", "Progress::Phase", "Progress::AddTotal", "Progress::Add",
+          "Progress::Finish", "Progress::Nest", "vgdelta::IsPlugin" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             json Spec = json::parse(ReadText(Command::Str(A, "spec")), nullptr, false);
             if (!Spec.is_object()) throw Command::BadArgs(Command::Str(A, "spec") + " is not a mount spec");
