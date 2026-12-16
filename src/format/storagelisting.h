@@ -54,9 +54,6 @@ struct Entry { std::filesystem::path File; std::string Path, Cid; long long Size
 //when the package has no listing (nothing of it is anyone's to fetch). An entry that does not check is not named.
 std::vector<Entry> Missing(const std::filesystem::path &Package, const char *Name = FileName);
 
-//True when the package's received listing names Path (its path in the folder): a file a peer listed as storage, which
-//no reader of node files takes for a node, whatever it holds (a node lands only through the node checks).
-bool ReceivedAsStorage(const std::filesystem::path &Package, const std::string &Path);
 
 //Every entry of a listing (Package: the folder its paths are under).
 std::vector<Entry> Entries(const std::filesystem::path &Package, const nlohmann::ordered_json &Listing);

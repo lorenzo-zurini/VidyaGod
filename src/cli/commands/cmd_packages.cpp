@@ -318,7 +318,7 @@ VG_COMMANDS
         { Command::MaybeAPath(Opt("package", "a folder path, its name, its UID, or part of its title")), Flag("seed", "seed its storage now"),
           Flag("check", "every listed file there whole, at its size"), Opt("path", "a storage path to judge"),
           Opt("cid", "a CID to judge (with --size)"), Opt("size", "the size the CID is given with", Command::Type::Int) },
-        { "packages storage 'Jazz Jackrabbit 2'", "packages storage 749 --seed", "packages storage --path 'libraries/a/b.jar'",
+        { "packages storage --package 'Jazz Jackrabbit 2'", "packages storage --package 749 --seed", "packages storage --path 'libraries/a/b.jar'",
           "packages storage --cid bafkrei… --size 1200" },
         { "StorageListing::Read", "StorageListing::Entries", "StorageListing::Missing", "StorageListing::PathRefused",
           "StorageListing::CidRefused", "StorageListing::Write", "PackageCatalog::StorageDrift", "PackageCatalog::SeedPackageStorage",

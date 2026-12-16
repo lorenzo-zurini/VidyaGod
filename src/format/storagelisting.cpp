@@ -132,15 +132,6 @@ bool Write(const fs::path &Package, const nlohmann::ordered_json &Listing, std::
     return true;
 }
 
-bool ReceivedAsStorage(const fs::path &Package, const std::string &Path)
-{
-    std::error_code Ec;
-    if (!fs::is_regular_file(Package / ReceivedName, Ec)) return false;
-    nlohmann::ordered_json L;
-    bool Has = false;
-    //A received listing that does not read names nothing: its .json files are read as nodes (and checked as such).
-    return Read(Package, L, nullptr, &Has, ReceivedName) && L.contains(Path);
-}
 
 std::vector<Entry> Entries(const fs::path &Package, const nlohmann::ordered_json &Listing)
 {
