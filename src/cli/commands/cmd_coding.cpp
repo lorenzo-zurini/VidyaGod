@@ -1461,6 +1461,36 @@ VG_COMMANDS
         }, {} });
 
     Command::Register({
+        "tree cid", "the CID of bytes named as tree make's --target-bytes names them (a gen 9 delta chain's build, read through it)",
+        "BYTES is a JSON file: a path, or {\"kind\": \"file\", \"path\"}, {\"kind\": \"delta\", \"path\": the .vgdelta, \"bases\": "
+        "[bytes…]} or {\"kind\": \"coded\", …}, as tree make's --target-bytes. The bytes are read front to back through it "
+        "(a chain of deltas composed into one flat map), never written out, and named as a file of them would be: the "
+        "CID a tree's line makes them by (a kept opaque delta's coded line, USER 2026-12-16).",
+        { AsPath(Pos("bytes", "the bytes JSON")) }, { "tree cid target.json" },
+        { "Cid::OfContent", "vgdelta::DeltaByteSource" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const auto J = Slurp(Command::Str(A, "bytes"));
+            auto S = TreeBytes(json::parse(J.begin(), J.end()));
+            const double T0 = Now();
+            //read in 8 MiB pieces, the next asked for ahead (a delta chain's runs and ADD blocks fetched while the one
+            //before is hashed), as ReadThrough reads
+            std::vector<uint8_t> B(8u << 20);
+            uint64_t At = 0, Have = 0, Used = 0;
+            const std::string C = Cid::OfContent([&](char *Dst, size_t N) -> size_t {
+                if (Used == Have)
+                {
+                    if (At >= S->size()) return 0;
+                    Have = std::min<uint64_t>(B.size(), S->size() - At); Used = 0;
+                    S->prefetch(At + Have, std::min<uint64_t>(B.size(), S->size() - std::min(S->size(), At + Have)));
+                    if (!S->preadAll(B.data(), (size_t)Have, At)) throw std::runtime_error("its bytes do not read at " + std::to_string(At));
+                    At += Have;
+                }
+                const size_t K = (size_t)std::min<uint64_t>(N, Have - Used);
+                std::memcpy(Dst, B.data() + Used, K); Used += K; return K; });
+            return json{{"cid", C}, {"size", S->size()}, {"seconds", Now() - T0}};
+        }, {} });
+
+    Command::Register({
         "coding info", "what a description is: its name, instruction set, size, and the checkpoint spacing it suits",
         "A description is checked as the mount checks one (every op, register and table in bounds; nothing newer than "
         "this build's instruction set). --shipped: the spacing for a stream of that size.",
