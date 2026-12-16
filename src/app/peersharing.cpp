@@ -73,7 +73,8 @@ PeerSharing::PeerSharing(AppModel & M)
         Alone.clear();
         checkSharesSoon();
     });
-    connect(&Model, &AppModel::libraryPublished, this, [this] {
+    connect(&Model, &AppModel::libraryPublished, this, [this](const QString &, const QString &, const QString & Note) {
+        LastPublishGaps = Note;   // what did not publish whole (a package whose storage did not seed): said while it waits
         for (const Queued & Q : InFlight) { FailedPackages.erase(Q.Key); Alone.erase(Q.Key); }
         if (InFlight.empty() && !WholeInFlight) LastPublishError.clear();
         InFlight.clear();
@@ -171,7 +172,8 @@ nlohmann::ordered_json PeerSharing::sharedWith(const std::string & Peer) const
         for (const auto & X : (*Model.config())["Sharing"][Peer]) if (X.is_string()) Explicit.push_back(X.get<std::string>());
     const std::shared_ptr<const NodeIndex> Idx = Model.catalogSnapshot();
     nlohmann::ordered_json Shared = PackageCatalog::SharedWith(Model.config()->value("ShareSheet", nlohmann::ordered_json::object()), Explicit,
-        [&](const std::string & Cid) { return PackageCatalog::NodeContains(*Idx, Cid); });
+        [&](const std::string & Cid) { return PackageCatalog::NodeContains(*Idx, Cid); },
+        PackageCatalog::LibraryRootDir(*Model.config()));   // each package's storage, and its node files' sizes
     for (const std::string & L : Explicit) if (!Shared.contains(L)) Shared[L] = nlohmann::ordered_json::array();
     return Shared;
 }
@@ -179,6 +181,16 @@ nlohmann::ordered_json PeerSharing::sharedWith(const std::string & Peer) const
 void PeerSharing::pushSharesTo(const std::string & Peer)
 {
     const nlohmann::ordered_json Shared = sharedWith(Peer);
+    //What the node carries to a peer: at most 100,000 items a library and 8 MiB a snapshot (peer.go). Past either the
+    //peer drops the whole snapshot: said here, as the peer cannot say it.
+    {
+        size_t Bytes = Shared.dump().size();
+        for (const auto & [L, Items] : Shared.items())
+            if (Items.is_array() && Items.size() > 100000)
+                LogErr("PeerSharing::pushSharesTo", "library '" + L + "' is " + std::to_string(Items.size()) + " items, over the 100,000 a peer takes");
+        if (Bytes > (8u << 20)) LogErr("PeerSharing::pushSharesTo", "what is shared with " + Peer + " is " + std::to_string(Bytes >> 20)
+                                       + " MiB, over the 8 MiB a peer takes: it drops all of it");
+    }
     for (const auto & [L, Items] : Shared.items())
     {
         std::string Err;
@@ -727,12 +739,20 @@ void PeerSharing::checkShares()
     for (const auto & P : St.UnpreparedPackages) StaleKeys.insert(P.Key);
     Queue.erase(std::remove_if(Queue.begin(), Queue.end(), [&](const Queued & Q) { return !StaleKeys.count(Q.Key); }), Queue.end());
     for (auto It = FailedPackages.begin(); It != FailedPackages.end();) It = StaleKeys.count(It->first) ? std::next(It) : FailedPackages.erase(It);
-    //What changed since it was last tried: a package that could not publish is not tried again until it changes.
+    //What changed since it was last tried: a package that could not publish is not tried again until it changes — and is
+    //said, not taken for up to date (a publish that left it out, its storage not seeded whole, still ends well).
+    std::vector<std::string> Stuck;
     for (const auto & P : St.Stale)
     {
         const auto Sig = St.Signature.find(P.Key);
         const std::string S = Sig == St.Signature.end() ? std::string() : Sig->second;
-        if (const auto A = Attempted.find(P.Key); A != Attempted.end() && A->second == S) continue;
+        if (const auto A = Attempted.find(P.Key); A != Attempted.end() && A->second == S)
+        {
+            if (std::none_of(InFlight.begin(), InFlight.end(), [&](const Queued & Q) { return Q.Key == P.Key; })
+                && std::none_of(Queue.begin(), Queue.end(), [&](const Queued & Q) { return Q.Key == P.Key; }) && !FailedPackages.count(P.Key))
+                Stuck.push_back(P.Key);
+            continue;
+        }
         if (std::any_of(InFlight.begin(), InFlight.end(), [&](const Queued & Q) { return Q.Key == P.Key; })) continue;
         if (std::any_of(Queue.begin(), Queue.end(), [&](const Queued & Q) { return Q.Key == P.Key; })) continue;
         Attempted[P.Key] = S;
@@ -764,6 +784,14 @@ void PeerSharing::checkShares()
         QStringList Names;
         for (const auto & [K, Why] : FailedPackages) Names << QString::fromStdString(K) + ": " + Why;
         setState(ShareState::Failed, tr("%n package(s) could not be published: ", nullptr, int(Names.size())) + Some(Names));
+        return;
+    }
+    if (!Stuck.empty())            // published, and still not as it is on disk: what the publish said of it
+    {
+        QStringList Names;
+        for (const std::string & K : Stuck) Names << QString::fromStdString(K);
+        setState(ShareState::Failed, tr("%n package(s) could not be published as they are: ", nullptr, int(Names.size())) + Some(Names)
+                                         + (LastPublishGaps.isEmpty() ? QString() : " (" + LastPublishGaps + ")"));
         return;
     }
     if (!St.Refused.empty())       // a node the index refuses: never shared until it is fixed

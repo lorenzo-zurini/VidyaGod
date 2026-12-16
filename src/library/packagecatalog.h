@@ -187,6 +187,7 @@ struct SeedReport
 {
     int Walked = 0, Seeded = 0, Covers = 0, Repaired = 0, SizesStamped = 0, BadCovers = 0;
     int Read = 0;   // files read back to check their CID (a file unchanged since it was checked is not)
+    bool Incomplete = false;   // (storage) a peer's package not downloaded whole: nothing of it is anyone's to fetch here
     std::vector<std::string> Unfetchable, Unshareable;
 };
 //Seed ONE node's content — each content layer's file and each tile cover — into IPFS where its SOURCE is missing or
@@ -200,6 +201,17 @@ long long DebugVerifiedFileIo();
 using SeedStep = std::function<bool(const std::string &File, unsigned long long Bytes)>;
 [[nodiscard]] bool SeedNodeContent(nlohmann::ordered_json &Node, const std::filesystem::path &PackageDir, SeedReport &R,
                                    bool &Changed, std::string *Error = nullptr, const SeedStep &Step = {});
+//Gen 10: a package folder's storage (CidCache::StorageFiles: every file of it but its node files and hidden names)
+//seeded and listed, {path in the folder: [size, CID]} (storagelisting.h): each file added to the node by reference — or,
+//held whole and unchanged since it was found to serve the CID its listing gives it (CACHE/seedverified.json), left as it
+//is, never read again. False (*Error naming the file) when one cannot be: a path no peer may take, a file that does not
+//read or add. Reads only: the listing is the caller's to keep.
+[[nodiscard]] bool SeedPackageStorage(const std::filesystem::path &Package, nlohmann::ordered_json &Listing,
+                                      std::string *Error = nullptr, SeedReport *R = nullptr);
+//"" when a package folder's storage is what its listing (written by its last publish) says, each file as it was when it was
+//seeded (its stamp kept in CACHE/seedverified.json); else what differs: no listing, a file gone, changed, or new. Stats
+//its files, reads none.
+std::string StorageDrift(const std::filesystem::path &Package);
 //The files SeedNodeContent(Node) tells its Step about, and their bytes on disk (for "n of m").
 struct SeedWorkload { int Files = 0; unsigned long long Bytes = 0; };
 SeedWorkload SeedWork(const nlohmann::ordered_json &Node, const std::filesystem::path &PackageDir);
@@ -308,12 +320,19 @@ struct RemintEntry { std::string Level, Name, Cid; };
 // The share sheet (MetaPackageFormat chapter 15 §15.4): Config["ShareSheet"] = {node CID: "<library>/<package>/<file>"}.
 // A package is its entries; what it uses from another package is read from its nodes, never recorded. Config["Pins"]
 // = {"<library>/<package>": pin folder CID} is the publisher's own (what a pinning service pins), never shared.
-struct SheetEntry { std::string Cid, Lib, Pkg, File; };
+//Size: the node file's size as a snapshot gives it (-1: not given — a node of one block).
+struct SheetEntry { std::string Cid, Lib, Pkg, File; long long Size = -1; };
 //The entries of a sheet ({cid: path}); a path that is not exactly three non-empty segments is skipped.
 std::vector<SheetEntry> SheetEntries(const nlohmann::ordered_json &Sheet);
-//The entries of a peer's snapshot as it travels ({lib: [{cid, pkg, node}]}, node = the file name), and back.
+//The node entries of a peer's snapshot as it travels ({lib: [{cid, pkg, node, size}]}, node = the file name), and back.
 std::vector<SheetEntry> WireEntries(const nlohmann::ordered_json &Libs);
 nlohmann::ordered_json Wire(const std::vector<SheetEntry> &Entries);
+//A package's storage file as a snapshot names it ({cid, pkg, file, size}: file = its path in the package folder, the
+//package's storage listing's entry, storagelisting.h). Size -1: not given.
+struct StorageEntry { std::string Cid, Lib, Pkg, Path; long long Size = -1; };
+std::vector<StorageEntry> WireStorage(const nlohmann::ordered_json &Libs);
+//A snapshot of node entries and storage entries.
+nlohmann::ordered_json Wire(const std::vector<SheetEntry> &Entries, const std::vector<StorageEntry> &Storage);
 //Where a node lives, for naming it to a person: "<library>/<package>/<file>" from our sheet or a peer's, "" if none.
 std::string SheetPath(const nlohmann::ordered_json &GlobalConfigJSON, const std::string &Cid);
 
@@ -326,8 +345,11 @@ std::string SheetPath(const nlohmann::ordered_json &GlobalConfigJSON, const std:
 // What a peer receives for the libraries shared with them, as it travels ({lib: [{cid, pkg, node}]}): every entry of
 // those libraries, and every package a node of theirs contains (Contains(cid): the node's NODE references),
 // transitively, whatever library it is in. A package is shared whole and once.
+//Root (the library root): every taken package's storage, as its listing (<package>/.vgstorage) names it, and each node
+//file's size, come along — what a peer downloads the package by. Without one, node entries alone.
 nlohmann::ordered_json SharedWith(const nlohmann::ordered_json &Sheet, const std::vector<std::string> &SharedLibs,
-                                  const std::function<std::vector<std::string>(const std::string &)> &Contains);
+                                  const std::function<std::vector<std::string>(const std::string &)> &Contains,
+                                  const std::filesystem::path &Root = {});
 //What node Cid contains (its NODE references): from the index, or — a node the sheet names that the working tree has
 //moved on from since (edited, not published yet) — from its published block, held here. Empty for a node neither has.
 std::vector<std::string> NodeContains(const NodeIndex &Idx, const std::string &Cid);
@@ -379,7 +401,8 @@ std::vector<std::string> PublishPackages(nlohmann::ordered_json &Config, const s
 // design). `NickLabel` prefixes the per-library dir names. UNTRUSTED input: every path segment is sanitized, a CID is
 // plain characters, and item counts are bounded. A package installed here is not planned. Pure planning — touches no
 // disk, fetches nothing.
-struct ReceivedFetch { std::string Cid; std::string Dest; };
+//Size: the bound the file is fetched under (the size the snapshot gives; a node of one block: one block's).
+struct ReceivedFetch { std::string Cid; std::string Dest; long long Size = 0; };
 //The folder each of a peer's packages lands in ((library, package) → folder name): its name made safe, or — when names
 //clash without case — every clashing one qualified by its name's hash, whatever order they arrive in.
 std::map<std::pair<std::string, std::string>, std::string> ReceivedFolderNames(const nlohmann::ordered_json &Libs);
@@ -403,8 +426,13 @@ std::string AssignReceivedLabel(nlohmann::ordered_json &Config, const std::strin
 // The nickname the address book has for the peer now ("" if none).
 std::string ReceivedLiveNick(const std::string &PeerID);
 
+//Storage (when given): per planned package folder, its storage listing as the snapshot gives it ({path: [size, cid]},
+//storagelisting.h) — what the landing keeps beside the node files, and a download fetches. A package whose snapshot
+//names a node or a storage file that does not check (no file CID, a size that does not fit it, a path that is no plain
+//path, a storage path a node file has) is left out whole: planned without it, it would read complete.
 std::vector<ReceivedFetch> PlanReceivedFetches(const nlohmann::ordered_json &GlobalConfigJSON,
-                                               const std::string &NickLabel, const nlohmann::ordered_json &Libs);
+                                               const std::string &NickLabel, const nlohmann::ordered_json &Libs,
+                                               std::map<std::filesystem::path, nlohmann::ordered_json> *Storage = nullptr);
 
 
 // ----- versions of an installed package: switching to a peer's version when the user says so -----
@@ -640,6 +668,27 @@ std::vector<std::string> RunnerChainIds(const NodeIndex &Idx, const std::string 
 // whose build cannot be collected is warned about, and the game content still downloads.
 void CollectRunnerChainTargets(const NodeIndex &Idx, const std::string &LaunchNodeId,
                                const nlohmann::ordered_json &GlobalConfigJSON, std::vector<IpfsWrapper::FetchTarget> &Out);
+// Gen 10: every package folder a download reaches — each launchable's content closure with the grafts ticked, every
+// entry's runner chain, the runners asked for: a package is downloaded whole (its folder is the unit seeded), and a
+// node's files may be made by the storage of any package it takes from (spec 27.3).
+std::set<std::filesystem::path> DownloadFolders(const NodeIndex &Idx, const std::vector<std::string> &LaunchIds,
+                                                const std::vector<std::string> &RunnerIds, const GraftChoice &Grafts,
+                                                const nlohmann::ordered_json &GlobalConfigJSON);
+// The storage those folders' RECEIVED listings (storagelisting.h: what a peer listed for a package of theirs) name and
+// they do not hold, as required fetch targets bounded by the size each is listed with, appending to Out (each CID's size
+// told to the node, for a fetch's progress). A package of one's own has no received listing: nothing is fetched into it.
+// A file already at a listed path at another size is never replaced: it is named in *Conflicts. The folders with
+// something to fetch in *Fetching.
+void CollectStorageTargets(const std::set<std::filesystem::path> &Folders, std::vector<IpfsWrapper::FetchTarget> &Out,
+                           std::set<std::filesystem::path> *Fetching = nullptr, std::vector<std::string> *Conflicts = nullptr);
+// After a download, the storage of these folders as it landed: every file a folder's received listing names must be there
+// whole, at its listed size — each of its pieces was checked against its CID by the fetch as it arrived (a block is taken
+// only when it hashes to what the CID's DAG names, and is the size its link says) — and no listed .json may read as a
+// node (one that does is removed). False with *Error naming what did not land.
+// Then, with Idx, the folders' gen 10 nodes are checked for files nothing makes (Validate::Completeness, the CID cache
+// in CacheDir): those are logged, as the seeder's package has them too.
+bool CheckStorage(const std::set<std::filesystem::path> &Folders, const std::filesystem::path &CacheDir,
+                  const NodeIndex *Idx = nullptr, std::string *Error = nullptr);
 // The ONE download: the selected launchables (their content, the grafts ticked, each one's runner chain build) and the
 // runners asked for, fetched in one concurrent batch. Refused first when a closure reaches a package that has not landed,
 // or content names no source; then every received package the closures reach is adopted into the library (in Config,

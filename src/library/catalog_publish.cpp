@@ -14,6 +14,8 @@
 #include "launchresolver.h"
 #include "launchparams.h"
 #include "platform/platform.h"   // FileStamp
+#include "storagelisting.h"      // gen 10: a package's storage as shared
+#include "cidcache.h"            // gen 10: StorageFiles — what a package folder's storage is
 
 #include <QCoreApplication>
 #include <QDir>
@@ -201,12 +203,47 @@ std::optional<Stamps> VerifiedStamps(const std::string &Cid)
     return It->second;
 }
 
+//A file noted under Cid, taken out of every other CID's record: a file is one CID at a time (it was replaced, and found
+//to be another). In Record and in what is found: one map of CID → its files.
+void MoveFileTo(std::map<std::string, Stamps> &Record, const std::string &Cid, const std::string &File, const std::string &Stamp)
+{
+    for (auto It = Record.begin(); It != Record.end();)
+    {
+        if (It->first != Cid) It->second.erase(File);
+        It = It->second.empty() && It->first != Cid ? Record.erase(It) : std::next(It);
+    }
+    Record[Cid][File] = Stamp;
+}
+
+//Merged into what is known of the CID, file by file: one CID is often several files (the same bytes in two packages), and
+//a record replaced whole lost every copy's stamp but the last one noted. A file noted here leaves any other CID's record.
 void NoteVerified(const std::string &Cid, const Stamps &S)
 {
     std::lock_guard<std::mutex> Lk(g_VerifiedMu);
     SyncVerifiedRoot();
-    g_Verified[Cid] = S;
-    g_VerifiedFound[Cid] = S;
+    for (const auto &[F, St] : S) { MoveFileTo(g_Verified, Cid, F, St); MoveFileTo(g_VerifiedFound, Cid, F, St); }
+}
+
+//Every file of Some is in All with the same stamp.
+bool StampsWithin(const Stamps &Some, const Stamps &All)
+{
+    for (const auto &[F, St] : Some) if (const auto It = All.find(F); It == All.end() || It->second != St) return false;
+    return true;
+}
+
+//What the record says each file was found to be: path → (CID, its stamp then). A file noted under two CIDs (it changed,
+//and was found to be another) gives neither: its stamp decides which, and is read again.
+std::map<std::string, std::pair<std::string, std::string>> VerifiedFiles()
+{
+    std::lock_guard<std::mutex> Lk(g_VerifiedMu);
+    SyncVerifiedRoot();
+    std::map<std::string, std::pair<std::string, std::string>> Out;
+    std::set<std::string> Twice;
+    for (const auto &[Cid, S] : g_Verified)
+        for (const auto &[F, St] : S)
+            if (!Out.emplace(F, std::make_pair(Cid, St)).second) Twice.insert(F);
+    for (const std::string &F : Twice) Out.erase(F);
+    return Out;
 }
 
 struct VerifiedPass
@@ -225,15 +262,15 @@ struct VerifiedPass
         const Platform::ScopedFileLock FileLock(VerifiedPath().string() + ".lock");
         if (!FileLock.held()) return;
         std::map<std::string, Stamps> M = ReadVerifiedFile();
-        for (auto &[Cid, S] : g_VerifiedFound) M[Cid] = std::move(S);
+        for (auto &[Cid, S] : g_VerifiedFound) for (auto &[F, St] : S) MoveFileTo(M, Cid, F, St);
         g_VerifiedFound.clear();
-        //A CID one of whose files is gone (its package deleted, the file replaced under another name) goes: the record
-        //was only ever added to.
+        //A file that is gone (its package deleted, the file replaced under another name) goes from the record, and a CID
+        //none of whose files is left with it: the record was only ever added to. The other copies of a CID keep theirs.
         for (auto It = M.begin(); It != M.end();)
         {
-            bool Gone = false;
-            for (const auto &[File, Stamp] : It->second) { (void)Stamp; if (!std::filesystem::exists(File, Ec)) { Gone = true; break; } }
-            It = Gone ? M.erase(It) : std::next(It);
+            for (auto F = It->second.begin(); F != It->second.end();)
+                F = std::filesystem::exists(F->first, Ec) ? std::next(F) : It->second.erase(F);
+            It = It->second.empty() ? M.erase(It) : std::next(It);
         }
         WriteVerifiedFile(M);
         g_Verified = std::move(M);
@@ -290,7 +327,7 @@ bool SeedNodeContent(nlohmann::ordered_json &Node, const std::filesystem::path &
         std::error_code Rc;
         if (!std::filesystem::exists(Local, Rc)) return false;          // CID-only ref, no local bytes to verify
         const Stamps Before = StampsOf(Cid);
-        if (const auto Known = VerifiedStamps(Cid); !Before.empty() && Known && *Known == Before)
+        if (const auto Known = VerifiedStamps(Cid); !Before.empty() && Known && StampsWithin(Before, *Known))
             return false;                                               // read before, its files unchanged since, held whole
         ++R.Read;
         const std::string Verr = IpfsWrapper::VerifyCid(Cid);
@@ -347,6 +384,111 @@ bool SeedNodeContent(nlohmann::ordered_json &Node, const std::filesystem::path &
         ++(F.Cover ? R.Covers : R.Seeded);
     }
     return true;
+}
+
+bool SeedPackageStorage(const std::filesystem::path &Folder, nlohmann::ordered_json &Listing, std::string *Error, SeedReport *R)
+{
+    namespace fs = std::filesystem;
+    const fs::path Package = fs::absolute(Folder).lexically_normal();   // one spelling: its files' stamps are kept by path
+    const auto Fail = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
+    const VerifiedPass Pass;   // what it finds is written when the outermost pass ends
+    Listing = nlohmann::ordered_json::object();
+    //A package a peer listed and not downloaded whole (or one a download is writing into) is not offered: it would be
+    //offered short, its missing files listed as nothing.
+    if (const auto Gap = StorageListing::Missing(Package, StorageListing::ReceivedName); !Gap.empty())
+    {
+        if (R) R->Incomplete = true;
+        return Fail(Package.filename().string() + " is not downloaded whole yet (" + Gap.front().Path + " is not there)");
+    }
+    std::error_code Ec;
+    const std::vector<fs::path> Files = CidCache::StorageFiles(Package, Ec);
+    if (Ec) return Fail("cannot list " + Package.string() + ": " + Ec.message());
+    const auto Known = VerifiedFiles();   // path → what it was found to be, and its stamp then
+    for (const fs::path &F : Files)
+    {
+        const std::string Rel = F.lexically_relative(Package).generic_string();
+        if (F.extension() == ".part")
+            return Fail(Package.filename().string() + "/" + Rel + ": a fetch is writing into the package (or was cut short)");
+        if (const std::string Why = StorageListing::PathRefused(Rel); !Why.empty())
+            return Fail(Package.filename().string() + "/" + Rel + " is a storage file no peer may take: " + Why);
+        const auto Sz = fs::file_size(F, Ec);
+        if (Ec) return Fail("cannot read " + F.string() + ": " + Ec.message());
+        const long long Size = static_cast<long long>(Sz);
+        if (R) ++R->Walked;
+        //What it was found to be, kept unread while the file is as it was then (its stamp: size, times, inode) and the
+        //node holds the CID whole (another copy of the same bytes may be what serves it) — whoever found it (a seed before
+        //the library's lock was taken, a publish before, a seed of another package's copy).
+        const std::string Stamp = Platform::FileStamp(F.string());
+        std::string Cid;
+        if (const auto K = Known.find(F.string()); K != Known.end() && !Stamp.empty() && K->second.second == Stamp
+            && StorageListing::CidRefused(K->second.first, Size).empty() && IpfsWrapper::HeldWhole(K->second.first))
+            Cid = K->second.first;
+        if (Cid.empty())
+        {
+            std::string AErr;
+            Cid = IpfsWrapper::AddNoCopy(F.string(), &AErr);
+            //Held in part only (a reference whose file is gone): the node keeps the reference it has rather than add
+            //this file's, so the old one goes and this file is added again.
+            if (!Cid.empty() && !IpfsWrapper::HeldWhole(Cid)) { IpfsWrapper::DropRef(Cid); Cid = IpfsWrapper::AddNoCopy(F.string(), &AErr); }
+            if (Cid.empty()) return Fail("could not seed " + F.string() + (AErr.empty() ? std::string() : " (" + AErr + ")"));
+            if (!IpfsWrapper::HeldWhole(Cid)) return Fail("could not seed " + F.string() + ": the node does not hold " + Cid + " whole");
+            Stamps Now = StampsOf(Cid);
+            Now[F.string()] = Platform::FileStamp(F.string());
+            NoteVerified(Cid, Now);
+            if (R) { ++R->Seeded; ++R->Read; }
+        }
+        if (const std::string Why = StorageListing::CidRefused(Cid, Size); !Why.empty())
+            return Fail(F.string() + " was seeded as " + Cid + ", which is not its recipe's CID: " + Why);
+        Listing[Rel] = nlohmann::ordered_json::array({ Size, Cid });
+    }
+    return true;
+}
+
+std::string StorageDrift(const std::filesystem::path &Folder)
+{
+    namespace fs = std::filesystem;
+    const fs::path Package = fs::absolute(Folder).lexically_normal();
+    //A peer's package not downloaded whole: told as such (and told otherwise once it is, so a publish refused for it is
+    //tried again).
+    if (const auto Gap = StorageListing::Missing(Package, StorageListing::ReceivedName); !Gap.empty())
+        return "not downloaded whole yet (" + std::to_string(Gap.size()) + " file(s) to fetch)";
+    nlohmann::ordered_json L;
+    std::string Why;
+    if (!StorageListing::Read(Package, L, &Why)) return Why;
+    //Its files as the CID cache walks them (hidden names skipped, linked folders followed once, 31 deep). A .json file is
+    //taken for one of its node files unless the listing names it (a loose one added since is seen at the next publish).
+    std::set<std::string> OnDisk;
+    std::error_code Ec;
+    std::set<fs::path> Seen{ fs::canonical(Package, Ec) };
+    for (fs::recursive_directory_iterator It(Package, fs::directory_options::follow_directory_symlink | fs::directory_options::skip_permission_denied, Ec), End;
+         !Ec && It != End; It.increment(Ec))
+    {
+        std::error_code Fe;
+        const std::string N = It->path().filename().string();
+        if (N.empty() || N[0] == '.') { if (It->is_directory(Fe)) It.disable_recursion_pending(); continue; }
+        if (It->is_directory(Fe))
+        {
+            if (It.depth() >= 31 || !Seen.insert(fs::canonical(It->path(), Fe)).second) It.disable_recursion_pending();
+            continue;
+        }
+        if (!It->is_regular_file(Fe)) continue;
+        const std::string Rel = It->path().lexically_relative(Package).generic_string();
+        if (It->path().extension() == ".json" && !L.contains(Rel)) continue;
+        OnDisk.insert(Rel);
+    }
+    if (Ec) return "cannot list " + Package.string() + ": " + Ec.message();
+    for (const StorageListing::Entry &E : StorageListing::Entries(Package, L))
+    {
+        if (!OnDisk.erase(E.Path)) return E.Path + " is gone";
+        const auto Sz = fs::file_size(E.File, Ec);
+        if (Ec || static_cast<long long>(Sz) != E.Size) return E.Path + " changed";
+        const auto Known = VerifiedStamps(E.Cid);
+        const std::string Stamp = Platform::FileStamp(E.File.string());
+        if (!Known || !Known->count(E.File.string()) || Known->at(E.File.string()) != Stamp || Stamp.empty())
+            return E.Path + " changed since it was seeded";
+    }
+    if (!OnDisk.empty()) return *OnDisk.begin() + " is new";
+    return {};
 }
 
 // Share a local package: seed every node's content (SeedNodeContent), then SAVE the package — a generation-6 re-mint,
@@ -530,7 +672,25 @@ int StampNodeCids(const std::filesystem::path &Root,
 
 std::map<std::string, std::string> SeedTargets(const std::string &Dir, bool CoversOnly)
 {
-    return ManifestTargets(Dir, CoversOnly, true);
+    namespace fs = std::filesystem;
+    std::map<std::string, std::string> Out = ManifestTargets(Dir, CoversOnly, true);
+    if (CoversOnly) return Out;
+    //Gen 10: every package's storage its listings name (what its publish seeded, what a peer listed and a download
+    //fetched), the files that are there. Not in ManifestTargets: what a source's upgrade compares is its nodes' own.
+    std::error_code Ec;
+    for (fs::recursive_directory_iterator It(Dir, fs::directory_options::skip_permission_denied, Ec), End; It != End; It.increment(Ec))
+    {
+        if (Ec) { Ec.clear(); continue; }
+        if (It->is_directory(Ec) && NodeGraph::IsFetchScratchDir(It->path())) { It.disable_recursion_pending(); continue; }
+        const std::string N = It->path().filename().string();
+        if ((N != StorageListing::FileName && N != StorageListing::ReceivedName) || !It->is_regular_file(Ec)) continue;
+        const fs::path Pkg = It->path().parent_path();
+        nlohmann::ordered_json L;
+        if (StorageListing::Read(Pkg, L, nullptr, nullptr, N.c_str()))
+            for (const StorageListing::Entry &E : StorageListing::Entries(Pkg, L))
+                if (NodeGraph::PathWithin(Pkg, E.File) && fs::is_regular_file(E.File, Ec)) Out[E.File.generic_string()] = E.Cid;
+    }
+    return Out;
 }
 
 std::map<std::string, std::string> ManifestTargets(const std::string &Dir, bool CoversOnly, bool ExistingOnly)

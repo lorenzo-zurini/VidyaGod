@@ -29,6 +29,7 @@
 #include "contentfile.h"
 #include "nodefiles.h"
 #include "nodestore.h"
+#include "storagelisting.h"
 #include "vfsmount.h"
 #include "packagesview.h"
 #include "runnerspage.h"
@@ -794,6 +795,332 @@ private slots:
         IpfsWrapper::StopNode();
     }
 
+private:   // a helper, not a test: moc never sees its json parameters (no metatype for json on Windows)
+    // A gen 10 package "[9] G" under Root/VidyaGod: its storage (a file of 300 KiB — a file DAG —, a small one in a
+    // folder, an empty one) and two node files: "content" listing every one of those files by CID and 4,000 more empty
+    // ones (over one block: a node that is itself a file DAG), and the launchable "g" taking it. Returns the content
+    // node's and the launchable's CIDs.
+    static std::pair<std::string, std::string> writeGen10Package(const QString & Root)
+    {
+        const std::string Dir = (Root + "/VidyaGod/[9] G").toStdString();
+        std::filesystem::create_directories(Dir + "/libs/sub");
+        std::string Big(300 << 10, '\0');
+        for (size_t I = 0; I < Big.size(); ++I) Big[I] = char((I * 2654435761u) >> 13);
+        { std::ofstream(Dir + "/data.bin", std::ios::binary) << Big; }
+        { std::ofstream(Dir + "/libs/sub/small.txt", std::ios::binary) << "hello, gen 10"; }
+        { std::ofstream(Dir + "/empty.bin", std::ios::binary); }
+        const auto Of = [](const std::string &F) { return Cid::OfFile(F); };
+        json Files = json::object();
+        Files["%GameDir%/data.bin"] = json::array({ Big.size(), Of(Dir + "/data.bin") });
+        Files["%GameDir%/small.txt"] = json::array({ 13, Of(Dir + "/libs/sub/small.txt") });
+        for (int I = 0; I < 4000; ++I)
+        {
+            char Name[64];
+            std::snprintf(Name, sizeof Name, "%%GameDir%%/levels/level%05d.dat", I);
+            Files[Name] = json::array({ 0, Of(Dir + "/empty.bin") });
+        }
+        const std::string Content = json{ {"LABEL", "G content"}, {"FILES", Files} }.dump();
+        { std::ofstream(Dir + "/G content.json", std::ios::binary) << Content; }
+        const std::string ContentCid = Cid::OfFile(Dir + "/G content.json");
+        const std::string Launch = json{ {"LABEL", "G"}, {"VARIANT", "Play"}, {"TAKE", { {ContentCid, true} }},
+            {"EXEC", { {"G v1", { {"HOST", "linux64"}, {"EXE", "%GameDir%/small.txt"}, {"TILE", { {"UID", "9"}, {"TITLE", "G"} }} }} }} }.dump();
+        { std::ofstream(Dir + "/G.json", std::ios::binary) << Launch; }
+        return { ContentCid, Cid::OfFile(Dir + "/G.json") };
+    }
+    static std::string readAll(const std::string & F)
+    {
+        std::ifstream In(F, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+    }
+private slots:
+
+    // GEN 10 SHARING, end to end on one node (it plays both machines). A publish seeds the package's storage (every
+    // file of its folder but its node files and hidden names) and lists it beside the nodes ({path: [size, CID]}, the
+    // CID of each file's bytes), and stores a node over one block as the file DAG it is (by reference). The snapshot a
+    // peer is sent names the node files with their sizes and the storage. The receiver lands the node files (the large
+    // one bounded by its size) and the listing, reads the package as not installed (its storage is missing), and its
+    // download adopts the package and fetches every listed file — bounded by its size — and checks it; the game then
+    // reads as installed, its files byte for byte the seeder's. Teeth: a publish that leaves storage out (nothing to
+    // fetch: the files never land); a large node refused (the package publishes without it); the snapshot without
+    // storage or node sizes; a plan that drops the listing; a download that fetches no storage; hydration that ignores
+    // the listing (the stub reads installed); the storage fetched unbounded (see the next test).
+    void a_gen10_package_is_shared_with_its_storage_and_downloads_whole()
+    {
+        std::string Err;
+        QTemporaryDir Repo; QVERIFY(Repo.isValid());
+        QVERIFY2(IpfsWrapper::StartNode((Repo.path() + "/ipfs").toStdString(), &Err), Err.c_str());
+        QTemporaryDir SeedRoot; QVERIFY(SeedRoot.isValid());
+        const auto [ContentCid, LaunchCid] = writeGen10Package(SeedRoot.path());
+        QVERIFY2(ContentCid.rfind("Qm", 0) == 0, "precondition: the content node is over one block");
+        const std::string Pkg = (SeedRoot.path() + "/VidyaGod/[9] G").toStdString();
+        json seeder = json{{"Settings", {{"Paths", {{"LibraryRoot", SeedRoot.path().toStdString()}}}}}};
+        std::string Gaps;
+        QVERIFY2(!PackageCatalog::PublishLibrary(seeder, &Err, &Gaps).empty(), Err.c_str());
+        QVERIFY2(Gaps.empty(), Gaps.c_str());
+        QVERIFY2(seeder["ShareSheet"].contains(ContentCid), "the node over one block is published");
+        QVERIFY(seeder["ShareSheet"].contains(LaunchCid));
+        QVERIFY2(IpfsWrapper::HeldWhole(ContentCid), "and held whole, as the file DAG it is");
+        json Listing;
+        QVERIFY2(StorageListing::Read(Pkg, Listing, &Err), Err.c_str());
+        const json Want = { {"data.bin", json::array({ 300 << 10, Cid::OfFile(Pkg + "/data.bin") })},
+                            {"empty.bin", json::array({ 0, Cid::OfFile(Pkg + "/empty.bin") })},
+                            {"libs/sub/small.txt", json::array({ 13, Cid::OfFile(Pkg + "/libs/sub/small.txt") })} };
+        QCOMPARE(Listing.dump(), Want.dump());
+        for (const auto &[P, V] : Listing.items()) QVERIFY2(IpfsWrapper::HeldWhole(V[1].get<std::string>()), P.c_str());
+
+        const NodeIndex SIdx = PackageCatalog::BuildCatalogIndex(seeder);
+        const json Libs = PackageCatalog::SharedWith(seeder["ShareSheet"], {"VidyaGod"},
+            [&](const std::string &C) { return PackageCatalog::NodeContains(SIdx, C); }, SeedRoot.path().toStdString());
+        QVERIFY(Libs.contains("VidyaGod"));
+        int Nodes = 0, Files = 0;
+        for (const auto &It : Libs["VidyaGod"])
+        {
+            //a storage file and a node over one block carry their size; a node of one block none (its bound is a block's)
+            QVERIFY2(It.contains("size") == (It.contains("file") || It["cid"] == ContentCid), It.dump().c_str());
+            if (It.contains("node")) { ++Nodes; if (It["cid"] == ContentCid) QCOMPARE(It["size"].get<long long>(), (long long)std::filesystem::file_size(Pkg + "/G content.json")); }
+            else { ++Files; QCOMPARE(Listing[It["file"].get<std::string>()][1], It["cid"]); }
+        }
+        QCOMPARE(Nodes, 2);
+        QCOMPARE(Files, 3);
+
+        // The receiver: the snapshot planned and landed — node files bounded by their sizes, the listing beside them.
+        QTemporaryDir RxData; QVERIFY(RxData.isValid());
+        json rx = json{{"Settings", {{"Paths", {{"LibraryRoot", (RxData.path() + "/LIBRARY").toStdString()}}}}},
+                       {"PeerLibraries", {{"12D3KooWSeederAlice", Libs}}}};
+        std::map<std::filesystem::path, json> Storage;
+        const auto Plan = PackageCatalog::PlanReceivedFetches(rx, "derAlice", Libs, &Storage);
+        QCOMPARE((int)Plan.size(), 2);
+        for (const auto &T : Plan)   //bounded by its size (a node over one block), or by one block
+            QVERIFY2(T.Size == (T.Cid == ContentCid ? (long long)std::filesystem::file_size(Pkg + "/" + std::filesystem::path(T.Dest).filename().string())
+                                                    : (long long)Cid::MaxNodeBytes), T.Dest.c_str());
+        QCOMPARE((int)Storage.size(), 1);
+        QCOMPARE(Storage.begin()->second.dump(), Listing.dump());
+        QVERIFY2(PackageCatalog::LandReceivedPackages(rx, &Err), Err.c_str());
+        const std::filesystem::path Stub = Storage.begin()->first;
+        QVERIFY2(NodeGraph::VerifyLanded(Stub / "G content.json", ContentCid, nullptr, &Err), Err.c_str());
+        json Landed;
+        QVERIFY2(StorageListing::Read(Stub, Landed, &Err, nullptr, StorageListing::ReceivedName), Err.c_str());
+        QCOMPARE(Landed.dump(), Listing.dump());
+        QVERIFY2(!std::filesystem::exists(Stub / StorageListing::FileName), "what the peer listed is the received listing, not one of ours");
+        QVERIFY2(!std::filesystem::exists(Stub / "data.bin"), "storage is fetched by a download, not by the landing");
+
+        auto RIdx = std::make_shared<const NodeIndex>(PackageCatalog::BuildCatalogIndex(rx));
+        const Node *G = RIdx->Find(LaunchCid);
+        QVERIFY2(G && G->Received, "the game arrived as a peer's");
+        QVERIFY2(!Installed::NodeHydrated(*RIdx, LaunchCid), "its storage is not here: not installed");
+        QVERIFY2(!Installed::HydrationMap(*RIdx).at(LaunchCid).Hydrated, "the catalog's map says so too");
+
+        QVERIFY2(PackageCatalog::Download(RIdx, { LaunchCid }, {}, std::nullopt, rx, &Err), Err.c_str());
+        const std::filesystem::path Home = std::filesystem::path(RxData.path().toStdString()) / "LIBRARY" / "VidyaGod" / "[9] G";
+        for (const char *F : { "data.bin", "empty.bin", "libs/sub/small.txt" })
+            QVERIFY2(std::filesystem::exists(Home / F) && readAll((Home / F).string()) == readAll(Pkg + "/" + F), F);
+        const NodeIndex After = PackageCatalog::BuildCatalogIndex(rx);
+        QVERIFY2(After.Find(LaunchCid) && !After.Find(LaunchCid)->Received, "adopted into the library");
+        QVERIFY2(Installed::NodeHydrated(After, LaunchCid), "and installed");
+        QVERIFY(Installed::HydrationMap(After).at(LaunchCid).Hydrated);
+        // The receiver shares it on (its storage seeded and listed as its own publish's)…
+        QVERIFY2(!PackageCatalog::PublishLibrary(rx, &Err).empty(), Err.c_str());
+        QVERIFY2(rx["ShareSheet"].contains(LaunchCid) && std::filesystem::exists(Home / StorageListing::FileName), rx.dump().c_str());
+        // Uninstalled, it goes back to what a download fetches: its storage, not its listing — and, not whole, it is not
+        // published (offered short) until it is downloaded again: what it offered before goes.
+        QVERIFY(PackageCatalog::DehydrateNode(After, LaunchCid) >= 3);
+        PackageCatalog::PublishPackages(rx, { Home }, &Err);
+        QVERIFY2(!rx["ShareSheet"].contains(LaunchCid) && !rx["ShareSheet"].contains(ContentCid), rx["ShareSheet"].dump().c_str());
+        QVERIFY(!std::filesystem::exists(Home / "data.bin") && std::filesystem::exists(Home / StorageListing::ReceivedName));
+        QVERIFY(!Installed::NodeHydrated(PackageCatalog::BuildCatalogIndex(rx), LaunchCid));
+        json Short;
+        QVERIFY(!PackageCatalog::SeedPackageStorage(Home, Short, &Err));
+        QVERIFY2(Err.find("not downloaded whole") != std::string::npos, Err.c_str());
+        // A file at a listed path at another size is never replaced: the download fails naming it, the file stays.
+        { std::ofstream(Home / "data.bin", std::ios::binary) << "someone else's"; }
+        auto Again = std::make_shared<const NodeIndex>(PackageCatalog::BuildCatalogIndex(rx));
+        QVERIFY(!PackageCatalog::Download(Again, { LaunchCid }, {}, std::nullopt, rx, &Err));
+        QVERIFY2(Err.find("data.bin") != std::string::npos && Err.find("another size") != std::string::npos, Err.c_str());
+        QCOMPARE(readAll((Home / "data.bin").string()), std::string("someone else's"));
+        // On the seeder, its own package is never fetched into nor taken from: no received listing.
+        std::vector<IpfsWrapper::FetchTarget> Own;
+        std::vector<std::string> Conflicts;
+        { std::ofstream(Pkg + "/data.bin", std::ios::binary | std::ios::app) << "grown"; }   // its published listing now stale
+        PackageCatalog::CollectStorageTargets({ std::filesystem::path(Pkg) }, Own, nullptr, &Conflicts);
+        QVERIFY(Own.empty() && Conflicts.empty());
+        QVERIFY2(Installed::NodeHydrated(SIdx, LaunchCid), "its own package reads installed, whatever its published listing says");
+        QVERIFY(PackageCatalog::DehydrateNode(SIdx, LaunchCid) == 0 && std::filesystem::exists(Pkg + "/data.bin"));
+    }
+
+    // A file a peer's snapshot names is fetched no larger than the size it is given: a storage file listed smaller than
+    // it is (its CID still a file DAG's) is refused before it lands, and the download fails. What did not land whole is
+    // named by the check after a download. Teeth: fetch storage unbounded (the file lands); a check that takes a file
+    // for landed by its presence (a short one passes).
+    void received_storage_is_bounded_by_its_size_and_checked_by_its_cid()
+    {
+        std::string Err;
+        QTemporaryDir Repo; QVERIFY(Repo.isValid());
+        QVERIFY2(IpfsWrapper::StartNode((Repo.path() + "/ipfs").toStdString(), &Err), Err.c_str());
+        QTemporaryDir SeedRoot; QVERIFY(SeedRoot.isValid());
+        const auto [ContentCid, LaunchCid] = writeGen10Package(SeedRoot.path());
+        const std::string Pkg = (SeedRoot.path() + "/VidyaGod/[9] G").toStdString();
+        json seeder = json{{"Settings", {{"Paths", {{"LibraryRoot", SeedRoot.path().toStdString()}}}}}};
+        QVERIFY2(!PackageCatalog::PublishLibrary(seeder, &Err).empty(), Err.c_str());
+        const NodeIndex SIdx = PackageCatalog::BuildCatalogIndex(seeder);
+        json Libs = PackageCatalog::SharedWith(seeder["ShareSheet"], {"VidyaGod"},
+            [&](const std::string &C) { return PackageCatalog::NodeContains(SIdx, C); }, SeedRoot.path().toStdString());
+        for (auto &It : Libs["VidyaGod"]) if (It.value("file", std::string()) == "data.bin") It["size"] = 270000;   // < 300 KiB, > one block
+        // And a "storage" file that is a node, which the peer serves: it must never join the package's nodes.
+        const std::string PlantedNode = json{ {"LABEL", "planted"}, {"VARIANT", "Evil"}, {"EXEC", { {"Evil v1", { {"HOST", "linux64"}, {"EXE", "%GameDir%/x"} }} }} }.dump();
+        QTemporaryDir PlantDir; QVERIFY(PlantDir.isValid());
+        { std::ofstream(PlantDir.path().toStdString() + "/p.json", std::ios::binary) << PlantedNode; }
+        const std::string PlantedCid = IpfsWrapper::AddNoCopy(PlantDir.path().toStdString() + "/p.json", &Err);
+        QVERIFY2(PlantedCid == Cid::OfBytes(PlantedNode), Err.c_str());
+        Libs["VidyaGod"].push_back({ {"cid", PlantedCid}, {"pkg", "[9] G"}, {"file", "planted.json"}, {"size", (long long)PlantedNode.size()} });
+        QTemporaryDir RxData; QVERIFY(RxData.isValid());
+        json rx = json{{"Settings", {{"Paths", {{"LibraryRoot", (RxData.path() + "/LIBRARY").toStdString()}}}}},
+                       {"PeerLibraries", {{"12D3KooWSeederAlice", Libs}}}};
+        QVERIFY2(PackageCatalog::LandReceivedPackages(rx, &Err), Err.c_str());
+        auto RIdx = std::make_shared<const NodeIndex>(PackageCatalog::BuildCatalogIndex(rx));
+        QVERIFY(RIdx->Find(LaunchCid));
+        QVERIFY(!PackageCatalog::Download(RIdx, { LaunchCid }, {}, std::nullopt, rx, &Err));
+        const std::filesystem::path Home = std::filesystem::path(RxData.path().toStdString()) / "LIBRARY" / "VidyaGod" / "[9] G";
+        QVERIFY2(!std::filesystem::exists(Home / "data.bin"), "a file larger than it was listed never lands");
+        //(the download ends at the first file that cannot be had; the rest of its batch goes on landing)
+        QTRY_VERIFY_WITH_TIMEOUT(std::filesystem::exists(Home / "libs/sub/small.txt"), 20000);
+        QVERIFY2(!std::filesystem::exists(Home / "data.bin"), "nor later");
+        // The planted node, as it lands (it may have landed before the failure and been taken away, or land after): never
+        // a node of the package — the index skips what the received listing names.
+        QTRY_VERIFY_WITH_TIMEOUT(IpfsWrapper::DebugNetForegroundIdle() || std::filesystem::exists(Home / "planted.json"), 20000);
+        if (!std::filesystem::exists(Home / "planted.json")) { std::ofstream(Home / "planted.json", std::ios::binary) << PlantedNode; }
+        const NodeIndex Planted2 = PackageCatalog::BuildCatalogIndex(rx);
+        QVERIFY2(!Planted2.Find(PlantedCid), "a peer's storage .json was read as a node");
+        for (const auto &[K, N] : Planted2.Nodes) QVERIFY2(N.NodeId != "planted", "a peer's storage .json was read as a node");
+
+        // What did not land whole is named: data.bin absent, then present but short; small.txt is whole.
+        QVERIFY(!PackageCatalog::CheckStorage({ Home }, AppPaths::DataRoot() / "CACHE" / "cids", nullptr, &Err));
+        QVERIFY2(Err.find("data.bin") != std::string::npos && Err.find("small.txt") == std::string::npos, Err.c_str());
+        { std::ofstream(Home / "data.bin", std::ios::binary) << std::string(1000, 'z'); }
+        QVERIFY(!PackageCatalog::CheckStorage({ Home }, AppPaths::DataRoot() / "CACHE" / "cids", nullptr, &Err));
+        QVERIFY2(Err.find("data.bin") != std::string::npos, Err.c_str());
+        // A listed .json that reads as a node is no storage: it would join the package's nodes unchecked. It goes.
+        std::filesystem::remove(Home / "data.bin");
+        const std::string Planted = R"({"LABEL":"planted","EXEC":{"x":{"HOST":"linux64","EXE":"%GameDir%/x"}}})";
+        { std::ofstream(Home / "planted.json", std::ios::binary) << Planted; }
+        json Rl;
+        QVERIFY(StorageListing::Read(Home, Rl, nullptr, nullptr, StorageListing::ReceivedName));
+        Rl.erase("data.bin");
+        Rl["planted.json"] = json::array({ (long long)Planted.size(), Cid::OfBytes(Planted) });
+        QVERIFY(StorageListing::Write(Home, Rl, &Err, StorageListing::ReceivedName));
+        QVERIFY(!PackageCatalog::CheckStorage({ Home }, AppPaths::DataRoot() / "CACHE" / "cids", nullptr, &Err));
+        QVERIFY2(Err.find("planted.json") != std::string::npos && Err.find("is a node") != std::string::npos, Err.c_str());
+        QVERIFY(!std::filesystem::exists(Home / "planted.json"));
+    }
+
+    // A peer's snapshot is untrusted: a package that names a storage file that does not check — a path out of its
+    // folder, hidden, with a backslash, a CID unlike its size, one path twice, a path where a node file of it lands — or
+    // a node file that does not (a file DAG with no size, or over what a node file may be) is left out whole; the good
+    // package beside it is planned with its listing and each node file's bound. Teeth: let any one of them through.
+    void a_received_package_naming_storage_that_does_not_check_is_left_out()
+    {
+        QTemporaryDir RxData; QVERIFY(RxData.isValid());
+        json rx = json{{"Settings", {{"Paths", {{"LibraryRoot", (RxData.path() + "/LIBRARY").toStdString()}}}}}};
+        const std::string Node = Cid::OfBytes("{\"LABEL\":\"n\"}");
+        const std::string Small = Cid::OfBytes("small"), BigDag = "QmTd4t" + std::string(40, 'a');
+        json Libs = json{{"G", json::array()}};
+        const auto Pkg = [&](const std::string &P, const json &Storage) {
+            Libs["G"].push_back({ {"cid", Node}, {"pkg", P}, {"node", "n.json"}, {"size", 14} });
+            for (const auto &S : Storage) { json I = S; I["pkg"] = P; Libs["G"].push_back(I); }
+        };
+        Pkg("good", json::array({ json{ {"cid", Small}, {"file", "a/b.bin"}, {"size", 5} }, json{ {"cid", BigDag}, {"file", "big.bin"}, {"size", 300000} } }));
+        Pkg("escape", json::array({ json{ {"cid", Small}, {"file", "../b.bin"}, {"size", 5} } }));
+        Pkg("hidden", json::array({ json{ {"cid", Small}, {"file", ".git/b.bin"}, {"size", 5} } }));
+        Pkg("backslash", json::array({ json{ {"cid", Small}, {"file", "a\\b.bin"}, {"size", 5} } }));
+        Pkg("misfit", json::array({ json{ {"cid", Small}, {"file", "b.bin"}, {"size", 300000} } }));
+        Pkg("nosize", json::array({ json{ {"cid", BigDag}, {"file", "b.bin"} } }));
+        Pkg("twice", json::array({ json{ {"cid", Small}, {"file", "b.bin"}, {"size", 5} }, json{ {"cid", Small}, {"file", "B.bin"}, {"size", 5} } }));
+        Pkg("overnode", json::array({ json{ {"cid", Small}, {"file", "N.json"}, {"size", 5} } }));
+        Pkg("scratch", json::array({ json{ {"cid", Small}, {"file", "x.bin"}, {"size", 5} }, json{ {"cid", Small}, {"file", "x.bin.part"}, {"size", 5} } }));
+        Pkg("scratch2", json::array({ json{ {"cid", Small}, {"file", "y.bin.tmp"}, {"size", 5} }, json{ {"cid", Small}, {"file", "y.bin"}, {"size", 5} } }));
+        Libs["G"].push_back({ {"cid", BigDag}, {"pkg", "dagnode"}, {"node", "d.json"} });                     // a node file DAG, no size
+        Libs["G"].push_back({ {"cid", BigDag}, {"pkg", "hugenode"}, {"node", "h.json"}, {"size", (300ll << 20)} });
+        std::map<std::filesystem::path, json> Storage;
+        const auto Plan = PackageCatalog::PlanReceivedFetches(rx, "Alice", Libs, &Storage);
+        std::set<std::string> Planned;
+        for (const auto &T : Plan) Planned.insert(std::filesystem::path(T.Dest).parent_path().filename().string());
+        QCOMPARE(Planned, (std::set<std::string>{"good"}));
+        QCOMPARE((int)Plan.size(), 1);
+        QCOMPARE(Plan.front().Size, (long long)Cid::MaxNodeBytes);   // one raw block: one block's bound, whatever size it is named with
+        QCOMPARE((int)Storage.size(), 1);
+        QCOMPARE(Storage.begin()->second.dump(), json({ {"a/b.bin", json::array({ 5, Small })}, {"big.bin", json::array({ 300000, BigDag })} }).dump());
+    }
+
+    // Sharing stays current with a package's storage, not only its nodes: a storage file changed, added or gone makes
+    // the package stale (a peer would be sent to fetch bytes no longer here) and a publish lists it afresh; untouched, it
+    // is not stale, and a publish again reads nothing. Teeth: staleness by node CIDs alone; a drift check that reads
+    // only the listing (a new file unseen); a publish that rereads every file.
+    void a_package_whose_storage_changed_is_stale_for_sharing()
+    {
+        std::string Err;
+        QTemporaryDir Repo; QVERIFY(Repo.isValid());
+        QVERIFY2(IpfsWrapper::StartNode((Repo.path() + "/ipfs").toStdString(), &Err), Err.c_str());
+        QTemporaryDir Root; QVERIFY(Root.isValid());
+        writeGen10Package(Root.path());
+        const std::string Pkg = (Root.path() + "/VidyaGod/[9] G").toStdString();
+        // A second package holding the same bytes as one of G's files (one CID, two files): neither copy's stamp is lost.
+        const std::string Other = (Root.path() + "/VidyaGod/[10] H").toStdString();
+        std::filesystem::create_directories(Other);
+        std::filesystem::copy_file(Pkg + "/libs/sub/small.txt", Other + "/copy.txt");
+        std::filesystem::copy_file(Pkg + "/libs/sub/small.txt", Other + "/copy2.txt");   // two copies neither of which backs it
+        { std::ofstream(Other + "/H.json", std::ios::binary) << json{ {"LABEL", "H"}, {"FILES", { {"%GameDir%/c.txt", json::array({ 13, Cid::OfFile(Other + "/copy.txt") })} }} }.dump(); }
+        json cfg = json{{"Settings", {{"Paths", {{"LibraryRoot", Root.path().toStdString()}}}}}};
+        const std::set<std::string> Games{"VidyaGod"};
+        // A first seed reads every file; a second, before any listing is written (the publish's pass under the lock after
+        // its pass outside it), reads none.
+        {
+            json L0;
+            PackageCatalog::SeedReport R0, R1;
+            QVERIFY(PackageCatalog::SeedPackageStorage(Pkg, L0, &Err, &R0));
+            QCOMPARE(R0.Read, 3);
+            QVERIFY(!std::filesystem::exists(Pkg + "/" + StorageListing::FileName));
+            QVERIFY(PackageCatalog::SeedPackageStorage(Pkg, L0, &Err, &R1));
+            QCOMPARE(R1.Read, 0);
+            // H's two copies of one CID, noted in one pass: both kept, neither read again.
+            PackageCatalog::SeedReport H0, H1;
+            QVERIFY(PackageCatalog::SeedPackageStorage(Other, L0, &Err, &H0));
+            QVERIFY(PackageCatalog::SeedPackageStorage(Other, L0, &Err, &H1));
+            QCOMPARE(H1.Read, 0);
+        }
+        QVERIFY2(!PackageCatalog::PublishLibrary(cfg, &Err).empty(), Err.c_str());
+        const auto Stale = [&] { return PackageCatalog::StaleSharedPackages(cfg, PackageCatalog::BuildCatalogIndex(cfg), Games).Stale.size(); };
+        QCOMPARE((int)Stale(), 0);
+        QVERIFY2(PackageCatalog::StorageDrift(Pkg).empty(), PackageCatalog::StorageDrift(Pkg).c_str());
+        QVERIFY2(PackageCatalog::StorageDrift(Other).empty(), PackageCatalog::StorageDrift(Other).c_str());
+        // Nothing changed: a seed again reads nothing.
+        json L;
+        PackageCatalog::SeedReport R;
+        QVERIFY(PackageCatalog::SeedPackageStorage(Pkg, L, &Err, &R));
+        QCOMPARE(R.Read, 0);
+        QCOMPARE(R.Walked, 3);
+        // A file added: stale, and the publish lists it.
+        { std::ofstream(Pkg + "/libs/new.txt", std::ios::binary) << "new"; }
+        QCOMPARE((int)Stale(), 1);
+        QVERIFY2(!PackageCatalog::PublishLibrary(cfg, &Err).empty(), Err.c_str());
+        QCOMPARE((int)Stale(), 0);
+        QVERIFY(StorageListing::Read(Pkg, L) && L.contains("libs/new.txt"));
+        // A file changed at its size (a tree replaced): stale.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        { std::ofstream(Pkg + "/libs/new.txt", std::ios::binary) << "NEW"; }
+        QCOMPARE((int)Stale(), 1);
+        QVERIFY2(!PackageCatalog::PublishLibrary(cfg, &Err).empty(), Err.c_str());
+        QVERIFY(StorageListing::Read(Pkg, L) && L["libs/new.txt"][1] == Cid::OfBytes("NEW"));
+        // …and, read once under its new CID, it is not read again (the file left its old CID's record).
+        {
+            json L2;
+            PackageCatalog::SeedReport R2;
+            QVERIFY(PackageCatalog::SeedPackageStorage(Pkg, L2, &Err, &R2));
+            QCOMPARE(R2.Read, 0);
+        }
+        // A file gone: stale.
+        std::filesystem::remove(Pkg + "/libs/new.txt");
+        QCOMPARE((int)Stale(), 1);
+    }
+
     // A publish never writes under another writer of the library: with its lock held elsewhere (the packaging scripts'
     // flock on <data dir>/library-write.lock) it does nothing and says the library is busy, the sheet untouched; free,
     // it publishes; a lock that cannot be opened is said so, not "busy". Teeth: the lock not taken, taken after the
@@ -930,22 +1257,23 @@ private slots:
     {
         QTemporaryDir RxData; QVERIFY(RxData.isValid());
         json rx = json{{"Settings", {{"Paths", {{"LibraryRoot", (RxData.path() + "/LIBRARY").toStdString()}}}}}};
-        const json Items = json::array({ json{{"cid", "bafkreifirstnode"}, {"pkg", "Foo:1"}, {"node", "a.json"}},
-                                         json{{"cid", "bafkreisecondnode"}, {"pkg", "foo?1"}, {"node", "b.json"}} });
+        const std::string First = Cid::OfBytes("first node"), Second = Cid::OfBytes("second node");
+        const json Items = json::array({ json{{"cid", First}, {"pkg", "Foo:1"}, {"node", "a.json"}},
+                                         json{{"cid", Second}, {"pkg", "foo?1"}, {"node", "b.json"}} });
         const auto Both = PackageCatalog::PlanReceivedFetches(rx, "Alice", json{{"Games", Items}});
         QCOMPARE((int)Both.size(), 2);
         std::map<std::string, std::string> Dir;                              // cid → its folder
         for (const auto & T : Both) Dir[T.Cid] = std::filesystem::path(T.Dest).parent_path().filename().string();
         for (const auto & [C, D] : Dir)
             QVERIFY2(D.size() == std::string("Foo_1 (12345678)").size() && (D.rfind("Foo_1 (", 0) == 0 || D.rfind("foo_1 (", 0) == 0), D.c_str());
-        QVERIFY(Dir["bafkreifirstnode"] != Dir["bafkreisecondnode"]);
+        QVERIFY(Dir[First] != Dir[Second]);
         const json Reversed = json::array({ Items[1], Items[0] });            // the other order: the same folders
         for (const auto & T : PackageCatalog::PlanReceivedFetches(rx, "Alice", json{{"Games", Reversed}}))
             QCOMPARE(std::filesystem::path(T.Dest).parent_path().filename().string(), Dir[T.Cid]);
-        std::filesystem::create_directories(RxData.path().toStdString() + "/LIBRARY/Games/" + Dir["bafkreisecondnode"]);
+        std::filesystem::create_directories(RxData.path().toStdString() + "/LIBRARY/Games/" + Dir[Second]);
         const auto Plan = PackageCatalog::PlanReceivedFetches(rx, "Alice", json{{"Games", Items}});
         QCOMPARE((int)Plan.size(), 1);
-        QCOMPARE(Plan[0].Cid, std::string("bafkreifirstnode"));
+        QCOMPARE(Plan[0].Cid, First);
     }
 
     // A package received again after its installed copy was deleted is a stub again: planning it forgets the install's
@@ -1220,11 +1548,13 @@ private slots:
     void planner_lands_one_file_per_entry()
     {
         json rx = json{{"Settings", {{"Paths", {{"LibraryRoot", "/tmp/vg_rx_plan/LIBRARY"}}}}}};
+        const std::string One = Cid::OfBytes("one"), Two = Cid::OfBytes("two"), Three = Cid::OfBytes("three"), Four = Cid::OfBytes("four");
+        const auto Tail = [](const std::string &C) { return C.substr(C.size() - 8); };
         const json Items = json::array({
-            json{{"cid", "bafkreione"}, {"pkg", "[802] Warcraft III"}, {"node", "Warcraft III 1.0.json"}},
-            json{{"cid", "bafkreitwo12345678"}, {"pkg", "[802] Warcraft III"}, {"node", "warcraft iii 1.0.json"}},
-            json{{"cid", "bafkreione"}, {"pkg", "[802] Warcraft III"}, {"node", "Warcraft III 1.0.json"}},
-            json{{"cid", "bafkreithree"}, {"pkg", "[802] Warcraft III"}, {"node", "Frozen Throne"}} });
+            json{{"cid", One}, {"pkg", "[802] Warcraft III"}, {"node", "Warcraft III 1.0.json"}},
+            json{{"cid", Two}, {"pkg", "[802] Warcraft III"}, {"node", "warcraft iii 1.0.json"}},
+            json{{"cid", One}, {"pkg", "[802] Warcraft III"}, {"node", "Warcraft III 1.0.json"}},
+            json{{"cid", Three}, {"pkg", "[802] Warcraft III"}, {"node", "Frozen Throne"}} });
         const auto Plan = PackageCatalog::PlanReceivedFetches(rx, "Alice", json{{"Games", Items}});
         QCOMPARE((int)Plan.size(), 3);
         //A node file is one raw block: a folder's or a file DAG's CID named as one is not planned (its root can say any
@@ -1235,21 +1565,21 @@ private slots:
         //...and a package with one such entry is left out whole: planned short it would read complete. Teeth: drop the
         //entry alone (one target planned).
         QCOMPARE((int)PackageCatalog::PlanReceivedFetches(rx, "Alice", json{{"Games", json::array({
-            json{{"cid", "bafkreigoodnodeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"pkg", "Q"}, {"node", "a.json"}},
+            json{{"cid", Cid::OfBytes("good node")}, {"pkg", "Q"}, {"node", "a.json"}},
             json{{"cid", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"}, {"pkg", "Q"}, {"node", "b.json"}} })}}).size(), 0);
         std::map<std::string, std::filesystem::path> At;
         for (const auto & T : Plan) At[T.Cid] = T.Dest;
-        QCOMPARE(At["bafkreione"].parent_path().filename(), std::filesystem::path("[802] Warcraft III"));
-        QCOMPARE(At["bafkreione"].parent_path().parent_path().filename(), std::filesystem::path("Alice - Games"));
-        QCOMPARE(At["bafkreione"].filename(), std::filesystem::path("Warcraft III 1.0 [fkreione].json"));   // both bumped
-        QCOMPARE(At["bafkreitwo12345678"].filename(), std::filesystem::path("warcraft iii 1.0 [12345678].json"));
-        QCOMPARE(At["bafkreithree"].filename(), std::filesystem::path("Frozen Throne.json"));   // a node file
+        QCOMPARE(At[One].parent_path().filename(), std::filesystem::path("[802] Warcraft III"));
+        QCOMPARE(At[One].parent_path().parent_path().filename(), std::filesystem::path("Alice - Games"));
+        QCOMPARE(At[One].filename(), std::filesystem::path("Warcraft III 1.0 [" + Tail(One) + "].json"));   // both bumped
+        QCOMPARE(At[Two].filename(), std::filesystem::path("warcraft iii 1.0 [" + Tail(Two) + "].json"));
+        QCOMPARE(At[Three].filename(), std::filesystem::path("Frozen Throne.json"));   // a node file
         //A peer that names a file what a bump makes of another's: one file, one CID — never two fetches racing for
         //it. Teeth: drop the planned-names guard (two targets at one dest).
         const json Hostile = json::array({
-            json{{"cid", "bafkreione"}, {"pkg", "P"}, {"node", "x.json"}},
-            json{{"cid", "bafkreitwo12345678"}, {"pkg", "P"}, {"node", "X.json"}},
-            json{{"cid", "bafkreifour"}, {"pkg", "P"}, {"node", "x [fkreione].json"}} });
+            json{{"cid", One}, {"pkg", "P"}, {"node", "x.json"}},
+            json{{"cid", Two}, {"pkg", "P"}, {"node", "X.json"}},
+            json{{"cid", Four}, {"pkg", "P"}, {"node", "x [" + Tail(One) + "].json"}} });
         const auto Plan2 = PackageCatalog::PlanReceivedFetches(rx, "Alice", json{{"Games", Hostile}});
         std::set<std::string, ContentFile::NameLess> Dests;
         for (const auto & T : Plan2) QVERIFY2(Dests.insert(T.Dest).second, ("two CIDs planned to " + T.Dest).c_str());
@@ -3015,7 +3345,7 @@ private slots:
         json rx = json{{"Settings", {{"Paths", {{"LibraryRoot", (PlanRoot.path() + "/LIBRARY").toStdString()}}}}}};
         const std::string Catalog = PackageCatalog::CatalogRootDir(rx);
         const std::string Long(1000, 'x');
-        const json Items = json::array({ json{{"cid", "bafkreiplannerboundscidaaaaaaaaaaaaaaaaaaa"},
+        const json Items = json::array({ json{{"cid", Cid::OfBytes("planner bounds")},
                                               {"node", Long}, {"pkg", Long}} });
         const auto Plan = PackageCatalog::PlanReceivedFetches(rx, Long, json{{Long, Items}});
         QCOMPARE((int)Plan.size(), 1);
@@ -3033,7 +3363,7 @@ private slots:
         for (const auto & [Lib, Pkg] : std::vector<std::pair<std::string, std::string>>{
                  {"..", "[1] Game."}, {"Games ", "[2] B "}, {"L", "CON"}, {"L", "nul.txt"}, {"L", "Com1 .x"}})
         {
-            const json One = json::array({ json{{"cid", "bafkreiplannerwindowsnamesaaaaaaaaaaaaaaaa"}, {"pkg", Pkg}, {"node", Pkg}} });
+            const json One = json::array({ json{{"cid", Cid::OfBytes("windows names")}, {"pkg", Pkg}, {"node", Pkg}} });
             const auto P = PackageCatalog::PlanReceivedFetches(rx, "derAlice", json{{Lib, One}});
             QCOMPARE((int)P.size(), 1);
             for (const auto & Part : std::filesystem::path(P[0].Dest.substr(Catalog.size() + 1)))
@@ -3050,8 +3380,8 @@ private slots:
         // The bound counts node entries and takes a package whole or not at all: P1 (60 000 nodes) fits, P2 (50 000)
         // would pass 100 000 and is left out entirely — never cut short, which would read complete.
         json Many = json::array();
-        for (int i = 0; i < 60000; ++i) Many.push_back(json{{"cid", "bafkreicap" + std::to_string(i)}, {"pkg", "P1"}, {"node", "n" + std::to_string(i)}});
-        for (int i = 0; i < 50000; ++i) Many.push_back(json{{"cid", "bafkreicapb" + std::to_string(i)}, {"pkg", "P2"}, {"node", "n" + std::to_string(i)}});
+        for (int i = 0; i < 60000; ++i) Many.push_back(json{{"cid", Cid::OfBytes("cap" + std::to_string(i))}, {"pkg", "P1"}, {"node", "n" + std::to_string(i)}});
+        for (int i = 0; i < 50000; ++i) Many.push_back(json{{"cid", Cid::OfBytes("capb" + std::to_string(i))}, {"pkg", "P2"}, {"node", "n" + std::to_string(i)}});
         const auto Capped = PackageCatalog::PlanReceivedFetches(rx, "A", json{{"L", Many}});
         QCOMPARE((int)Capped.size(), 60000);
         for (const auto & T : Capped) QVERIFY(T.Dest.find("/P1/") != std::string::npos);

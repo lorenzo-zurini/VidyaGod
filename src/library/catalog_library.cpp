@@ -5,6 +5,7 @@
 #include "nodestore.h"
 #include "contentfile.h"
 #include "nodefiles.h"
+#include "storagelisting.h"   // a package's storage as shared
 #include "builtinrunners.h"
 #include "fold.h"   // Fold — a row's grafts are what its resolution offers
 #include "packagecatalog_p.h"
@@ -92,6 +93,25 @@ std::optional<PkgKey> PackageKeyOf(const std::filesystem::path &Dir, const std::
 std::vector<std::string> Publish(nlohmann::ordered_json &Config, const std::vector<std::filesystem::path> *Only,
                                  std::string *Error, std::string *Gaps)
 {
+    //Gen 10: the packages' storage is seeded first, outside the library's lock — reading every byte of a library that
+    //was never seeded takes hours, and the packaging scripts must not wait on it. Only reads: under the lock below each
+    //package is seeded again, which reads nothing that has not changed since.
+    {
+        std::vector<std::filesystem::path> Pre;
+        std::error_code Ec;
+        if (Only) Pre = *Only;
+        else
+            for (const auto &L : std::filesystem::directory_iterator(LibraryRootDir(Config), Ec))
+                if (std::error_code E2; L.is_directory(E2) && L.path().filename().string().rfind('.', 0) != 0)
+                    for (const auto &P : std::filesystem::directory_iterator(L.path(), E2))
+                        if (std::error_code E3; P.is_directory(E3) && P.path().filename().string().rfind('.', 0) != 0) Pre.push_back(P.path());
+        for (const auto &D : Pre)
+        {
+            nlohmann::ordered_json L;
+            std::string SErr;
+            if (!SeedPackageStorage(D, L, &SErr)) LogWarn("PackageCatalog::PublishLibrary", SErr);
+        }
+    }
     //Never under another writer: the whole run, from the tree read to the sheet written, holds the library's lock.
     const Platform::ScopedFileLock Lock(LibraryWriteLock(Config));
     if (!Lock.opened())   // never "busy": a lock nobody can open is no other writer, and would be waited on for ever
@@ -205,6 +225,8 @@ std::vector<std::string> Publish(nlohmann::ordered_json &Config, const std::vect
     std::map<std::string, std::string> Sheet;                                          // cid → path, of what is published
     std::map<std::string, std::string> Pins;                                           // "lib/pkg" → its pin folder
     std::vector<std::string> Published;
+    std::map<std::string, std::string> NoStorage;      // "lib/pkg" → why its storage did not seed whole: not offered
+    std::set<std::string> Withdrawn;                   // of those, the ones whose files are not here: what was offered goes
     size_t Renamed = 0;
     //What each package publishes: its node files' names, and — a package the selection only contains, unchanged — the
     //pin it keeps.
@@ -257,6 +279,20 @@ std::vector<std::string> Publish(nlohmann::ordered_json &Config, const std::vect
             Published.push_back(Key);
         };
         if (!J.Kept.empty()) { Record(J.Kept); continue; }
+        //Gen 10: the package's storage, seeded whole and listed beside its nodes (<package>/.vgstorage) — what a peer
+        //downloads it by. A package whose storage does not seed whole is not published as it is now: what was offered of
+        //it before stays (with its listing, as it was), and the verdict names it.
+        const std::filesystem::path PkgDir = Dirs.at(Handles.front());
+        nlohmann::ordered_json Storage;
+        SeedReport SR;
+        if (std::string SErr; !SeedPackageStorage(PkgDir, Storage, &SErr, &SR) || !StorageListing::Write(PkgDir, Storage, &SErr))
+        {
+            NoStorage[Key] = SErr;
+            if (SR.Incomplete) Withdrawn.insert(Key);   // its files are not here (uninstalled, a download unfinished): no
+                                                        // entry of it may stay offered
+            LogErr("PackageCatalog::PublishLibrary", "package '" + Pkg + "' is not offered: " + SErr);
+            continue;
+        }
         // The PIN folder: the package's node files under their names + its own content, linked — what a pinning
         // service pins, so it holds the package whole (references inside a node are plain CIDs: nothing follows
         // them). A library the package contains is its own package with its own pin: no byte is billed twice.
@@ -268,6 +304,7 @@ std::vector<std::string> Publish(nlohmann::ordered_json &Config, const std::vect
         std::map<std::string, std::string> Content;
         for (const std::string &H : Handles)
             for (const std::string &C : NodeContentCids(Tree.at(H))) Content[C] = C;
+        for (const auto &[P, V] : Storage.items()) Content[V[1].get<std::string>()] = V[1].get<std::string>();
         std::map<std::string, std::string> Pin{ {"package", PCid} };
         if (!Content.empty())
         {   // the folder of the content held whole (every block, every backing file); the rest is named, not linked
@@ -293,10 +330,17 @@ std::vector<std::string> Publish(nlohmann::ordered_json &Config, const std::vect
     {
         std::set<std::string> Keys(Published.begin(), Published.end());
         for (const auto &[K, Files] : Was)
-            if (!Keys.count(K.first + "/" + K.second))
+            if (!Keys.count(K.first + "/" + K.second) && !Withdrawn.count(K.first + "/" + K.second))
                 for (const auto &[C, F] : Files) Sheet.emplace(C, K.first + "/" + K.second + "/" + F);
-        for (const auto &[K, V] : PinsWas.items()) if (V.is_string()) Pins.emplace(K, V.get<std::string>());
+        for (const auto &[K, V] : PinsWas.items()) if (V.is_string() && !Withdrawn.count(K)) Pins.emplace(K, V.get<std::string>());
     }
+    else   //the whole library: a package whose storage did not seed keeps what it had (the rest is replaced whole)
+        for (const auto &[K, Files] : Was)
+            if (const std::string Key = K.first + "/" + K.second; NoStorage.count(Key) && !Withdrawn.count(Key))
+            {
+                for (const auto &[C, F] : Files) Sheet.emplace(C, Key + "/" + F);
+                if (PinsWas.contains(Key) && PinsWas[Key].is_string()) Pins.emplace(Key, PinsWas[Key].get<std::string>());
+            }
     //Appended, not looked up: an ordered_json object finds a key by walking its entries, so setting 7,559 of them one
     //by one compared ~29 M keys. The map's keys are distinct and in order already.
     const auto Fill = [](const auto &From) {
@@ -334,6 +378,14 @@ std::vector<std::string> Publish(nlohmann::ordered_json &Config, const std::vect
         Gap += (Gap.empty() ? "" : "; ") + std::to_string(Unheld.size())
                + " package(s) name content this machine does not hold — no one can fetch it from here or from a pin: "
                + List(P);
+    }
+    if (!NoStorage.empty())
+    {
+        std::vector<std::string> P;
+        for (const auto &[K, Why] : NoStorage) P.push_back(K + " (" + Why + ")");
+        Gap += (Gap.empty() ? "" : "; ") + std::to_string(NoStorage.size())
+               + " package(s) were not published as they are now (their storage did not seed whole; what was offered of"
+                 " them before stays): " + List(P);
     }
     if (!Unsourced.empty())
     {
@@ -376,24 +428,58 @@ std::vector<SheetEntry> WireEntries(const nlohmann::ordered_json &Libs)
             {
                 if (!It.is_object()) continue;
                 SheetEntry E{ It.value("cid", std::string()), Lib, It.value("pkg", std::string()), It.value("node", std::string()) };
+                if (It.contains("size") && It["size"].is_number_integer()) E.Size = It["size"].get<long long>();
                 if (!E.Cid.empty() && !E.Lib.empty() && !E.Pkg.empty() && !E.File.empty()) Out.push_back(std::move(E));
             }
     return Out;
 }
 
-nlohmann::ordered_json Wire(const std::vector<SheetEntry> &Entries)
+std::vector<StorageEntry> WireStorage(const nlohmann::ordered_json &Libs)
 {
-    std::map<std::string, std::map<std::pair<std::string, std::string>, std::string>> By;   // lib → (pkg, file) → cid
-    for (const SheetEntry &E : Entries) By[E.Lib][{ E.Pkg, E.File }] = E.Cid;
+    std::vector<StorageEntry> Out;
+    if (!Libs.is_object()) return Out;
+    for (const auto &[Lib, Items] : Libs.items())
+        if (Items.is_array())
+            for (const auto &It : Items)
+            {
+                if (!It.is_object() || It.contains("node")) continue;
+                StorageEntry E{ It.value("cid", std::string()), Lib, It.value("pkg", std::string()), It.value("file", std::string()) };
+                if (It.contains("size") && It["size"].is_number_integer()) E.Size = It["size"].get<long long>();
+                if (!E.Cid.empty() && !E.Lib.empty() && !E.Pkg.empty() && !E.Path.empty()) Out.push_back(std::move(E));
+            }
+    return Out;
+}
+
+nlohmann::ordered_json Wire(const std::vector<SheetEntry> &Entries, const std::vector<StorageEntry> &Storage)
+{
+    std::map<std::string, std::map<std::pair<std::string, std::string>, std::pair<std::string, long long>>> By, Files;   // lib → (pkg, name) → (cid, size)
+    for (const SheetEntry &E : Entries) By[E.Lib][{ E.Pkg, E.File }] = { E.Cid, E.Size };
+    for (const StorageEntry &E : Storage) Files[E.Lib][{ E.Pkg, E.Path }] = { E.Cid, E.Size };
     nlohmann::ordered_json Out = nlohmann::ordered_json::object();
-    for (const auto &[Lib, Items] : By)
+    std::set<std::string> Libs;
+    for (const auto &[L, X] : By) Libs.insert(L);
+    for (const auto &[L, X] : Files) Libs.insert(L);
+    for (const std::string &Lib : Libs)
     {
         nlohmann::ordered_json A = nlohmann::ordered_json::array();
-        for (const auto &[PF, Cid] : Items) A.push_back({ {"cid", Cid}, {"pkg", PF.first}, {"node", PF.second} });
+        for (const auto &[PF, CS] : By[Lib])
+        {
+            nlohmann::ordered_json I = { {"cid", CS.first}, {"pkg", PF.first}, {"node", PF.second} };
+            if (CS.second >= 0) I["size"] = CS.second;
+            A.push_back(std::move(I));
+        }
+        for (const auto &[PF, CS] : Files[Lib])
+        {
+            nlohmann::ordered_json I = { {"cid", CS.first}, {"pkg", PF.first}, {"file", PF.second} };
+            if (CS.second >= 0) I["size"] = CS.second;
+            A.push_back(std::move(I));
+        }
         Out[Lib] = std::move(A);
     }
     return Out;
 }
+
+nlohmann::ordered_json Wire(const std::vector<SheetEntry> &Entries) { return Wire(Entries, {}); }
 
 std::string SheetPath(const nlohmann::ordered_json &GlobalConfigJSON, const std::string &Cid)
 {
@@ -440,7 +526,8 @@ std::vector<std::string> PackagesContained(const nlohmann::ordered_json &Sheet, 
 }
 
 nlohmann::ordered_json SharedWith(const nlohmann::ordered_json &Sheet, const std::vector<std::string> &SharedLibs,
-                                  const std::function<std::vector<std::string>(const std::string &)> &Contains)
+                                  const std::function<std::vector<std::string>(const std::string &)> &Contains,
+                                  const std::filesystem::path &Root)
 {
     const std::vector<SheetEntry> All = SheetEntries(Sheet);
     std::vector<std::string> Start;
@@ -449,8 +536,48 @@ nlohmann::ordered_json SharedWith(const nlohmann::ordered_json &Sheet, const std
     const std::vector<std::string> Pkgs = PackagesContained(Sheet, Start, Contains);
     const std::set<std::string> Taken(Pkgs.begin(), Pkgs.end());
     std::vector<SheetEntry> Out;
-    for (const SheetEntry &E : All) if (Taken.count(E.Lib + "/" + E.Pkg)) Out.push_back(E);
-    return Wire(Out);
+    std::vector<StorageEntry> Storage;
+    //Each package's storage, as its listing names it (what its publish seeded): a package whose listing does not read
+    //(never published with its storage, or broken) is not offered — a peer would get its nodes and nothing to make their
+    //files from.
+    std::map<std::pair<std::string, std::string>, bool> Offered;
+    for (SheetEntry E : All)
+    {
+        if (!Taken.count(E.Lib + "/" + E.Pkg)) continue;
+        if (!Root.empty())
+        {
+            const std::filesystem::path Pkg = Root / E.Lib / E.Pkg;
+            auto [It, First] = Offered.emplace(std::make_pair(E.Lib, E.Pkg), false);
+            if (First)
+            {
+                nlohmann::ordered_json L;
+                std::string Why;
+                if ((It->second = StorageListing::Read(Pkg, L, &Why)))
+                    for (const StorageListing::Entry &S : StorageListing::Entries(Pkg, L))
+                        Storage.push_back({ S.Cid, E.Lib, E.Pkg, S.Path, S.Size });
+                else LogWarn("PackageCatalog::SharedWith", E.Lib + "/" + E.Pkg + " is not offered: " + Why);
+            }
+            if (!It->second) continue;
+            //A node over one block is a file DAG, fetched by the size it is given: a package one of whose such nodes has
+            //no file here at a size that fits its CID (renamed or edited since) is not offered. One of one block goes as
+            //ever, with no size: its bound is one block's.
+            if (E.Cid.rfind("bafkrei", 0) != 0)
+            {
+                std::error_code Ec;
+                const auto Sz = std::filesystem::file_size(Pkg / E.File, Ec);
+                if (Ec || !StorageListing::CidRefused(E.Cid, static_cast<long long>(Sz)).empty()) { It->second = false; continue; }
+                E.Size = static_cast<long long>(Sz);
+            }
+        }
+        Out.push_back(std::move(E));
+    }
+    if (!Root.empty())
+    {
+        const auto Off = [&](const std::string &Lib, const std::string &Pkg) { const auto It = Offered.find({ Lib, Pkg }); return It == Offered.end() || !It->second; };
+        Out.erase(std::remove_if(Out.begin(), Out.end(), [&](const SheetEntry &E) { return Off(E.Lib, E.Pkg); }), Out.end());
+        Storage.erase(std::remove_if(Storage.begin(), Storage.end(), [&](const StorageEntry &E) { return Off(E.Lib, E.Pkg); }), Storage.end());
+    }
+    return Wire(Out, Storage);
 }
 
 std::filesystem::path LibraryWriteLock(const nlohmann::ordered_json &Config)
@@ -507,14 +634,19 @@ ShareStaleness StaleSharedPackages(const nlohmann::ordered_json &Config, const N
         std::string Sig;
         for (const std::string &C : Cids) Sig += C + ' ';
         const std::string Key = P.first + "/" + P.second;
-        Out.Signature[Key] = Sig;
         if (!SheetLibs.count(P.first))                              // a library never prepared: never published unasked
         {
+            Out.Signature[Key] = Sig;
             Out.Unprepared.insert(P.first);
             Out.UnpreparedPackages.push_back({ DirOf.at(P), Key });
             continue;
         }
-        if (const auto S = Sheet.find(P); S == Sheet.end() || S->second != Cids) Out.Stale.push_back({ DirOf.at(P), Key });
+        //Gen 10: its storage too — a tree replaced, a file added or gone, its nodes the same: what a peer would be sent
+        //to fetch is no longer here. What differs is in the signature, so a package that could not publish is tried
+        //again when its storage changes.
+        const std::string Drift = StorageDrift(DirOf.at(P));
+        Out.Signature[Key] = Sig + Drift;
+        if (const auto S = Sheet.find(P); S == Sheet.end() || S->second != Cids || !Drift.empty()) Out.Stale.push_back({ DirOf.at(P), Key });
     }
     for (const auto &[P, Cids] : Sheet) if (!Disk.count(P)) Out.Removed.push_back(P.first + "/" + P.second);
     for (const NodeIndex::Refused &R : Idx.RefusedNodes)

@@ -244,6 +244,8 @@ set(SHARED_SOURCES
     src/engine/vfsmount.cpp
     src/engine/codedcache.cpp
     src/format/cidcache.cpp
+    src/format/storagelisting.h
+    src/format/storagelisting.cpp
 
     src/plan/launchsources.h
     src/plan/launchsources.cpp
@@ -567,6 +569,7 @@ add_executable(vg_tests
     tests/test_optionreadback.cpp
     tests/test_parallel.cpp
     tests/test_progress.cpp
+    tests/test_storagelisting.cpp
     src/format/manifestmodel.cpp
     src/format/launchtree.cpp
     src/format/fold.cpp
@@ -587,6 +590,7 @@ add_executable(vg_tests
     src/engine/optionreadback.cpp
     src/engine/codedcache.cpp      # a predicted coded record's plain twin (Qt-free; the mount passes the cache)
     src/format/cidcache.cpp        # gen 10: a package folder's storage by CID, the recipes a launch reads
+    src/format/storagelisting.cpp  # gen 10: a package's storage as shared (<package>/.vgstorage)
     src/editor/pkggraph.cpp
     src/editor/pkglayout.cpp
     src/library/pkgdoc.cpp

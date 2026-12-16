@@ -108,7 +108,14 @@ bool VerifyNodeBytes(const std::string &Bytes, const std::string &ExpectCid, nlo
 // True iff P resolves within Base (no ".." escape, no absolute path elsewhere; works on not-yet-existent paths). What
 // guards every write a node's content can direct (a download, a hydrate) to its own package dir.
 bool PathWithin(const std::filesystem::path &Base, const std::filesystem::path &P);
-// VerifyNodeBytes over a landed file (a received <cid>.json).
+// The most bytes a node file may hold: what every reader of the library reads (ReadTreeJsonBounded). A gen 10 node has no
+// limit of its own (spec 25.7): one over one block is a file DAG ("Qm…"), published and fetched as any file.
+inline constexpr unsigned long long MaxNodeFileBytes = 256ull << 20;
+// A gen 10 node's bytes a peer sent, checked before anything reads them: at most MaxNodeFileBytes, hashing to ExpectCid
+// by the library's content recipe (a raw block up to 256 KiB, a file DAG above), nested no deeper than a node may be,
+// its canonical form (compact, key order as written), and a well-formed node (Node10::Check). J gets the node.
+bool VerifyGen10Bytes(const std::string &Bytes, const std::string &ExpectCid, nlohmann::ordered_json &J, std::string *Error = nullptr);
+// A landed node file (a received one), as it is: a gen 10 node by VerifyGen10Bytes, a gen 9 one by VerifyNodeBytes.
 bool VerifyLanded(const std::filesystem::path &File, const std::string &ExpectCid, nlohmann::ordered_json *Out = nullptr,
                   std::string *Error = nullptr);
 

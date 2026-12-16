@@ -4,6 +4,7 @@
 #include "contentfile.h"
 #include "nodegraph.h"
 #include "parallel.h"
+#include "storagelisting.h"   // a package's storage as a peer listed it: missing, not installed
 #include "manifestmodel.h"
 #include "runnerwrapper.h"
 #include "varsubst.h"   // %KEY% substitution — resolve CustomVar-templated content-layer PATHs for hydration
@@ -136,12 +137,13 @@ std::vector<const Node*> CandidateRunners(const NodeIndex &Idx, const std::strin
     return Out;   // std::map iteration = sorted by node id
 }
 
-//Invoke Fn for every VFS layer in a launchable's content closure (runner build excluded), with its resolved local
-//path + ipfs CID (resolved against the OWNING node's bundle dir — cross-bundle-correct).
-void ForEachContentLayer(const NodeIndex &Idx, const std::string &LaunchNodeId,
-    const GraftChoice &Grafts,
-    const std::function<void(const nlohmann::ordered_json&, const std::filesystem::path&, const std::string&)> &Fn,
-    bool WithGrafts, bool WithBase)
+bool StorageMissing(const std::filesystem::path &Package)
+{
+    return !Package.empty() && !StorageListing::Missing(Package, StorageListing::ReceivedName).empty();
+}
+
+std::vector<std::string> ContentClosure(const NodeIndex &Idx, const std::string &LaunchNodeId, const GraftChoice &Grafts,
+                                        bool WithGrafts, bool WithBase)
 {
     //The launchable's whole closure (options included: a download is whole chains) — and, for the FETCH pool only
     //(WithGrafts), the chosen grafts' closures: a ticked mod's content is part of what the launch mounts. A dehydrate or
@@ -167,7 +169,17 @@ void ForEachContentLayer(const NodeIndex &Idx, const std::string &LaunchNodeId,
                 for (const std::string &Id : ManifestModel::Closure(Idx, Gn->Key()))
                     if (Seen.insert(Id).second) Order.push_back(Id);
     }
-    for (const std::string &Id : Order)
+    return Order;
+}
+
+//Invoke Fn for every VFS layer in a launchable's content closure (runner build excluded), with its resolved local
+//path + ipfs CID (resolved against the OWNING node's bundle dir — cross-bundle-correct).
+void ForEachContentLayer(const NodeIndex &Idx, const std::string &LaunchNodeId,
+    const GraftChoice &Grafts,
+    const std::function<void(const nlohmann::ordered_json&, const std::filesystem::path&, const std::string&)> &Fn,
+    bool WithGrafts, bool WithBase)
+{
+    for (const std::string &Id : ContentClosure(Idx, LaunchNodeId, Grafts, WithGrafts, WithBase))
     {
         const Node *N = Idx.Find(Id);
         if (!N || !N->ContentLayers.is_array()) continue;
@@ -254,6 +266,10 @@ bool NodeHydrated(const NodeIndex &Idx, const std::string &LaunchNodeId)
     ForEachContentLayer(Idx, LaunchNodeId, {}, [&](const nlohmann::ordered_json&L, const std::filesystem::path &Local, const std::string &Cid){
         if (LayerFetchableMissing(ResolvePathState(L, Local, Vars), Cid)) AllFetched = false;
     });
+    //Gen 10: a package's storage its listing names (a peer's package, not downloaded whole yet).
+    std::set<std::filesystem::path> Dirs;
+    for (const std::string &Id : ContentClosure(Idx, LaunchNodeId, {}))
+        if (const Node *N = Idx.Find(Id); N && Dirs.insert(N->BundleDir).second && StorageMissing(N->BundleDir)) AllFetched = false;
     return AllFetched;
 }
 
@@ -294,6 +310,17 @@ std::unordered_map<std::string, NodeHydration> HydrationMap(const NodeIndex &Idx
         Parallel::For(Todo.size(), [&](std::size_t I) { States[I] = ResolvePathState(*Todo[I].first, Todo[I].second, Vars); });
         for (std::size_t I = 0; I < Todo.size(); ++I) StatCache[StatKey(*Todo[I].first, Todo[I].second)] = States[I];
     }
+    //Gen 10: every package folder's storage, as its listing names it — a folder whose listing names a file it does not
+    //hold is a peer's package not downloaded whole: none of its nodes is installed. Each folder looked at once.
+    std::unordered_map<std::string, bool> StorageGap;
+    {
+        std::vector<std::filesystem::path> Dirs;
+        for (const auto &[Id, N] : Idx.Nodes)
+            if (!N.BundleDir.empty() && StorageGap.emplace(N.BundleDir.string(), false).second) Dirs.push_back(N.BundleDir);
+        std::vector<char> Gap(Dirs.size(), 0);
+        Parallel::For(Dirs.size(), [&](std::size_t I) { Gap[I] = StorageMissing(Dirs[I]) ? 1 : 0; });
+        for (std::size_t I = 0; I < Dirs.size(); ++I) StorageGap[Dirs[I].string()] = Gap[I] != 0;
+    }
     std::function<NodeHydration(const std::string &)> Compute = [&](const std::string &Id) -> NodeHydration {
         auto It = Memo.find(Id);
         if (It != Memo.end()) return It->second;
@@ -316,6 +343,9 @@ std::unordered_map<std::string, NodeHydration> HydrationMap(const NodeIndex &Idx
                 if (PS != PathState::Missing) R.OnDisk = true;
                 if (!Cid.empty()) R.HasCid = true;
             }
+        if (N && !N->BundleDir.empty())
+            if (const auto G = StorageGap.find(N->BundleDir.string()); G != StorageGap.end() && G->second)
+            { R.Hydrated = false; R.HasCid = true; }   // its storage is someone's to fetch, and not here yet
         // Fold in the parents' (already-memoized) closure result. A parent MISSING from the index means the closure
         // itself isn't fetched (a received share before install, or a broken ref) — that can never count as hydrated:
         // "hydrated" previously held VACUOUSLY for such nodes (no reachable content layers → nothing missing), which
