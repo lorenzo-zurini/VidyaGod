@@ -6,6 +6,7 @@
 #include "cid.h"
 #include "cidcache.h"
 #include "commit.h"
+#include "hasher.h"
 #include "node10.h"
 #include "resolve.h"
 #include "state.h"
@@ -325,5 +326,41 @@ TEST(diff_and_prefix_reads_touch_only_what_they_need)
     Rd.ForEachFrom("dir096/", [&](const Build::StateEntry &) { ++Under; return true; });
     CHECK(Under > 0);
     CHECK(S->RunReads() - Before < Leaves / 4);                               // dir096/ sorts last: earlier leaves unread
+    fs::remove_all(R);
+}
+
+// Teeth: a file moved and renamed between builds (no counterpart at its path) stored whole again instead of as a patch
+// over the CID it shares its chunks with, or chunk fingerprints that do not survive an insertion.
+TEST(a_moved_file_is_patched_over_the_file_it_shares_chunks_with)
+{
+    const std::string R = Root("moved");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    std::string Data(2u << 20, '\0');
+    uint32_t X = 99;
+    for (auto &C : Data) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; C = static_cast<char>(X); }
+    Put(R + "/v1/data/level1.pak", Data);
+    Put(R + "/v1/readme.txt", "1\n");
+    std::string Moved = Data;
+    Moved.insert(700000, "a few bytes inserted, shifting all that follows");
+    Put(R + "/v2/content/levels/first.pak", Moved);
+    Put(R + "/v2/readme.txt", "2\n");
+    Build::CommitResult A, B;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/v1", R + "/pkg", "One", S.get(), &A, &Err, O));
+    O.Parent = A.Node;
+    CHECK(Build::CommitFolder(R + "/v2", R + "/pkg", "Two", S.get(), &B, &Err, O));
+    CHECK(Err.empty());
+    CHECK(B.Patched == 1);
+    CHECK(B.UnitBytes < 100000);
+    std::vector<uint64_t> Fa, Fb;
+    Build::SampleFingerprints(reinterpret_cast<const unsigned char *>(Data.data()), Cid::PieceBytes, Fa);
+    Build::SampleFingerprints(reinterpret_cast<const unsigned char *>(Moved.data()), Cid::PieceBytes, Fb);
+    CHECK(Fa == Fb);                                           // the first piece, before the insertion: the same chunks
+    std::set<std::string> Made;
+    std::string CErr;
+    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
+    for (const auto &[K, V] : nlohmann::ordered_json::parse(Read(B.Node))["FILES"].items()) if (V.is_array()) CHECK(Made.count(V[1].get<std::string>()) == 1);
     fs::remove_all(R);
 }

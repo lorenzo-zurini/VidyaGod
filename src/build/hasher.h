@@ -49,8 +49,13 @@ private:
 
 // A file, hashed in place: it is mapped (never copied), its pieces hashed in batches of eight by up to Threads
 // threads (0: as many as the machine has) in near file order, and the pages dropped behind them so a big file never
-// fills the page cache. "" in Cid (with *Error) when it cannot be read.
-Hashed HashFile(const std::string &Path, unsigned Threads = 0, std::string *Error = nullptr);
+// fills the page cache. "" in Cid (with *Error) when it cannot be read. Fingerprints (optional): in the same pass, the
+// file's content-defined chunks (a gear hash cuts about every 8 KiB, never across a piece) fingerprinted, one in
+// eight kept (SampleFingerprints), in file order: what the match index finds a moved or renamed file's base by.
+Hashed HashFile(const std::string &Path, unsigned Threads = 0, std::string *Error = nullptr, std::vector<uint64_t> *Fingerprints = nullptr);
+
+// The sampled chunk fingerprints of N bytes at P (one piece or less: chunks restart at every piece), appended to Out.
+void SampleFingerprints(const unsigned char *P, size_t N, std::vector<uint64_t> &Out);
 
 } // namespace Build
 

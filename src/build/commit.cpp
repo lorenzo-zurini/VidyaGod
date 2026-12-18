@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <regex>
 #include <set>
@@ -58,6 +59,7 @@ struct Entry
     std::string Target;            // a link's
     bool Exec = false;
     Hashed H;
+    std::vector<uint64_t> Fp;      // sampled chunk fingerprints (files of 64 KiB and more)
 };
 
 bool SafeLabel(const std::string &L)
@@ -120,7 +122,10 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
     // 2. every file hashed once (files in parallel; each read in place, pages dropped behind)
     std::vector<std::string> Errs(E.size());
     Parallel::For(E.size(), [&](size_t I) {
-        if (E[I].K == Entry::File) E[I].H = HashFile(Folder + "/" + E[I].Rel, 1, &Errs[I]);
+        if (E[I].K != Entry::File) return;
+        struct stat St {};
+        const bool Big = ::stat((Folder + "/" + E[I].Rel).c_str(), &St) == 0 && St.st_size >= (64 << 10);
+        E[I].H = HashFile(Folder + "/" + E[I].Rel, 1, &Errs[I], Big && Store ? &E[I].Fp : nullptr);
     });
     for (const std::string &X : Errs) if (!X.empty()) { if (Error) *Error = X; return false; }
 
@@ -162,6 +167,25 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
             if (Store->Get(KeyOf(KindNode, "depth:" + Pe.Cid), &D) && std::stoul(D) >= O.MaxDepth) continue;
             BaseOf[I] = Pe.Cid;
             Need.insert(Pe.Cid);
+        }
+        // a file with no counterpart at its path (moved, renamed, split): the match index votes for the CID it shares
+        // most chunks with, among those this package makes
+        for (size_t I = 0; I < New.size(); ++I)
+        {
+            if (!BaseOf[I].empty() || New[I]->Fp.size() < 4) continue;
+            std::map<std::string, size_t> Votes;
+            for (uint64_t F : New[I]->Fp)
+            {
+                std::string C;
+                if (Store->Get(KeyOf(KindChunk, std::string(reinterpret_cast<const char *>(&F), 8)), &C) && C != New[I]->H.Cid) ++Votes[C];
+            }
+            const auto Best = std::max_element(Votes.begin(), Votes.end(), [](const auto &A, const auto &B) { return A.second < B.second; });
+            if (Best == Votes.end() || Best->second * 10 < New[I]->Fp.size() || Best->second < 4) continue;
+            std::string By, D;
+            if (!Store->Get(KeyOf(KindNode, "made:" + Best->first), &By) || fs::path(By).parent_path() != fs::absolute(Package).lexically_normal()) continue;
+            if (Store->Get(KeyOf(KindNode, "depth:" + Best->first), &D) && std::stoul(D) >= O.MaxDepth) continue;
+            BaseOf[I] = Best->first;
+            Need.insert(Best->first);
         }
         if (!Need.empty())
         {
@@ -281,6 +305,8 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
                 const unsigned Below = Store->Get(KeyOf(KindNode, "depth:" + BaseOf[I]), &D) ? static_cast<unsigned>(std::stoul(D)) : 0;
                 Store->Put(KeyOf(KindNode, "depth:" + New[I]->H.Cid), std::to_string(Below + 1));
             }
+        for (const Entry *X : New)                                              // match: its chunks, for later builds
+            for (uint64_t F : X->Fp) Store->Put(KeyOf(KindChunk, std::string(reinterpret_cast<const char *>(&F), 8)), X->H.Cid);
         for (const std::string &C : NewCids)                                   // made: which unit makes it
             Store->Put(KeyOf(KindNode, "made:" + C), (fs::absolute(Package).lexically_normal() / fs::path(R.Unit).filename()).string());
         Store->Put(KeyOf(KindNode, "node:" + R.NodeCid), fs::absolute(R.Node).string());

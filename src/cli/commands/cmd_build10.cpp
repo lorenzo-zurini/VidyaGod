@@ -43,16 +43,19 @@ VG_COMMANDS
         "SHA-256 lanes) by --threads threads in file order, the pages dropped behind them. The CID is folded from the "
         "piece digests and equals `cids folder --file`'s. --pieces: every piece's digest.",
         { AsPath(Pos("file", "the file to hash")), Opt("threads", "threads (0: as many as the machine has)", Type::Int),
-          Flag("pieces", "list every piece's SHA-256") },
+          Flag("pieces", "list every piece's SHA-256"), Flag("fingerprints", "also count its sampled chunk fingerprints (the match index's)") },
         { "build10 hash game.bin", "build10 hash disc.iso --threads 4 --pieces" },
-        { "Build::HashFile", "Cid::OfPieces" }, Command::Needs::Config, false,
+        { "Build::HashFile", "Cid::OfPieces", "Build::SampleFingerprints" }, Command::Needs::Config, false,
         [](Command::Context &, const json &A) {
             const double T0 = Now();
             std::string Err;
-            const Build::Hashed H = Build::HashFile(Command::Str(A, "file"), static_cast<unsigned>(A.value("threads", 0)), &Err);
+            std::vector<uint64_t> Fp;
+            const Build::Hashed H = Build::HashFile(Command::Str(A, "file"), static_cast<unsigned>(A.value("threads", 0)), &Err,
+                                                    Command::Bool(A, "fingerprints", false) ? &Fp : nullptr);
             if (H.Cid.empty()) throw std::runtime_error(Err.empty() ? "cannot hash " + Command::Str(A, "file") : Err);
             const double S = Now() - T0;
             json Out = { {"cid", H.Cid}, {"size", H.Size}, {"pieces", H.Pieces.size()}, {"seconds", S}, {"mb_per_s", S > 0 ? H.Size / S / 1e6 : 0.0} };
+            if (Command::Bool(A, "fingerprints", false)) Out["fingerprints"] = Fp.size();
             if (Command::Bool(A, "pieces", false))
             {
                 static const char *X = "0123456789abcdef";

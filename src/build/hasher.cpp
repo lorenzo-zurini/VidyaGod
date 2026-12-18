@@ -3,6 +3,7 @@
 #include "cid.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -72,7 +73,28 @@ Hashed PieceHasher::Finish()
     return std::move(Out);
 }
 
-Hashed HashFile(const std::string &Path, unsigned Threads, std::string *Error)
+void SampleFingerprints(const unsigned char *P, size_t N, std::vector<uint64_t> &Out)
+{
+    static const auto Gear = [] { std::array<uint64_t, 256> G{}; uint64_t X = 0x9E3779B97F4A7C15ull; for (auto &g : G) { X ^= X << 13; X ^= X >> 7; X ^= X << 17; g = X; } return G; }();
+    constexpr uint64_t Mask = (1u << 13) - 1;                    // about 8 KiB a chunk
+    constexpr size_t Min = 2048, Max = 65536;
+    uint64_t H = 0, F = 0xcbf29ce484222325ull;
+    size_t Len = 0;
+    for (size_t I = 0; I < N; ++I)
+    {
+        const unsigned char C = P[I];
+        H = (H << 1) + Gear[C];
+        F = (F ^ C) * 0x100000001b3ull;
+        ++Len;
+        if ((Len >= Min && (H & Mask) == 0) || Len >= Max || I + 1 == N)
+        {
+            if (Len >= Min && (F & 7) == 0) Out.push_back(F);   // one chunk in eight, by its own content
+            H = 0; F = 0xcbf29ce484222325ull; Len = 0;
+        }
+    }
+}
+
+Hashed HashFile(const std::string &Path, unsigned Threads, std::string *Error, std::vector<uint64_t> *Fingerprints)
 {
     Hashed R;
     const int Fd = ::open(Path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -95,6 +117,7 @@ Hashed HashFile(const std::string &Path, unsigned Threads, std::string *Error)
     unsigned T = Threads ? Threads : std::max(1u, std::thread::hardware_concurrency());
     T = static_cast<unsigned>(std::min<size_t>(T, std::max<size_t>(1, Batches)));
     std::atomic<size_t> Next{ 0 };
+    std::vector<std::vector<uint64_t>> PieceFp(Fingerprints ? N : 0);
     auto Work = [&] {
         for (;;)
         {
@@ -102,6 +125,8 @@ Hashed HashFile(const std::string &Path, unsigned Threads, std::string *Error)
             if (B >= Batches) return;
             const size_t First = B * Lanes, Count = std::min(Lanes, Whole - First);
             HashPieces(Base + First * Piece, Count, R.Pieces.data() + First);
+            if (Fingerprints)
+                for (size_t I = 0; I < Count; ++I) SampleFingerprints(Base + (First + I) * Piece, Piece, PieceFp[First + I]);
             ::madvise(const_cast<unsigned char *>(Base) + First * Piece, Count * Piece, MADV_DONTNEED);
         }
     };
@@ -109,7 +134,12 @@ Hashed HashFile(const std::string &Path, unsigned Threads, std::string *Error)
     for (unsigned I = 1; I < T; ++I) Pool.emplace_back(Work);
     Work();
     for (auto &Th : Pool) Th.join();
-    if (Whole < N) Cid::Sha256Into(Base + Whole * Piece, static_cast<size_t>(R.Size - Whole * Piece), R.Pieces.back().data());
+    if (Whole < N)
+    {
+        Cid::Sha256Into(Base + Whole * Piece, static_cast<size_t>(R.Size - Whole * Piece), R.Pieces.back().data());
+        if (Fingerprints) SampleFingerprints(Base + Whole * Piece, static_cast<size_t>(R.Size - Whole * Piece), PieceFp[Whole]);
+    }
+    if (Fingerprints) for (auto &V : PieceFp) Fingerprints->insert(Fingerprints->end(), V.begin(), V.end());
     ::munmap(Map, R.Size);
     ::posix_fadvise(Fd, 0, 0, POSIX_FADV_DONTNEED);
     ::close(Fd);
