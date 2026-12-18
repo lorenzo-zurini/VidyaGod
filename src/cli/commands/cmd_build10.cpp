@@ -353,6 +353,7 @@ VG_COMMANDS
           AsPath(Opt("store", "a content store other than the app's (<data root>/CACHE/store)")),
           AsPath(Opt("flat-cache", "a flat cache other than the app's (<data root>/CACHE/flat)")),
           AsPath(Opt("from", "another folder whose storage may make the files the package's own does not (its original files; several between ':', as in PATH)")),
+          Flag("resume", "go on where a run into the same --into stopped: a node already written there as it is is done"),
           Flag("no-proof", "skip the engine's check of the new folder") },
         { "build10 repack ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/repack/[777]\\ Quake" },
         { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
@@ -362,7 +363,11 @@ VG_COMMANDS
             const fs::path Old = Command::Str(A, "package"), Into = Command::Str(A, "into");
             std::error_code Ec;
             if (!fs::is_directory(Old, Ec)) throw Command::BadArgs(Old.string() + ": not a folder");
-            if (fs::exists(Into, Ec) && !fs::is_empty(Into, Ec)) throw Command::BadArgs(Into.string() + ": not empty");
+            const bool Resume = Command::Bool(A, "resume", false);
+            if (fs::exists(Into, Ec) && !fs::is_empty(Into, Ec) && !Resume) throw Command::BadArgs(Into.string() + ": not empty (--resume goes on where a run stopped)");
+            if (Resume)                                          // (what a run cut short left: its scratch)
+                for (const auto &X : fs::directory_iterator(Into, Ec))
+                    if (X.path().filename().string().rfind(".vgbuild-", 0) == 0) fs::remove_all(X.path(), Ec);
             fs::create_directories(Into, Ec);
             // the nodes: every gen 10 node file (a name may begin with a dot: ".NET Runtime 10.0.14.json"; a tool's own
             // JSON beside them, .decoders.json, is no gen 10 node and is left out by that test alone)
@@ -428,10 +433,34 @@ VG_COMMANDS
             uint64_t Bytes = 0, Units = 0, Decoded = 0, Opened = 0, Members = 0, Refused = 0, SideMissing = 0, Undecoded = 0, Patched = 0;
             std::vector<std::string> RefusedEx, UndecodedEx;
             std::set<std::string> Named;
+            size_t Resumed = 0;
             for (size_t K = 0; K < Order.size(); ++K)
             {
                 const N &X = Ns[Order[K]];
                 const double T1 = Now();
+                if (Resume)
+                {   // a node written as it is was committed whole (the unit is written before the node); a unit with no
+                    // node is what a run cut short left, made again
+                    const fs::path Nf = Into / (X.Stem + ".json"), Uf = Into / (X.Stem + ".vgtz");
+                    std::ifstream In(Nf, std::ios::binary);
+                    if (In && std::string(std::istreambuf_iterator<char>(In), {}) == X.Bytes)
+                    {
+                        std::function<void(const json &)> Walk = [&](const json &J) {
+                            if (J.is_array()) { for (const auto &V : J) Walk(V); return; }
+                            if (!J.is_object()) return;
+                            for (auto It = J.begin(); It != J.end(); ++It)
+                            {
+                                if (It.key() == "FILES" && It.value().is_object())
+                                { for (const auto &[P, V] : It.value().items()) if (V.is_array() && V.size() >= 2 && V[1].is_string()) Named.insert(V[1].get<std::string>()); }
+                                else Walk(It.value());
+                            }
+                        };
+                        Walk(X.J);
+                        ++Resumed;
+                        continue;
+                    }
+                    if (!fs::exists(Nf, Ec)) fs::remove(Uf, Ec);
+                }
                 const std::string Scratch = Into.string() + "/.vgbuild-repack-" + std::to_string(::getpid());
                 std::vector<std::string> From{ Old.string() };
                 if (A.contains("from"))
@@ -473,7 +502,7 @@ VG_COMMANDS
                 Proof = { {"named", Named.size()}, {"made_and_checked", Named.size() - Not.size()}, {"not", json(std::vector<std::string>(Not.begin(), Not.begin() + std::min<size_t>(Not.size(), 10)))},
                           {"error", PErr.empty() ? json() : json(PErr)}, {"seconds", Now() - T0 - Built} };
             }
-            return json{ {"package", Old.string()}, {"into", Into.string()}, {"nodes", Ns.size()}, {"seconds", Now() - T0}, {"build_seconds", Built},
+            return json{ {"package", Old.string()}, {"into", Into.string()}, {"nodes", Ns.size()}, {"resumed", Resumed}, {"seconds", Now() - T0}, {"build_seconds", Built},
                          {"bytes", Bytes}, {"old_storage_bytes", OldBytes}, {"unit_bytes", Units}, {"decoded", Decoded}, {"opened", Opened},
                          {"members", Members}, {"patched", Patched}, {"refused", Refused}, {"side_missing", SideMissing}, {"undecoded", Undecoded},
                          {"refused_examples", RefusedEx}, {"undecoded_examples", UndecodedEx}, {"proof", Proof}, {"by_node", Rows} };
