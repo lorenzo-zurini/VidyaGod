@@ -419,8 +419,12 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         case Way::Coded:
         {
             std::string LErr;
-            U.AddEnc(Oc.Enc, Oc.Version);
-            if (!U.AddCoded(Items[K].Addr, Items[K].H.Size, Items[K].H.Cid, Oc.Enc, Oc.Record->P, Oc.Record->N, Oc.Ch.Cid, Oc.Sides, &LErr) ||
+            // (a content that is the container itself, bit for bit: a coded line would make the CID from itself; the
+            // pieces line over its members makes it, or, when it is one member too, that member's own line does)
+            const bool Itself = Oc.Ch.Cid == Items[K].H.Cid;
+            if (Itself && Oc.OneMember) { Members(); return true; }
+            if (!Itself) U.AddEnc(Oc.Enc, Oc.Version);
+            if ((!Itself && !U.AddCoded(Items[K].Addr, Items[K].H.Size, Items[K].H.Cid, Oc.Enc, Oc.Record->P, Oc.Record->N, Oc.Ch.Cid, Oc.Sides, &LErr)) ||
                 (!Oc.OneMember && !MadeHere(Oc.Ch.Cid) &&
                  !U.AddPieces(Items[K].Addr + "#" + Oc.Enc, Oc.Ch.Size, Oc.Ch.Cid, reinterpret_cast<const unsigned char *>(Oc.Gap.data()), Oc.Gap.size(), Oc.Pieces, &LErr)))
             { if (Error) *Error = LErr; return false; }

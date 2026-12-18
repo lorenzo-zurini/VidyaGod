@@ -360,7 +360,8 @@ VG_COMMANDS
             if (!fs::is_directory(Old, Ec)) throw Command::BadArgs(Old.string() + ": not a folder");
             if (fs::exists(Into, Ec) && !fs::is_empty(Into, Ec)) throw Command::BadArgs(Into.string() + ": not empty");
             fs::create_directories(Into, Ec);
-            // the nodes: every gen 10 node file (hidden files are tools' own, never nodes)
+            // the nodes: every gen 10 node file (a name may begin with a dot: ".NET Runtime 10.0.14.json"; a tool's own
+            // JSON beside them, .decoders.json, is no gen 10 node and is left out by that test alone)
             struct N { std::string File, Stem, Bytes, Cid; json J; std::set<std::string> Takes; };
             std::vector<N> Ns;
             uint64_t OldBytes = 0;
@@ -370,7 +371,7 @@ VG_COMMANDS
             for (const fs::path &P : Files)
             {
                 const std::string F = P.filename().string();
-                if (F.empty() || F[0] == '.' || !fs::is_regular_file(P, Ec)) continue;
+                if (F.empty() || !fs::is_regular_file(P, Ec) || F.rfind(".vgbuild-", 0) == 0) continue;
                 if (P.extension() != ".json") { OldBytes += fs::file_size(P, Ec); continue; }
                 std::ifstream In(P, std::ios::binary);
                 N X; X.File = F; X.Stem = P.stem().string();
