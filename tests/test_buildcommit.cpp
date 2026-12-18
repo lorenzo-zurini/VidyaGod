@@ -706,6 +706,12 @@ TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
     CHECK(Build::Commit(*Src, R + "/new", "Game 1.0", Store.get(), &Res, &Err, O));
     CHECK(Err.empty() && Res.Decoded == 1 && Res.Members == Files.size());
     CHECK(Read(R + "/new/Game 1.0.json") == NodeBytes);
+    {   // a node file named with a leading dot keeps its name (".NET Runtime 10.0.14 (Linux x64).json")
+        auto Dot = Build::StoredSource::Open(N, { R + "/old" }, R + "/cache", R + "/scratch6", ".Game", nullptr);
+        Build::CommitResult Rd;
+        std::string Ed;
+        CHECK(Dot && Build::Commit(*Dot, R + "/newdot", ".Game", Store.get(), &Rd, &Ed, O) && fs::exists(R + "/newdot/.Game.json"));
+    }
     CHECK(EngineMakesEveryFile(R + "/new/Game 1.0.json", R + "/new", R + "/cache2"));
     std::string WhenCfg;
     { std::string CErr; for (const auto &X : CidCache::Folder(R + "/new", R + "/cache2", &CErr, true)) if (X.Cid == CidOf(Cfg2) && X.State == 1) WhenCfg = X.Cid; }

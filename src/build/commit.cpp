@@ -113,7 +113,9 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     const int Level = O.Level;
     if (!Parent.empty() && !Store) { if (Error) *Error = "a commit over a parent needs the content store"; return false; }
     CommitResult R;
-    if (!SafeLabel(Label)) { if (Error) *Error = "a label that cannot name a file: " + Label; return false; }
+    // (a node given whole keeps the file name it has, a leading dot included: ".NET Runtime 10.0.14 (Linux x64)")
+    if (!SafeLabel(Label) && !(!O.NodeBytes.empty() && Label.size() > 1 && Label.front() == '.' && SafeLabel(Label.substr(1))))
+    { if (Error) *Error = "a label that cannot name a file: " + Label; return false; }
     std::error_code Ec;
     R.Node = Package + "/" + Label + ".json";
     const std::string UnitPath = Package + "/" + Label + ".vgtz";
