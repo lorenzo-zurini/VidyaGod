@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Cid — a node's identity (MetaPackageFormat generation 6, §1.7): the CID its CANONICAL bytes get as an IPFS file
@@ -39,6 +40,15 @@ std::string OfFile(const std::string &Path, uint64_t *Size = nullptr);
 
 //SHA-256 of Bytes (raw 32-byte digest). Exposed for the known-answer tests.
 std::string Sha256(const std::string &Bytes);
+//SHA-256 of N bytes at Data into Out (32 bytes), allocating nothing: the builder's scalar path.
+void Sha256Into(const void *Data, size_t N, unsigned char Out[32]);
+
+//The size of a content piece: a CID's raw leaf (spec 27.1), the unit the builder hashes, shares and checks.
+constexpr size_t PieceBytes = 256 * 1024;
+//GEN 10: the content CID of Total bytes whose pieces were hashed elsewhere (the builder hashes them eight at a time):
+//Digests[I] is the raw SHA-256 of piece I; every piece is PieceBytes but the last. The same answer OfContent gives
+//for those bytes; "" when the digests cannot be those bytes' (a count that does not match Total).
+std::string OfPieces(const std::vector<std::array<unsigned char, 32>> &Digests, uint64_t Total);
 
 //SHA-256 of bytes given piece by piece (a file written as it is made, named by its content): Final gives what Sha256
 //gives for all of them at once.

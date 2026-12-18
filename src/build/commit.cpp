@@ -1,0 +1,206 @@
+#include "commit.h"
+#include "cid.h"
+#include "hasher.h"
+#include "node10.h"
+#include "parallel.h"
+#include "store.h"
+#include "unit.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <regex>
+#include <unordered_set>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace Build
+{
+
+namespace fs = std::filesystem;
+
+std::string EncName(const std::string &S)
+{
+    static const std::regex Tok("%[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z0-9_]+)?%");
+    auto Esc = [](const std::string &P) {
+        std::string O;
+        for (char C : P) { if (C == '%') O += "%25"; else if (C == '#') O += "%23"; else if (C == ':') O += "%3A"; else O += C; }
+        return O;
+    };
+    std::string Out;
+    size_t I = 0;
+    for (auto It = std::sregex_iterator(S.begin(), S.end(), Tok); It != std::sregex_iterator(); ++It)
+    {
+        Out += Esc(S.substr(I, static_cast<size_t>(It->position()) - I));
+        Out += It->str();
+        I = static_cast<size_t>(It->position() + It->length());
+    }
+    return Out + Esc(S.substr(I));
+}
+
+namespace {
+
+struct Entry
+{
+    std::string Rel;               // path in the folder
+    enum Kind { File, Dir, Link } K = File;
+    std::string Target;            // a link's
+    bool Exec = false;
+    Hashed H;
+};
+
+bool SafeLabel(const std::string &L)
+{
+    if (L.empty() || L.size() > 120 || L.front() == '.' || L.find('/') != std::string::npos) return false;
+    return std::none_of(L.begin(), L.end(), [](char C) { return static_cast<unsigned char>(C) < 0x20 || std::strchr("\\:*?\"<>|", C); });
+}
+
+bool WriteFileAtomic(const std::string &Path, const std::string &Bytes, std::string *Error)
+{
+    const std::string Tmp = Path + ".tmp";
+    const int Fd = ::open(Tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    bool Ok = Fd >= 0;
+    for (size_t At = 0; Ok && At < Bytes.size();)
+    {
+        const ssize_t W = ::write(Fd, Bytes.data() + At, Bytes.size() - At);
+        if (W < 0 && errno == EINTR) continue;
+        if (W <= 0) Ok = false; else At += static_cast<size_t>(W);
+    }
+    Ok = Ok && ::fsync(Fd) == 0;
+    if (Fd >= 0) ::close(Fd);
+    if (!Ok || ::rename(Tmp.c_str(), Path.c_str()) != 0) { ::unlink(Tmp.c_str()); if (Error) *Error = Path + ": cannot be written"; return false; }
+    return true;
+}
+
+} // namespace
+
+bool CommitFolder(const std::string &Folder, const std::string &Package, const std::string &Label, Table *Store,
+                  CommitResult *Out, std::string *Error, int Level)
+{
+    CommitResult R;
+    if (!SafeLabel(Label)) { if (Error) *Error = "a label that cannot name a file: " + Label; return false; }
+    std::error_code Ec;
+    if (!fs::is_directory(Folder, Ec)) { if (Error) *Error = Folder + ": not a folder"; return false; }
+    fs::create_directories(Package, Ec);
+    R.Node = Package + "/" + Label + ".json";
+    const std::string UnitPath = Package + "/" + Label + ".vgtz";
+    if (fs::exists(R.Node, Ec) || fs::exists(UnitPath, Ec)) { if (Error) *Error = Label + ": the package has a node or unit of that name"; return false; }
+
+    // 1. the folder, in path order (links not followed: a link is a state of its own)
+    std::vector<Entry> E;
+    const fs::path Base = fs::absolute(Folder, Ec).lexically_normal();
+    for (auto It = fs::recursive_directory_iterator(Base, fs::directory_options::none, Ec); !Ec && It != fs::recursive_directory_iterator(); It.increment(Ec))
+    {
+        Entry X;
+        X.Rel = It->path().lexically_relative(Base).generic_string();     // (never fs::relative: it follows links)
+        const auto St = It->symlink_status(Ec);
+        if (fs::is_symlink(St)) { X.K = Entry::Link; X.Target = fs::read_symlink(It->path(), Ec).generic_string(); }
+        else if (fs::is_directory(St)) { if (!fs::is_empty(It->path(), Ec)) continue; X.K = Entry::Dir; }
+        else if (fs::is_regular_file(St)) X.Exec = (St.permissions() & fs::perms::owner_exec) != fs::perms::none;
+        else continue;
+        E.push_back(std::move(X));
+    }
+    if (Ec) { if (Error) *Error = Folder + ": " + Ec.message(); return false; }
+    std::sort(E.begin(), E.end(), [](const Entry &A, const Entry &B) { return A.Rel < B.Rel; });
+
+    // 2. every file hashed once (files in parallel; each read in place, pages dropped behind)
+    std::vector<std::string> Errs(E.size());
+    Parallel::For(E.size(), [&](size_t I) {
+        if (E[I].K == Entry::File) E[I].H = HashFile(Folder + "/" + E[I].Rel, 1, &Errs[I]);
+    });
+    for (const std::string &X : Errs) if (!X.empty()) { if (Error) *Error = X; return false; }
+
+    // 3. the unit: a line for each CID nothing makes yet
+    const std::string Work = Package + "/.vgbuild-" + std::to_string(::getpid());
+    UnitWriter U(Work, Level);
+    std::vector<const Entry *> New;                         // the files whose CID nothing makes yet, first address each
+    {
+        std::unordered_set<std::string> Seen;
+        for (const Entry &X : E)
+        {
+            if (X.K != Entry::File) continue;
+            ++R.Files; R.Bytes += X.H.Size;
+            std::string Ignored;
+            if (Store && Store->Get(KeyOf(KindNode, "made:" + X.H.Cid), &Ignored)) continue;
+            if (!Seen.insert(X.H.Cid).second) continue;
+            New.push_back(&X);
+            ++R.NewFiles; R.NewBytes += X.H.Size;
+        }
+    }
+    // Small files in parallel, one thread each; big ones one at a time, each by every thread (its frames in parallel).
+    constexpr uint64_t Big = 8u << 20;
+    std::vector<std::string> AddErr(New.size());
+    Parallel::For(New.size(), [&](size_t I) {
+        if (New[I]->H.Size < Big) U.AddNew(New[I]->Rel, New[I]->H, Folder + "/" + New[I]->Rel, &AddErr[I], 1);
+    });
+    for (size_t I = 0; I < New.size(); ++I)
+        if (New[I]->H.Size >= Big) U.AddNew(New[I]->Rel, New[I]->H, Folder + "/" + New[I]->Rel, &AddErr[I]);
+    for (const std::string &X : AddErr) if (!X.empty()) { fs::remove_all(Work, Ec); if (Error) *Error = X; return false; }
+    std::vector<std::string> NewCids;                       // what this unit makes (the store learns only these)
+    for (const Entry *X : New) NewCids.push_back(X->H.Cid);
+
+    // 4. the node: LABEL, then FILES in the order convert10 writes them (by address, case folded)
+    nlohmann::ordered_json Node;
+    Node["LABEL"] = Label;
+    std::vector<std::pair<std::string, nlohmann::ordered_json>> Files;
+    for (const Entry &X : E)
+    {
+        nlohmann::ordered_json V;
+        if (X.K == Entry::Dir) V = nlohmann::ordered_json::object();
+        else if (X.K == Entry::Link) V = nlohmann::ordered_json{ { "LINK", X.Target } };
+        else { V = nlohmann::ordered_json::array({ X.H.Size, X.H.Cid }); if (X.Exec) V.push_back("755"); }
+        Files.emplace_back(EncName(X.Rel), std::move(V));
+    }
+    std::stable_sort(Files.begin(), Files.end(), [](const auto &A, const auto &B) {
+        std::string La = A.first, Lb = B.first;
+        std::transform(La.begin(), La.end(), La.begin(), [](unsigned char C) { return std::tolower(C); });
+        std::transform(Lb.begin(), Lb.end(), Lb.begin(), [](unsigned char C) { return std::tolower(C); });
+        return La < Lb;
+    });
+    if (!Files.empty())
+    {
+        nlohmann::ordered_json F = nlohmann::ordered_json::object();
+        for (auto &[K, V] : Files) F[K] = std::move(V);
+        Node["FILES"] = std::move(F);
+    }
+    if (const std::string Why = Node10::Check(Node); !Why.empty()) { fs::remove_all(Work, Ec); if (Error) *Error = "the node is not valid gen 10: " + Why; return false; }
+    const std::string Bytes = Node10::Canonical(Node);
+
+    // 5. write: the unit, then the node (a node never names a CID nothing makes), then the store
+    std::string UErr;
+    if (U.Finish(UnitPath, &UErr)) { R.Unit = UnitPath; R.UnitBytes = fs::file_size(UnitPath, Ec); }
+    else if (!UErr.empty()) { fs::remove_all(Work, Ec); if (Error) *Error = UErr; return false; }
+    fs::remove_all(Work, Ec);
+    if (!WriteFileAtomic(R.Node, Bytes, Error)) { if (!R.Unit.empty()) fs::remove(R.Unit, Ec); return false; }
+    {
+        const int D = ::open(Package.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (D >= 0) { ::fsync(D); ::close(D); }
+    }
+    size_t At = 0;
+    R.NodeCid = Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, K); At += K; return K; });
+    if (Store)
+    {
+        for (const Entry &X : E)
+        {
+            if (X.K != Entry::File) continue;
+            std::string P;
+            P.reserve(X.H.Pieces.size() * 32);
+            for (const Digest &D : X.H.Pieces) P.append(reinterpret_cast<const char *>(D.data()), 32);
+            Key K;
+            if (KeyOfCid(X.H.Cid, &K)) Store->Put(K, P);                       // pieces: its piece digests
+        }
+        for (const std::string &C : NewCids)                                   // made: which unit makes it
+            Store->Put(KeyOf(KindNode, "made:" + C), Package + "/" + fs::path(R.Unit).filename().string());
+        Store->Put(KeyOf(KindNode, "node:" + R.NodeCid), fs::path(R.Node).filename().string());
+        if (!Store->Flush(Error)) return false;
+    }
+    if (Out) *Out = std::move(R);
+    return true;
+}
+
+} // namespace Build

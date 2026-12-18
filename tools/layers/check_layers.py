@@ -6,6 +6,7 @@
 The layers, lowest first, are the folders of src/ (the same list as VG_LAYERS in CMakeLists.txt):
   base     logging, paths, text and path helpers, threads, the platform seam
   format   the package format: nodes, the index, fold, lowering, validation, CIDs — pure
+  build    the builder (spec 29): commits of nodes and their storage, the content store, the hasher
   net      the IPFS node and the fetch queue
   plan     resolving a launch from the index (the runner chain, variables, persistence, instances)
   library  the catalog: sources, the library index, hydration, publish, covers
@@ -18,7 +19,7 @@ A violation is a file including a header of a later layer. Exit 1 on any; --list
 """
 import argparse, os, re, sys
 
-LAYERS = ['base', 'format', 'net', 'plan', 'library', 'engine', 'app', 'editor', 'ui', 'cli']
+LAYERS = ['base', 'format', 'build', 'net', 'plan', 'library', 'engine', 'app', 'editor', 'ui', 'cli']
 ap = argparse.ArgumentParser()
 ap.add_argument('--src', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src'))
 ap.add_argument('--list', action='store_true')

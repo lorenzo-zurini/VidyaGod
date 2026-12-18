@@ -72,7 +72,7 @@ bool Standalone(const std::string &Name)
     //Pure file work: they read and write only the files their arguments name (a description, a record, a spec's view, a
     //delta made to --out), never the library, the config or the node — so they neither wait for nor hold the data dir.
     static const std::set<std::string> One = { "vfs spec", "vfs ls", "vfs stat", "vfs cat", "vfs df", "vfs zip", "vfs delta",
-                                               "vfs tree", "vfs case", "cid of" };
+                                               "vfs tree", "vfs case", "cid of", "build10 hash", "build10 bench" };
     static const std::set<std::string> Files = { "view ls", "view verify", "tree make", "tree ls", "tree cid" };   // a VIEW, a TREE: only the files named
     return One.count(Name) || Files.count(Name) || Name.rfind("coding ", 0) == 0;
 }

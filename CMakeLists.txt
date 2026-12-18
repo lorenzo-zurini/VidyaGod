@@ -83,7 +83,7 @@ endif()
 # The source tree is one folder per layer, lowest first: each may include only its own and the ones before it
 # (tools/layers/check_layers.py holds every #include to that; ctest: layers). Every folder is on the include path, so
 # a header is named bare ("packagecatalog.h"); src itself too, for the few named by their folder ("cli/cliapp.h").
-set(VG_LAYERS base format net plan library engine app editor ui cli)
+set(VG_LAYERS base format build net plan library engine app editor ui cli)
 set(VG_SRC_DIRS ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/cli)
 foreach(L ${VG_LAYERS})
     list(APPEND VG_SRC_DIRS ${CMAKE_SOURCE_DIR}/src/${L})
@@ -191,6 +191,7 @@ set(SHARED_SOURCES
     src/cli/commands/cmd_vfs.cpp
     src/cli/commands/cmd_coding.cpp
     src/cli/commands/cmd_gen10.cpp
+    src/cli/commands/cmd_build10.cpp
     src/cli/commands/cmd_launch.cpp
     src/cli/commands/cmd_appui.cpp
     src/cli/commands/cmd_controller.cpp
@@ -288,6 +289,11 @@ set(SHARED_SOURCES
     src/format/nodelower.h
     src/format/nodelower.cpp
     src/format/node10.cpp
+    src/build/sha256x8.cpp      # the builder (spec 29): eight SHA-256 lanes at once
+    src/build/hasher.cpp        # the builder: bytes to their CID, piece by piece
+    src/build/store.cpp         # the builder: the content store, sorted runs on disk
+    src/build/unit.cpp          # the builder: a commit's storage, a VGTREE 2 tree
+    src/build/commit.cpp        # the builder: a commit, a node and its unit
     src/format/contentfile.h
     src/format/contentfile.cpp
     src/format/nodefiles.h
@@ -570,6 +576,9 @@ add_executable(vg_tests
     tests/test_parallel.cpp
     tests/test_progress.cpp
     tests/test_storagelisting.cpp
+    tests/test_buildhasher.cpp
+    tests/test_buildstore.cpp
+    tests/test_buildcommit.cpp
     src/format/manifestmodel.cpp
     src/format/launchtree.cpp
     src/format/fold.cpp
@@ -591,6 +600,11 @@ add_executable(vg_tests
     src/engine/codedcache.cpp      # a predicted coded record's plain twin (Qt-free; the mount passes the cache)
     src/format/cidcache.cpp        # gen 10: a package folder's storage by CID, the recipes a launch reads
     src/format/storagelisting.cpp  # gen 10: a package's storage as shared (<package>/.vgstorage)
+    src/build/sha256x8.cpp
+    src/build/hasher.cpp
+    src/build/store.cpp
+    src/build/unit.cpp
+    src/build/commit.cpp
     src/editor/pkggraph.cpp
     src/editor/pkglayout.cpp
     src/library/pkgdoc.cpp

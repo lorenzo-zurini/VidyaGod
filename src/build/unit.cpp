@@ -1,0 +1,287 @@
+#include "unit.h"
+
+#include <zstd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <thread>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace Build
+{
+
+namespace fs = std::filesystem;
+
+// ---- CRC-32, slicing by eight --------------------------------------------------------------------------------------
+
+namespace {
+struct CrcTables
+{
+    uint32_t T[8][256];
+    CrcTables()
+    {
+        for (uint32_t I = 0; I < 256; ++I)
+        {
+            uint32_t C = I;
+            for (int K = 0; K < 8; ++K) C = C & 1 ? 0xEDB88320u ^ (C >> 1) : C >> 1;
+            T[0][I] = C;
+        }
+        for (uint32_t I = 0; I < 256; ++I)
+            for (int S = 1; S < 8; ++S) T[S][I] = (T[S - 1][I] >> 8) ^ T[0][T[S - 1][I] & 0xFF];
+    }
+};
+const CrcTables &Tables() { static const CrcTables C; return C; }
+}
+
+uint32_t Crc32(uint32_t Crc, const void *Data, size_t N)
+{
+    const auto &T = Tables().T;
+    const auto *P = static_cast<const unsigned char *>(Data);
+    uint32_t C = ~Crc;
+    for (; N >= 8; P += 8, N -= 8)
+    {
+        uint32_t A, B;
+        std::memcpy(&A, P, 4); std::memcpy(&B, P + 4, 4);
+        A ^= C;
+        C = T[7][A & 0xFF] ^ T[6][(A >> 8) & 0xFF] ^ T[5][(A >> 16) & 0xFF] ^ T[4][A >> 24] ^
+            T[3][B & 0xFF] ^ T[2][(B >> 8) & 0xFF] ^ T[1][(B >> 16) & 0xFF] ^ T[0][B >> 24];
+    }
+    while (N--) C = T[0][(C ^ *P++) & 0xFF] ^ (C >> 8);
+    return ~C;
+}
+
+// ---- helpers -------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr size_t Frame = 256 * 1024;                         // a seekable frame's input (vgtree::kZstdFrame)
+constexpr uint32_t Skippable = 0x184D2A5E, SeekMagic = 0x8F92EAB1;
+
+bool WriteAll(int Fd, const void *P, size_t N)
+{
+    const auto *C = static_cast<const char *>(P);
+    while (N) { const ssize_t W = ::write(Fd, C, N); if (W < 0) { if (errno == EINTR) continue; return false; } C += W; N -= static_cast<size_t>(W); }
+    return true;
+}
+
+void Le(std::string &O, uint64_t V, int Bytes) { for (int I = 0; I < Bytes; ++I) O += static_cast<char>(V >> (8 * I)); }
+
+// The seekable zstd of N bytes at P into Fd: frames compressed by up to T threads at once, written in order, with the
+// CRC-32 and size of what was written. Memory: a window of compressed frames (4 per thread), never the whole input.
+bool SeekableTo(const unsigned char *P, uint64_t N, int Level, unsigned T, int Fd, uint32_t *Crc, uint64_t *Written, std::string *Error)
+{
+    const uint64_t Frames = std::max<uint64_t>(1, (N + Frame - 1) / Frame);
+    const size_t Bound = ZSTD_compressBound(Frame);
+    const size_t Window = std::max<size_t>(4, size_t(T) * 4);
+    std::vector<std::vector<unsigned char>> Slot(Window, std::vector<unsigned char>(Bound));
+    std::vector<size_t> Len(Window, 0);
+    std::vector<int> State(Window, 0);                      // 0 free, 1 compressing, 2 ready
+    std::vector<uint64_t> SlotFrame(Window, 0);
+    std::vector<std::pair<uint32_t, uint32_t>> Seek(Frames);
+    std::mutex Mu;
+    std::condition_variable Cv;
+    uint64_t NextTake = 0, NextWrite = 0;
+    bool Failed = false;
+    std::string Err;
+
+    auto Worker = [&] {
+        ZSTD_CCtx *Cx = ZSTD_createCCtx();
+        if (!Cx || ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_compressionLevel, Level)) || ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_checksumFlag, 1)))
+        { std::lock_guard<std::mutex> G(Mu); Failed = true; Err = "no zstd context"; Cv.notify_all(); if (Cx) ZSTD_freeCCtx(Cx); return; }
+        for (;;)
+        {
+            uint64_t F; size_t S;
+            {
+                std::unique_lock<std::mutex> G(Mu);
+                Cv.wait(G, [&] { return Failed || NextTake >= Frames || State[NextTake % Window] == 0; });
+                if (Failed || NextTake >= Frames) break;
+                F = NextTake++; S = F % Window; State[S] = 1; SlotFrame[S] = F;
+            }
+            const uint64_t At = F * Frame;
+            const size_t In = static_cast<size_t>(std::min<uint64_t>(Frame, N - std::min(N, At)));
+            const size_t C = ZSTD_compress2(Cx, Slot[S].data(), Bound, P + At, In);
+            std::lock_guard<std::mutex> G(Mu);
+            if (ZSTD_isError(C)) { Failed = true; Err = "a frame did not compress"; }
+            else { Len[S] = C; State[S] = 2; Seek[F] = { static_cast<uint32_t>(C), static_cast<uint32_t>(In) }; }
+            Cv.notify_all();
+        }
+        ZSTD_freeCCtx(Cx);
+    };
+    std::vector<std::thread> Pool;
+    for (unsigned I = 0; I < std::max(1u, T); ++I) Pool.emplace_back(Worker);
+    uint32_t C = 0; uint64_t W = 0;
+    while (NextWrite < Frames)
+    {
+        const size_t S = NextWrite % Window;
+        std::unique_lock<std::mutex> G(Mu);
+        Cv.wait(G, [&] { return Failed || (State[S] == 2 && SlotFrame[S] == NextWrite); });
+        if (Failed) break;
+        G.unlock();
+        C = Crc32(C, Slot[S].data(), Len[S]);
+        if (!WriteAll(Fd, Slot[S].data(), Len[S])) { G.lock(); Failed = true; Err = "a frame was not written"; Cv.notify_all(); break; }
+        W += Len[S];
+        G.lock();
+        State[S] = 0; ++NextWrite;
+        Cv.notify_all();
+    }
+    for (auto &Th : Pool) Th.join();
+    if (Failed) { if (Error) *Error = Err; return false; }
+    std::string Tab;
+    Le(Tab, Skippable, 4); Le(Tab, Frames * 8 + 9, 4);
+    for (const auto &[Cl, Dl] : Seek) { Le(Tab, Cl, 4); Le(Tab, Dl, 4); }
+    Le(Tab, Frames, 4); Tab += '\0'; Le(Tab, SeekMagic, 4);
+    C = Crc32(C, Tab.data(), Tab.size());
+    if (!WriteAll(Fd, Tab.data(), Tab.size())) { if (Error) *Error = "the seek table was not written"; return false; }
+    *Crc = C; *Written = W + Tab.size();
+    return true;
+}
+
+} // namespace
+
+// ---- the writer ----------------------------------------------------------------------------------------------------
+
+UnitWriter::UnitWriter(std::string W, int L, unsigned T)
+    : Work(std::move(W)), Level(L), Threads(T ? T : std::max(1u, std::thread::hardware_concurrency()))
+{
+    std::error_code Ec;
+    fs::create_directories(Work, Ec);
+}
+
+UnitWriter::~UnitWriter()
+{
+    std::error_code Ec;
+    for (const Member &M : Members) fs::remove(M.Path, Ec);
+}
+
+uint64_t UnitWriter::MemberBytes() const
+{
+    std::lock_guard<std::mutex> G(Mu);
+    uint64_t N = 0;
+    for (const Member &M : Members) N += M.Size;
+    return N;
+}
+
+bool UnitWriter::AddNew(const std::string &Address, const Hashed &H, const std::string &Source, std::string *Error, unsigned T)
+{
+    if (Address.empty() || Address.size() > 4096 || Address.find_first_of(std::string("\t\n\r\0", 4)) != std::string::npos)
+    { if (Error) *Error = "an address the table cannot hold: " + Address.substr(0, 200); return false; }
+    {
+        std::lock_guard<std::mutex> G(Mu);
+        if (!Made.insert(H.Cid).second) return true;                              // one maker per CID
+    }
+    std::string Text = "new\t" + Address + "\t" + std::to_string(H.Size) + "\t" + H.Cid + "\t";
+    if (H.Size == 0) { std::lock_guard<std::mutex> G(Mu); Table.push_back({ Address, Text + "-\n" }); return true; }
+
+    const int In = ::open(Source.c_str(), O_RDONLY | O_CLOEXEC);
+    if (In < 0) { if (Error) *Error = Source + ": " + std::strerror(errno); return false; }
+    void *Map = ::mmap(nullptr, H.Size, PROT_READ, MAP_PRIVATE, In, 0);
+    ::close(In);
+    if (Map == MAP_FAILED) { if (Error) *Error = Source + ": " + std::strerror(errno); return false; }
+    ::madvise(Map, H.Size, MADV_SEQUENTIAL);
+    Member M;
+    M.Name = "add/" + H.Cid + ".zst";
+    M.Path = Work + "/" + H.Cid + ".zst";
+    const int Out = ::open(M.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    bool Ok = Out >= 0 && SeekableTo(static_cast<const unsigned char *>(Map), H.Size, Level, T ? T : Threads, Out, &M.Crc, &M.Size, Error);
+    if (Out >= 0) ::close(Out);
+    ::munmap(Map, H.Size);
+    if (!Ok) { if (Error && Error->empty()) *Error = M.Path + ": cannot be written"; return false; }
+    std::lock_guard<std::mutex> G(Mu);
+    Members.push_back(M);
+    Table.push_back({ Address, Text + M.Name + "\n" });
+    return true;
+}
+
+bool UnitWriter::Finish(const std::string &OutPath, std::string *Error)
+{
+    if (Error) Error->clear();
+    if (Table.empty()) return false;
+    std::sort(Table.begin(), Table.end(), [](const Line &A, const Line &B) { return A.Address < B.Address; });
+    std::string Tree = "VGTREE 2\n";
+    for (const Line &L : Table) Tree += L.Text;
+    if (Tree.size() > (256u << 20) || Table.size() > (1u << 22)) { if (Error) *Error = "the table is over the spec's limits (26.3)"; return false; }
+    std::sort(Members.begin(), Members.end(), [](const Member &A, const Member &B) {
+        auto Rank = [](const std::string &N) { return N.rfind("add/", 0) == 0 ? 0 : N.rfind("patch/", 0) == 0 ? 1 : N.rfind("rec/", 0) == 0 ? 2 : 3; };
+        return Rank(A.Name) != Rank(B.Name) ? Rank(A.Name) < Rank(B.Name) : A.Name < B.Name;
+    });
+
+    const std::string Tmp = OutPath + ".tmp";
+    const int Fd = ::open(Tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (Fd < 0) { if (Error) *Error = Tmp + ": " + std::strerror(errno); return false; }
+    struct Entry { std::string Name; uint64_t Size, Offset; uint32_t Crc; };
+    std::vector<Entry> Dir;
+    uint64_t At = 0;
+    bool Ok = true;
+    const uint16_t DosDate = (0 << 9) | (1 << 5) | 1;       // 1980-01-01, 00:00:00
+    auto Local = [&](const std::string &Name, uint64_t Size, uint32_t Crc) {
+        const bool Z64 = Size >= 0xFFFFFFFFu;
+        std::string H;
+        Le(H, 0x04034b50, 4); Le(H, Z64 ? 45 : 20, 2);
+        bool Ascii = std::all_of(Name.begin(), Name.end(), [](char C) { return static_cast<unsigned char>(C) < 0x80; });
+        Le(H, Ascii ? 0 : 0x0800, 2); Le(H, 0, 2); Le(H, 0, 2); Le(H, DosDate, 2); Le(H, Crc, 4);
+        Le(H, Z64 ? 0xFFFFFFFFu : Size, 4); Le(H, Z64 ? 0xFFFFFFFFu : Size, 4);
+        Le(H, Name.size(), 2); Le(H, Z64 ? 20 : 0, 2);
+        H += Name;
+        if (Z64) { Le(H, 0x0001, 2); Le(H, 16, 2); Le(H, Size, 8); Le(H, Size, 8); }
+        Dir.push_back({ Name, Size, At, Crc });
+        Ok = Ok && WriteAll(Fd, H.data(), H.size());
+        At += H.size();
+    };
+    Local("TREE.txt", Tree.size(), Crc32(0, Tree.data(), Tree.size()));
+    Ok = Ok && WriteAll(Fd, Tree.data(), Tree.size());
+    At += Tree.size();
+    for (const Member &M : Members)
+    {
+        Local(M.Name, M.Size, M.Crc);
+        const int In = ::open(M.Path.c_str(), O_RDONLY | O_CLOEXEC);
+        uint64_t Left = M.Size;
+        while (Ok && In >= 0 && Left) { const ssize_t C = ::copy_file_range(In, nullptr, Fd, nullptr, Left, 0); if (C <= 0) Ok = false; else Left -= static_cast<uint64_t>(C); }
+        if (In < 0 || Left) Ok = false;
+        if (In >= 0) ::close(In);
+        At += M.Size;
+    }
+    const uint64_t CdAt = At;
+    std::string Cd;
+    for (const Entry &E : Dir)
+    {
+        const bool Z64S = E.Size >= 0xFFFFFFFFu, Z64O = E.Offset >= 0xFFFFFFFFu;
+        std::string X;
+        if (Z64S || Z64O) { std::string V; if (Z64S) { Le(V, E.Size, 8); Le(V, E.Size, 8); } if (Z64O) Le(V, E.Offset, 8); Le(X, 0x0001, 2); Le(X, V.size(), 2); X += V; }
+        bool Ascii = std::all_of(E.Name.begin(), E.Name.end(), [](char C) { return static_cast<unsigned char>(C) < 0x80; });
+        Le(Cd, 0x02014b50, 4); Le(Cd, (3 << 8) | (X.empty() ? 20 : 45), 2); Le(Cd, X.empty() ? 20 : 45, 2);
+        Le(Cd, Ascii ? 0 : 0x0800, 2); Le(Cd, 0, 2); Le(Cd, 0, 2); Le(Cd, DosDate, 2); Le(Cd, E.Crc, 4);
+        Le(Cd, Z64S ? 0xFFFFFFFFu : E.Size, 4); Le(Cd, Z64S ? 0xFFFFFFFFu : E.Size, 4);
+        Le(Cd, E.Name.size(), 2); Le(Cd, X.size(), 2); Le(Cd, 0, 2); Le(Cd, 0, 2); Le(Cd, 0, 2); Le(Cd, 0, 4);
+        Le(Cd, Z64O ? 0xFFFFFFFFu : E.Offset, 4);
+        Cd += E.Name; Cd += X;
+    }
+    const bool Z64End = Dir.size() >= 0xFFFF || CdAt >= 0xFFFFFFFFu || Cd.size() >= 0xFFFFFFFFu;
+    std::string End;
+    if (Z64End)
+    {
+        const uint64_t Z64At = CdAt + Cd.size();
+        Le(End, 0x06064b50, 4); Le(End, 44, 8); Le(End, 45, 2); Le(End, 45, 2); Le(End, 0, 4); Le(End, 0, 4);
+        Le(End, Dir.size(), 8); Le(End, Dir.size(), 8); Le(End, Cd.size(), 8); Le(End, CdAt, 8);
+        Le(End, 0x07064b50, 4); Le(End, 0, 4); Le(End, Z64At, 8); Le(End, 1, 4);
+    }
+    Le(End, 0x06054b50, 4); Le(End, 0, 2); Le(End, 0, 2);
+    Le(End, Z64End ? 0xFFFF : Dir.size(), 2); Le(End, Z64End ? 0xFFFF : Dir.size(), 2);
+    Le(End, Z64End ? 0xFFFFFFFFu : Cd.size(), 4); Le(End, Z64End ? 0xFFFFFFFFu : CdAt, 4); Le(End, 0, 2);
+    Ok = Ok && WriteAll(Fd, Cd.data(), Cd.size()) && WriteAll(Fd, End.data(), End.size()) && ::fsync(Fd) == 0;
+    ::close(Fd);
+    if (!Ok || ::rename(Tmp.c_str(), OutPath.c_str()) != 0) { ::unlink(Tmp.c_str()); if (Error) *Error = OutPath + ": cannot be written"; return false; }
+    const int D = ::open(fs::path(OutPath).parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (D >= 0) { ::fsync(D); ::close(D); }
+    return true;
+}
+
+} // namespace Build

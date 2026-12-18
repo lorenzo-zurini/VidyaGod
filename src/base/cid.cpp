@@ -71,9 +71,15 @@ std::string Base32Lower(const std::string &In)       // RFC 4648 alphabet, lower
 
 std::string Sha256(const std::string &Bytes)
 {
+    std::string Out(32, '\0');
+    Sha256Into(Bytes.data(), Bytes.size(), reinterpret_cast<unsigned char *>(Out.data()));
+    return Out;
+}
+
+void Sha256Into(const void *Data, size_t N, unsigned char Out[32])
+{
     std::array<uint32_t, 8> H = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
-    const auto *P = reinterpret_cast<const unsigned char *>(Bytes.data());
-    const size_t N = Bytes.size();
+    const auto *P = static_cast<const unsigned char *>(Data);
     size_t I = 0;
     for (; I + 64 <= N; I += 64) Block(H, P + I);
     unsigned char Tail[128] = {};
@@ -85,10 +91,8 @@ std::string Sha256(const std::string &Bytes)
     for (int J = 0; J < 8; ++J) Tail[TailLen - 1 - J] = static_cast<unsigned char>(BitLen >> (8 * J));
     Block(H, Tail);
     if (TailLen == 128) Block(H, Tail + 64);
-    std::string Out(32, '\0');
     for (int J = 0; J < 8; ++J)
-        for (int B = 0; B < 4; ++B) Out[4 * J + B] = static_cast<char>(H[J] >> (24 - 8 * B));
-    return Out;
+        for (int B = 0; B < 4; ++B) Out[4 * J + B] = static_cast<unsigned char>(H[J] >> (24 - 8 * B));
 }
 
 Sha256Stream::Sha256Stream() : H{ 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 } {}
@@ -192,23 +196,25 @@ Link Parent(const std::vector<Link> &Children)
 }
 }
 
-std::string OfContent(const std::function<size_t(char *, size_t)> &Read, uint64_t *Size)
+std::string OfPieces(const std::vector<std::array<unsigned char, 32>> &Digests, uint64_t Total)
 {
-    constexpr size_t Chunk = 256 * 1024, MaxLinks = 174;
-    std::vector<Link> Level;
-    std::string Buf(Chunk, '\0');
-    uint64_t Total = 0;
-    for (;;)
+    constexpr size_t MaxLinks = 174;
+    const uint64_t Want = Total == 0 ? 0 : (Total + PieceBytes - 1) / PieceBytes;
+    if (Digests.size() != Want) return std::string();
+    const std::string Raw("\x01\x55\x12\x20", 4);    // CIDv1 · raw · sha2-256, 32 bytes
+    if (Digests.empty())
     {
-        size_t Got = 0;
-        while (Got < Chunk) { const size_t N = Read(Buf.data() + Got, Chunk - Got); if (N == 0) break; Got += N; }
-        if (Got == 0) break;
-        Total += Got;
-        Level.push_back({ std::string("\x01\x55\x12\x20", 4) + Sha256(Buf.substr(0, Got)), Got, Got });
-        if (Got < Chunk) break;
+        unsigned char D[32];
+        Sha256Into("", 0, D);
+        return "b" + Base32Lower(Raw + std::string(reinterpret_cast<const char *>(D), 32));
     }
-    if (Size) *Size = Total;
-    if (Level.empty()) return "b" + Base32Lower(std::string("\x01\x55\x12\x20", 4) + Sha256(std::string()));
+    std::vector<Link> Level;
+    Level.reserve(Digests.size());
+    for (size_t I = 0; I < Digests.size(); ++I)
+    {
+        const uint64_t Got = I + 1 < Digests.size() ? PieceBytes : Total - uint64_t(PieceBytes) * (Digests.size() - 1);
+        Level.push_back({ Raw + std::string(reinterpret_cast<const char *>(Digests[I].data()), 32), Got, Got });
+    }
     if (Level.size() == 1) return "b" + Base32Lower(Level[0].Mh);
     while (Level.size() > 1)
     {
@@ -218,6 +224,25 @@ std::string OfContent(const std::function<size_t(char *, size_t)> &Read, uint64_
         Level.swap(Up);
     }
     return Base58(Level[0].Mh);
+}
+
+std::string OfContent(const std::function<size_t(char *, size_t)> &Read, uint64_t *Size)
+{
+    std::vector<std::array<unsigned char, 32>> Digests;
+    std::string Buf(PieceBytes, '\0');
+    uint64_t Total = 0;
+    for (;;)
+    {
+        size_t Got = 0;
+        while (Got < PieceBytes) { const size_t N = Read(Buf.data() + Got, PieceBytes - Got); if (N == 0) break; Got += N; }
+        if (Got == 0) break;
+        Total += Got;
+        Digests.emplace_back();
+        Sha256Into(Buf.data(), Got, Digests.back().data());
+        if (Got < PieceBytes) break;
+    }
+    if (Size) *Size = Total;
+    return OfPieces(Digests, Total);
 }
 
 std::string OfFile(const std::string &Path, uint64_t *Size)
