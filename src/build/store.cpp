@@ -313,6 +313,7 @@ bool Table::Get(const Key &K, std::string *Value) const
         if (!R->MayHave(K)) continue;
         const uint64_t I = R->Find(K);
         if (I == R->N) continue;
+        Reads.fetch_add(1, std::memory_order_relaxed);
         if (!R->Entries[I].Live) return false;
         if (Value) *Value = std::string(R->Value(I));
         return true;

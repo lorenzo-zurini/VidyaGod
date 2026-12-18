@@ -2,6 +2,7 @@
 #define BUILD_STORE_H
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <cstddef>
 #include <cstdint>
@@ -67,6 +68,8 @@ public:
     template <typename Fn> void ForEach(Fn &&F) const;
 
     size_t RunCount() const;
+    // How many Gets have read a run so far (what a reader costs: Diff and prefix reads are held to it).
+    uint64_t RunReads() const { return Reads.load(); }
     static constexpr size_t BufferBytes = 4 << 20;
 
     struct Run;   // one mapped run file (store.cpp)
@@ -82,6 +85,7 @@ private:
     std::shared_ptr<const std::vector<std::shared_ptr<const Run>>> Runs;   // newest first
     uint64_t NextSeq = 1;
     int LockFd = -1;
+    mutable std::atomic<uint64_t> Reads{ 0 };
 };
 
 template <typename Fn> void Table::ForEach(Fn &&F) const

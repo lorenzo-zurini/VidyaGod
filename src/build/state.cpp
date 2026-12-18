@@ -238,12 +238,18 @@ bool StateReader::Get(const std::string &Path, StateEntry *Out) const
 
 std::vector<Key> StateReader::Leaves() const
 {
+    // Only chunks above the leaves are read: a chunk at level 1 names its leaves, which are listed unopened.
     std::vector<Key> Out;
     std::function<void(const Key &)> Walk = [&](const Key &K) {
         Chunk C;
         if (!C.Load(S, K)) return;
-        if (C.Level == 0) { Out.push_back(K); return; }
-        for (const auto &[Kk, V] : C.E) { Key Ck; uint64_t Below; if (ChildOf(V, &Ck, &Below)) Walk(Ck); }
+        if (C.Level == 0) { Out.push_back(K); return; }      // (only the root can be a leaf read here)
+        for (const auto &[Kk, V] : C.E)
+        {
+            Key Ck; uint64_t Below;
+            if (!ChildOf(V, &Ck, &Below)) continue;
+            if (C.Level == 1) Out.push_back(Ck); else Walk(Ck);
+        }
     };
     if (Good) Walk(Root);
     return Out;

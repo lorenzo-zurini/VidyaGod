@@ -16,9 +16,9 @@ using json = nlohmann::ordered_json;
 bool EntryOfValue(const std::string &Path, const json &V, StateEntry *E)
 {
     E->Path = Path; E->Size = 0; E->Cid.clear(); E->Mode.clear(); E->Target.clear();
-    if (V.is_array() && (V.size() == 2 || V.size() == 3) && V[0].is_number_unsigned() && V[1].is_string())
+    if (V.is_array() && (V.size() == 2 || V.size() == 3) && V[0].is_number_integer() && V[0].get<int64_t>() >= 0 && V[1].is_string())
     {
-        E->K = StateEntry::File; E->Size = V[0].get<uint64_t>(); E->Cid = V[1].get<std::string>();
+        E->K = StateEntry::File; E->Size = V[0].is_number_unsigned() ? V[0].get<uint64_t>() : static_cast<uint64_t>(V[0].get<int64_t>()); E->Cid = V[1].get<std::string>();
         if (V.size() == 3) { if (!V[2].is_string()) return false; E->Mode = V[2].get<std::string>(); }
         return true;
     }

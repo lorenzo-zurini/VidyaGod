@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -244,5 +245,85 @@ TEST(a_changed_file_is_a_patch_over_its_parent_and_chains_stay_shallow)
     std::set<std::string> Made;
     for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
     for (const std::string &C : Need) CHECK(Made.count(C) == 1);
+    fs::remove_all(R);
+}
+
+// Teeth: a chunk boundary that hashes the value as well as the path moves when only values change; a tree shape that
+// differs (one salt for every level, a single-child top kept) gives another root for the same entries, so a state could
+// not be found again by its content on another machine or another build of the app. The root is pinned.
+TEST(a_states_shape_depends_on_its_paths_only_and_is_pinned)
+{
+    const std::string R = Root("shape");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    std::map<std::string, Build::StateEntry> A, B;
+    for (uint32_t I = 0; I < 20000; ++I) { A[PathOf(I)] = FileE(PathOf(I), I); B[PathOf(I)] = FileE(PathOf(I), I + 1000000); }
+    const auto La = Build::StateReader(*S, BuildOf(*S, A)).Leaves(), Lb = Build::StateReader(*S, BuildOf(*S, B)).Leaves();
+    CHECK(La.size() == Lb.size());                                          // every value changed, no boundary moved
+    std::map<std::string, Build::StateEntry> M;
+    for (uint32_t I = 0; I < 1000; ++I) M[PathOf(I)] = FileE(PathOf(I), I);
+    CHECK(Build::StateId(BuildOf(*S, M)) == "state:b4696fcaba184906bb06df999ecda3cab9357f28546dc68568c6ff3b3e64d7e7");
+    for (uint32_t N = 1; N <= 300; N += 7)                                  // a lone leaf is its own root, never wrapped
+    {
+        std::map<std::string, Build::StateEntry> Q;
+        for (uint32_t I = 0; I < N; ++I) Q[PathOf(I)] = FileE(PathOf(I), I);
+        const Build::StateRoot Rt = BuildOf(*S, Q);
+        const auto L = Build::StateReader(*S, Rt).Leaves();
+        CHECK(L.size() != 1 || L[0] == Rt);
+    }
+    fs::remove_all(R);
+}
+
+// Teeth: edits applied in the order a node lists them (case folded) rather than by path drop entries; a resolved state
+// cached by the file's path rather than its bytes' CID returns a stale state for an edited node.
+TEST(applying_files_sorts_them_and_states_are_cached_by_cid)
+{
+    const std::string R = Root("order");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    const nlohmann::ordered_json F = { { "b.txt", nlohmann::ordered_json::array({ 1, Cid1(1) }) }, { "B.txt", nlohmann::ordered_json::array({ 2, Cid1(2) }) },
+                                       { "a.txt", nlohmann::ordered_json::array({ 3, Cid1(3) }) } };
+    std::string Err;
+    const Build::StateRoot Rt = Build::ApplyFiles(*S, nullptr, F, &Err);
+    CHECK(Err.empty());
+    CHECK(Build::StateReader(*S, Rt).Count() == 3);
+    const std::string Node = R + "/n.json";
+    std::ofstream(Node) << R"({"LABEL":"n","FILES":{"a.txt":[1,")" + Cid1(1) + R"("]}})";
+    Build::StateRoot One, Two;
+    CHECK(Build::NodeState(*S, Node, &One, &Err));
+    std::ofstream(Node) << R"({"LABEL":"n","FILES":{"a.txt":[1,")" + Cid1(1) + R"("],"b.txt":[2,")" + Cid1(2) + R"("]}})";
+    CHECK(Build::NodeState(*S, Node, &Two, &Err));
+    CHECK(!(One == Two));
+    CHECK(Build::StateReader(*S, Two).Count() == 2);
+    fs::remove_all(R);
+}
+
+// Teeth: a Diff that opens the leaves two states share, or a prefix read that walks the children before the prefix,
+// costs reads in proportion to the whole state: both are held to a handful here (the store counts its run reads).
+TEST(diff_and_prefix_reads_touch_only_what_they_need)
+{
+    const std::string R = Root("cost");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    std::map<std::string, Build::StateEntry> A;
+    for (uint32_t I = 0; I < 50000; ++I) A[PathOf(I)] = FileE(PathOf(I), I);
+    auto B = A;
+    B[PathOf(25000)] = FileE(PathOf(25000), 999999);
+    const Build::StateRoot Ra = BuildOf(*S, A), Rb = BuildOf(*S, B);
+    CHECK(S->Flush());                                                        // reads now come from runs
+    Build::StateReader Rd(*S, Ra);
+    const size_t Leaves = Rd.Leaves().size();
+    uint64_t Before = S->RunReads();
+    size_t Changes = 0;
+    Build::Diff(*S, Ra, Rb, [&](const Build::StateEntry *, const Build::StateEntry *) { ++Changes; });
+    const uint64_t DiffReads = S->RunReads() - Before;
+    CHECK(Changes == 1);
+    // the two leaf lists (all internal chunks, twice) and the one or two leaves that differ, not every leaf
+    CHECK(DiffReads < Leaves / 2);
+    Before = S->RunReads();
+    size_t Under = 0;
+    Rd.ForEachFrom("dir096/", [&](const Build::StateEntry &) { ++Under; return true; });
+    CHECK(Under > 0);
+    CHECK(S->RunReads() - Before < Leaves / 4);                               // dir096/ sorts last: earlier leaves unread
     fs::remove_all(R);
 }
