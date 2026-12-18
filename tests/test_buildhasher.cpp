@@ -5,6 +5,7 @@
 #include "cid.h"
 #include "hasher.h"
 #include "sha256x8.h"
+#include "unit.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -122,4 +123,32 @@ TEST(of_pieces_refuses_a_count_that_does_not_fit_the_size)
     CHECK(Cid::OfPieces(D, 3 * P + 1).empty());
     CHECK(!Cid::OfPieces(D, 3 * P).empty());
     CHECK(!Cid::OfPieces(D, 2 * P + 1).empty());
+}
+
+// Teeth: a CRC table or slicing step off by anything gives another check value for the standard input.
+TEST(crc32_gives_the_standard_check_value)
+{
+    CHECK(Build::Crc32(0, "123456789", 9) == 0xCBF43926u);
+    const std::string S = Bytes(100003, 9);                  // in two calls as in one
+    CHECK(Build::Crc32(Build::Crc32(0, S.data(), 40000), S.data() + 40000, S.size() - 40000) == Build::Crc32(0, S.data(), S.size()));
+}
+
+// Teeth: the builder's own path (pieces hashed eight at a time, folded by OfPieces) against CIDs Kubo gave (the same
+// answers test_nodefiles holds OfContent to): a tree folded at 175 links, or a level folded early, fails here on its
+// own, not only through OfContent, which now folds with the same OfPieces.
+TEST(the_builders_hasher_gives_kubos_cids)
+{
+    const auto Gen = [](size_t N) { std::string B(N, '\0'); for (size_t I = 0; I < N; ++I) B[I] = static_cast<char>(((I * 131) ^ (I >> 9)) & 0xff); return B; };
+    const std::pair<size_t, const char *> Want[] = {
+        {262145, "QmbfhzgF5fqS9wy7fHdhXKHdkNxJmMAG6Yx3xBq9UFi8H1"},
+        {174 * 262144, "QmNvMSEf5Vf14MZjtgPytiwaENzrdaVAc6jnCEaHwojQWb"},
+        {174 * 262144 + 5, "QmYpu9fMtTrdV6x9AdgU7Vh1CwTxonTjbBVPvYPucsSuRF"},
+        {175 * 262144 * 2 + 77, "QmW8ypoibEkW4yAZ7NCHHNzHEfSW5nqi2S2Rj5oas63MSA"} };
+    for (const auto &[N, C] : Want)
+    {
+        const std::string B = Gen(N);
+        Build::PieceHasher H;
+        H.Feed(B.data(), B.size());
+        CHECK(H.Finish().Cid == std::string(C));
+    }
 }

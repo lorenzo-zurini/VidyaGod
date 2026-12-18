@@ -8,10 +8,15 @@
 #include "commit.h"
 #include "node10.h"
 #include "store.h"
+#include "unit.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <vector>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -63,6 +68,27 @@ std::string MakeFolder(const std::string &R)
     return F;
 }
 
+
+// The members of a STORE zip as its local headers say (name, CRC field, stored bytes), walked from the start: an
+// independent read of what the unit writer wrote (the engine's cache does not check member CRCs).
+struct ZipMember { std::string Name; uint32_t Crc; std::string Data; };
+std::vector<ZipMember> Members(const std::string &Zip)
+{
+    std::vector<ZipMember> Out;
+    auto U16 = [&](size_t At) { return static_cast<uint32_t>(static_cast<unsigned char>(Zip[At]) | (static_cast<unsigned char>(Zip[At + 1]) << 8)); };
+    auto U32 = [&](size_t At) { return U16(At) | (U16(At + 2) << 16); };
+    size_t At = 0;
+    while (At + 30 <= Zip.size() && U32(At) == 0x04034b50)
+    {
+        const uint32_t Crc = U32(At + 14), Size = U32(At + 18), NameLen = U16(At + 26), Extra = U16(At + 28);
+        const std::string Name = Zip.substr(At + 30, NameLen);
+        const size_t Data = At + 30 + NameLen + Extra;
+        Out.push_back({ Name, Crc, Zip.substr(Data, Size) });
+        At = Data + Size;
+    }
+    return Out;
+}
+
 } // namespace
 
 // Teeth: a node naming a CID its unit does not make (a skipped line, a wrong add member, a seek table or zip CRC
@@ -101,6 +127,20 @@ TEST(commit_folder_makes_every_file_the_engine_can_produce_and_check)
     std::map<std::string, int> State;
     for (const auto &P : Produced) State[P.Cid] = std::max(State[P.Cid], P.State);
     for (const std::string &C : Need) CHECK(State.count(C) && State[C] == 1);
+
+    // The unit itself, read independently: TREE.txt first, its lines in bytewise address order, every member's CRC.
+    const auto Ms = Members(Read(Res.Unit));
+    CHECK(!Ms.empty() && Ms[0].Name == "TREE.txt");
+    for (const auto &M : Ms) CHECK(Build::Crc32(0, M.Data.data(), M.Data.size()) == M.Crc);
+    if (!Ms.empty())
+    {
+        std::vector<std::string> Addr;
+        size_t P = Ms[0].Data.find('\n') + 1;
+        CHECK(Ms[0].Data.substr(0, P) == "VGTREE 2\n");
+        while (P < Ms[0].Data.size()) { const size_t E = Ms[0].Data.find('\n', P); const std::string L = Ms[0].Data.substr(P, E - P); const size_t T1 = L.find('\t'); Addr.push_back(L.substr(T1 + 1, L.find('\t', T1 + 1) - T1 - 1)); P = E + 1; }
+        CHECK(Addr.size() == 6);
+        CHECK(std::is_sorted(Addr.begin(), Addr.end()));
+    }
 
     // A second commit of the same bytes: the store knows they are made, so no unit at all.
     Build::CommitResult Again;

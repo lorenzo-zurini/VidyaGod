@@ -108,6 +108,13 @@ TEST(store_compact_merges_to_one_run_in_key_order)
     CHECK(T->RunCount() == 4);
     CHECK(T->Compact());
     CHECK(T->RunCount() == 1);
+    {   // the merged run holds exactly the live records: no overwritten value, no tombstone (u64 count at byte 8)
+        uint64_t Records = 0; int Runs = 0;
+        for (const auto &E : std::filesystem::directory_iterator(D))
+            if (E.path().extension() == ".run") { ++Runs; std::FILE *F = std::fopen(E.path().c_str(), "rb"); std::fseek(F, 8, SEEK_SET); CHECK(std::fread(&Records, 8, 1, F) == 1); std::fclose(F); }
+        CHECK(Runs == 1);
+        CHECK(Records == 3000 - 1);
+    }
     std::vector<Build::Key> Order;
     size_t Live = 0; bool AllNewest = true;
     T->ForEach([&](const Build::Key &Key, std::string_view V) {
