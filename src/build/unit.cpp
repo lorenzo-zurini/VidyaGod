@@ -201,6 +201,100 @@ bool UnitWriter::AddNew(const std::string &Address, const Hashed &H, const std::
     return true;
 }
 
+namespace {
+
+// One zstd frame of the file at P (N bytes) with the base's whole bytes (B, BN) as its prefix, streamed into Fd, with
+// the CRC-32 and size of what was written. One thread: a prefix and a window this large are a single job.
+bool ZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, uint64_t BN, int Level, int Fd, uint32_t *Crc, uint64_t *Written, std::string *Error)
+{
+    ZSTD_CCtx *Cx = ZSTD_createCCtx();
+    int WLog = 10;
+    while (WLog < 31 && (uint64_t(1) << WLog) < BN + N) ++WLog;
+    const bool Ok0 = Cx && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_compressionLevel, Level))
+        && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_checksumFlag, 1))
+        && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_windowLog, WLog))
+        && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_enableLongDistanceMatching, 1))
+        && !ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(Cx, N))
+        && !ZSTD_isError(ZSTD_CCtx_refPrefix(Cx, B, static_cast<size_t>(BN)));
+    if (!Ok0) { if (Cx) ZSTD_freeCCtx(Cx); if (Error) *Error = "no zstd context for a patch"; return false; }
+    std::vector<unsigned char> Out(1 << 20);
+    ZSTD_inBuffer In{ P, static_cast<size_t>(N), 0 };
+    uint32_t C = 0; uint64_t W = 0;
+    for (;;)
+    {
+        ZSTD_outBuffer O{ Out.data(), Out.size(), 0 };
+        const size_t Left = ZSTD_compressStream2(Cx, &O, &In, ZSTD_e_end);
+        if (ZSTD_isError(Left)) { ZSTD_freeCCtx(Cx); if (Error) *Error = std::string("a patch did not compress: ") + ZSTD_getErrorName(Left); return false; }
+        C = Crc32(C, Out.data(), O.pos);
+        if (O.pos && !WriteAll(Fd, Out.data(), O.pos)) { ZSTD_freeCCtx(Cx); if (Error) *Error = "a patch was not written"; return false; }
+        W += O.pos;
+        if (Left == 0) break;
+    }
+    ZSTD_freeCCtx(Cx);
+    *Crc = C; *Written = W;
+    return true;
+}
+
+} // namespace
+
+bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const std::string &Source, const std::string &BaseCid,
+                         const std::string &BaseFile, bool *Patched, std::string *Error, unsigned T)
+{
+    *Patched = false;
+    if (Address.empty() || Address.size() > 4096 || Address.find_first_of(std::string("\t\n\r\0", 4)) != std::string::npos)
+    { if (Error) *Error = "an address the table cannot hold: " + Address.substr(0, 200); return false; }
+    {
+        std::lock_guard<std::mutex> G(Mu);
+        if (!Made.insert(H.Cid).second) return true;
+    }
+    if (H.Size == 0) { std::lock_guard<std::mutex> G(Mu); Table.push_back({ Address, "new\t" + Address + "\t0\t" + H.Cid + "\t-\n" }); return true; }
+    auto Map = [&](const std::string &Path, uint64_t *Size) -> unsigned char * {
+        const int Fd = ::open(Path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (Fd < 0) return nullptr;
+        struct stat St {}; ::fstat(Fd, &St); *Size = static_cast<uint64_t>(St.st_size);
+        void *M = *Size ? ::mmap(nullptr, *Size, PROT_READ, MAP_PRIVATE, Fd, 0) : MAP_FAILED;
+        ::close(Fd);
+        return M == MAP_FAILED ? nullptr : static_cast<unsigned char *>(M);
+    };
+    uint64_t TN = 0, BN = 0;
+    unsigned char *TP = Map(Source, &TN), *BP = Map(BaseFile, &BN);
+    if (!TP || !BP || TN != H.Size)
+    {
+        if (TP) ::munmap(TP, TN);
+        if (BP) ::munmap(BP, BN);
+        if (Error) *Error = (TP ? BaseFile : Source) + ": cannot be read";
+        return false;
+    }
+    ::madvise(TP, TN, MADV_SEQUENTIAL);
+    Member Plain, Z;
+    Plain.Name = "add/" + H.Cid + ".zst";      Plain.Path = Work + "/" + H.Cid + ".zst";
+    Z.Name = "patch/" + H.Cid + ".zpatch";     Z.Path = Work + "/" + H.Cid + ".zpatch";
+    int Fd = ::open(Plain.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    bool Ok = Fd >= 0 && SeekableTo(TP, TN, Level, T ? T : Threads, Fd, &Plain.Crc, &Plain.Size, Error);
+    if (Fd >= 0) ::close(Fd);
+    Fd = Ok ? ::open(Z.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
+    bool ZOk = Fd >= 0 && BN <= (2ull << 30) && ZPatchTo(TP, TN, BP, BN, Level, Fd, &Z.Crc, &Z.Size, nullptr);
+    if (Fd >= 0) ::close(Fd);
+    ::munmap(TP, TN); ::munmap(BP, BN);
+    if (!Ok) { std::error_code Ec; fs::remove(Plain.Path, Ec); fs::remove(Z.Path, Ec); return false; }
+    std::error_code Ec;
+    std::lock_guard<std::mutex> G(Mu);
+    if (ZOk && Z.Size < Plain.Size)
+    {
+        fs::remove(Plain.Path, Ec);
+        Members.push_back(Z);
+        Table.push_back({ Address, "zpatch\t" + Address + "\t" + std::to_string(H.Size) + "\t" + H.Cid + "\t" + BaseCid + "\t" + Z.Name + "\n" });
+        *Patched = true;
+    }
+    else
+    {
+        fs::remove(Z.Path, Ec);
+        Members.push_back(Plain);
+        Table.push_back({ Address, "new\t" + Address + "\t" + std::to_string(H.Size) + "\t" + H.Cid + "\t" + Plain.Name + "\n" });
+    }
+    return true;
+}
+
 bool UnitWriter::Finish(const std::string &OutPath, std::string *Error)
 {
     if (Error) Error->clear();

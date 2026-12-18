@@ -177,7 +177,8 @@ TEST(a_child_commit_lists_only_what_its_build_changed)
     Build::CommitResult A, B, Whole;
     std::string Err;
     CHECK(Build::CommitFolder(V1, R + "/pkg", "Game 1.0", S.get(), &A, &Err));
-    CHECK(Build::CommitFolder(V2, R + "/pkg", "Game 1.1", S.get(), &B, &Err, 3, A.Node));
+    Build::CommitOptions O; O.Parent = A.Node; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(V2, R + "/pkg", "Game 1.1", S.get(), &B, &Err, O));
     CHECK(Err.empty());
     CHECK(B.Listed == 4);
     CHECK(B.NewFiles == 2);                                      // game.exe's new bytes, new.cfg (f7's bytes are known)
@@ -201,6 +202,47 @@ TEST(a_child_commit_lists_only_what_its_build_changed)
     std::string CErr;
     std::set<std::string> Made;
     for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
+    for (const std::string &C : Need) CHECK(Made.count(C) == 1);
+    fs::remove_all(R);
+}
+
+// Teeth: a changed file stored whole when a patch over its parent's version is far smaller, a patch the engine cannot
+// make back, or a chain of patches past the read-cost bound: each fails here.
+TEST(a_changed_file_is_a_patch_over_its_parent_and_chains_stay_shallow)
+{
+    const std::string R = Root("zpatch");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    std::string Big(3u << 20, '\0');
+    uint32_t X = 7;
+    for (auto &C : Big) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; C = static_cast<char>(X); }
+    std::string Prev;
+    int Patches = 0, Whole = 0;
+    for (int V = 0; V < 7; ++V)
+    {
+        Big[static_cast<size_t>(V) * 100003 + 17] ^= 0x5a;                      // one byte changes each build
+        const std::string F = R + "/v" + std::to_string(V);
+        Put(F + "/game.dat", Big);
+        Put(F + "/readme.txt", "build " + std::to_string(V) + "\n");
+        Build::CommitOptions O;
+        O.Parent = Prev; O.CacheDir = R + "/cache"; O.MaxDepth = 3;
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", "Build " + std::to_string(V), S.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        if (V > 0) { if (Res.Patched == 1) ++Patches; else ++Whole; }
+        if (V > 0 && Res.Patched == 1) CHECK(Res.UnitBytes < 100000);           // a byte's patch, not 3 MiB again
+        Prev = Res.Node;
+    }
+    CHECK(Patches == 5);                                                          // depths 1 2 3, whole, 1 2... (bound 3)
+    CHECK(Whole == 1);
+    std::set<std::string> Need;
+    for (int V = 0; V < 7; ++V)
+        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/Build " + std::to_string(V) + ".json"))["FILES"].items())
+            if (Vv.is_array()) Need.insert(Vv[1].get<std::string>());
+    std::string CErr;
+    std::set<std::string> Made;
+    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
     for (const std::string &C : Need) CHECK(Made.count(C) == 1);
     fs::remove_all(R);
 }

@@ -37,6 +37,12 @@ public:
     // read. Thread-safe: many files may be added at once, each compressed by Threads threads (0: the writer's).
     bool AddNew(const std::string &Address, const Hashed &H, const std::string &Source, std::string *Error = nullptr, unsigned Threads = 0);
 
+    // The smaller of a `new` line and a `zpatch` line over BaseCid (its bytes flat in BaseFile: one zstd frame with the
+    // base as its prefix, what `zstd --patch-from` writes and VidyaGodFS reads): both are made, the bigger dropped.
+    // *Patched: whether the zpatch won. Thread-safe like AddNew; the zpatch frame runs on one thread.
+    bool AddBest(const std::string &Address, const Hashed &H, const std::string &Source, const std::string &BaseCid,
+                 const std::string &BaseFile, bool *Patched, std::string *Error = nullptr, unsigned Threads = 0);
+
     // How many lines, and how many bytes of members, so far.
     size_t Lines() const { std::lock_guard<std::mutex> G(Mu); return Table.size(); }
     uint64_t MemberBytes() const;

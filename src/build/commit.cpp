@@ -3,6 +3,7 @@
 #include "hasher.h"
 #include "node10.h"
 #include "parallel.h"
+#include "bases.h"
 #include "resolve.h"
 #include "state.h"
 #include "store.h"
@@ -15,7 +16,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <regex>
+#include <set>
 #include <unordered_set>
 
 #include <fcntl.h>
@@ -83,8 +86,10 @@ bool WriteFileAtomic(const std::string &Path, const std::string &Bytes, std::str
 } // namespace
 
 bool CommitFolder(const std::string &Folder, const std::string &Package, const std::string &Label, Table *Store,
-                  CommitResult *Out, std::string *Error, int Level, const std::string &Parent)
+                  CommitResult *Out, std::string *Error, const CommitOptions &O)
 {
+    const std::string &Parent = O.Parent;
+    const int Level = O.Level;
     if (!Parent.empty() && !Store) { if (Error) *Error = "a commit over a parent needs the content store"; return false; }
     CommitResult R;
     if (!SafeLabel(Label)) { if (Error) *Error = "a label that cannot name a file: " + Label; return false; }
@@ -139,15 +144,53 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
             ++R.NewFiles; R.NewBytes += X.H.Size;
         }
     }
+    // A changed file with a parent: its base is the parent's file at the same path, when that is worth a patch and not
+    // already MaxDepth patches deep (spec 29, 6.2: a read never chains further than that).
+    std::vector<std::string> BaseOf(New.size());
+    StateRoot ParentState{};
+    const bool HaveParent = !Parent.empty() && NodeState(*Store, Parent, &ParentState, nullptr);
+    std::unique_ptr<Bases> Bs;
+    if (HaveParent && !O.CacheDir.empty())
+    {
+        StateReader PR(*Store, ParentState);
+        std::set<std::string> Need;
+        for (size_t I = 0; I < New.size(); ++I)
+        {
+            StateEntry Pe;
+            if (New[I]->H.Size < (64u << 10) || !PR.Get(EncName(New[I]->Rel), &Pe) || Pe.K != StateEntry::File || Pe.Cid == New[I]->H.Cid || Pe.Size < (64u << 10)) continue;
+            std::string D;
+            if (Store->Get(KeyOf(KindNode, "depth:" + Pe.Cid), &D) && std::stoul(D) >= O.MaxDepth) continue;
+            BaseOf[I] = Pe.Cid;
+            Need.insert(Pe.Cid);
+        }
+        if (!Need.empty())
+        {
+            Bs = std::make_unique<Bases>(Work + "/bases", O.CacheDir);
+            std::string BErr;
+            const std::set<std::string> Missing = Bs->Prepare({ Package }, Need, &BErr);
+            for (std::string &B : BaseOf) if (Missing.count(B)) B.clear();          // not made here: stored whole
+        }
+    }
+    std::vector<std::string> AddErr(New.size());
+    std::vector<char> WasPatched(New.size(), 0);
+    auto Add = [&](size_t I, unsigned Th) {
+        const std::string Src = Folder + "/" + New[I]->Rel;
+        if (Bs && !BaseOf[I].empty())
+        {
+            std::string FErr;
+            const std::string Flat = Bs->Flat(BaseOf[I], &FErr);
+            if (!Flat.empty()) { bool P = false; if (U.AddBest(New[I]->Rel, New[I]->H, Src, BaseOf[I], Flat, &P, &AddErr[I], Th)) WasPatched[I] = P; return; }
+        }
+        U.AddNew(New[I]->Rel, New[I]->H, Src, &AddErr[I], Th);
+    };
     // Small files in parallel, one thread each; big ones one at a time, each by every thread (its frames in parallel).
     constexpr uint64_t Big = 8u << 20;
-    std::vector<std::string> AddErr(New.size());
-    Parallel::For(New.size(), [&](size_t I) {
-        if (New[I]->H.Size < Big) U.AddNew(New[I]->Rel, New[I]->H, Folder + "/" + New[I]->Rel, &AddErr[I], 1);
-    });
-    for (size_t I = 0; I < New.size(); ++I)
-        if (New[I]->H.Size >= Big) U.AddNew(New[I]->Rel, New[I]->H, Folder + "/" + New[I]->Rel, &AddErr[I]);
-    for (const std::string &X : AddErr) if (!X.empty()) { fs::remove_all(Work, Ec); if (Error) *Error = X; return false; }
+    Parallel::For(New.size(), [&](size_t I) { if (New[I]->H.Size < Big) Add(I, 1); });
+    for (size_t I = 0; I < New.size(); ++I) if (New[I]->H.Size >= Big) Add(I, 0);
+    for (const std::string &X : AddErr) if (!X.empty()) { Bs.reset(); fs::remove_all(Work, Ec); if (Error) *Error = X; return false; }
+    Bs.reset();
+    for (size_t I = 0; I < New.size(); ++I) R.Patched += WasPatched[I];
+
     std::vector<std::string> NewCids;                       // what this unit makes (the store learns only these)
     for (const Entry *X : New) NewCids.push_back(X->H.Cid);
 
@@ -231,6 +274,13 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
             Key K;
             if (KeyOfCid(X.H.Cid, &K)) Store->Put(K, P);                       // pieces: its piece digests
         }
+        for (size_t I = 0; I < New.size(); ++I)                                 // depth: how many patches deep a read goes
+            if (WasPatched[I])
+            {
+                std::string D;
+                const unsigned Below = Store->Get(KeyOf(KindNode, "depth:" + BaseOf[I]), &D) ? static_cast<unsigned>(std::stoul(D)) : 0;
+                Store->Put(KeyOf(KindNode, "depth:" + New[I]->H.Cid), std::to_string(Below + 1));
+            }
         for (const std::string &C : NewCids)                                   // made: which unit makes it
             Store->Put(KeyOf(KindNode, "made:" + C), (fs::absolute(Package).lexically_normal() / fs::path(R.Unit).filename()).string());
         Store->Put(KeyOf(KindNode, "node:" + R.NodeCid), fs::absolute(R.Node).string());

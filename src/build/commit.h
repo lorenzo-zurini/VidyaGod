@@ -25,6 +25,7 @@ struct CommitResult
     uint64_t Files = 0, Bytes = 0; // what the folder holds
     uint64_t NewFiles = 0, NewBytes = 0, UnitBytes = 0;   // what the unit had to make, and its size on disk
     uint64_t Listed = 0;           // FILES entries the node lists (all of them, or the diff from its parent)
+    uint64_t Patched = 0;          // new files stored as a zpatch over their parent's version
     std::string State;             // the node's resolved state (StateId), when there is a store
 };
 
@@ -32,13 +33,22 @@ struct CommitResult
 // %variable% left whole.
 std::string EncName(const std::string &Path);
 
+struct CommitOptions
+{
+    int Level = 3;                 // zstd's for new bytes (any level reads the same; a repack may raise it)
+    std::string Parent;            // a node file of the package this build follows (needs the store)
+    std::string CacheDir;          // the app's CID cache (<data root>/CACHE/cids): how a parent's bytes are read back
+    unsigned MaxDepth = 8;         // a zpatch over a base this many patches deep is not made: the file is stored whole
+};
+
 // Folder's files as the node Label in the package folder Package: <Label>.json and <Label>.vgtz. Store (may be
-// nullptr) is the content store: a CID it says is made already needs no line, and what this commit makes is recorded
-// there, with the node's resolved state. Parent (a node file of the package, needs Store): the node TAKEs it whole
-// and lists only what differs from it (null for what is gone), so a new build costs what it changed. Level: zstd's
-// for new bytes. False (with *Error) and nothing written when anything fails.
+// nullptr) is the content store: a CID it says this package makes already needs no line, and what this commit makes
+// is recorded there, with the node's resolved state. With a Parent the node TAKEs it whole and lists only what differs
+// (null for what is gone), and a changed file is stored as a zstd patch over the parent's version of it when that is
+// smaller (its bytes read back from the package's own storage, CacheDir), so a new build costs what it changed. False
+// (with *Error) and nothing written when anything fails.
 bool CommitFolder(const std::string &Folder, const std::string &Package, const std::string &Label, Table *Store,
-                  CommitResult *Out, std::string *Error = nullptr, int Level = 3, const std::string &Parent = std::string());
+                  CommitResult *Out, std::string *Error = nullptr, const CommitOptions &O = CommitOptions());
 
 } // namespace Build
 
