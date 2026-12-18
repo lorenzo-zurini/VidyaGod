@@ -149,6 +149,11 @@ TEST(commit_folder_makes_every_file_the_engine_can_produce_and_check)
     CHECK(Again.NewFiles == 0);
     CHECK(!fs::exists(R + "/pkg/Game 1.0 again.vgtz"));
     CHECK(Build::CommitFolder(F, R + "/pkg", "Game 1.0", Store.get(), &Again, &Err) == false);   // never overwrites
+    // Another package is whole on its own: the same bytes are made again there, not borrowed from this one.
+    Build::CommitResult Other;
+    CHECK(Build::CommitFolder(F, R + "/other", "Game 1.0", Store.get(), &Other, &Err));
+    CHECK(Other.NewFiles == 6);
+    CHECK(!Other.Unit.empty());
     fs::remove_all(R);
 }
 

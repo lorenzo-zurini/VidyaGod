@@ -1,0 +1,206 @@
+// A node's state (spec 29, section 5): a Prolly tree in the content store. Every entry found again; two states that
+// differ in a few paths share every chunk but a few; a diff that skips shared chunks finds exactly what changed; a
+// state is the same tree however it was reached; and a child commit lists only what its build changed, yet resolves
+// to exactly the folder.
+#include "vgtest.h"
+#include "cid.h"
+#include "cidcache.h"
+#include "commit.h"
+#include "node10.h"
+#include "resolve.h"
+#include "state.h"
+#include "store.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::string Root(const char *Name)
+{
+    const std::string D = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") + "/vg_state_" + Name + "_" + std::to_string(::getpid());
+    fs::remove_all(D);
+    fs::create_directories(D);
+    return D;
+}
+
+std::string Cid1(uint32_t I)                                  // a real content CID per index
+{
+    const std::string S = std::to_string(I);
+    size_t At = 0;
+    return Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, S.size() - At); std::memcpy(B, S.data() + At, K); At += K; return K; });
+}
+
+Build::StateEntry FileE(const std::string &P, uint32_t I) { Build::StateEntry E; E.Path = P; E.K = Build::StateEntry::File; E.Size = I; E.Cid = Cid1(I); return E; }
+
+std::string PathOf(uint32_t I) { char B[64]; std::snprintf(B, sizeof B, "dir%03u/file%06u.dat", I % 97, I); return B; }
+
+Build::StateRoot BuildOf(Build::Table &S, const std::map<std::string, Build::StateEntry> &M)
+{
+    Build::StateBuilder B(S);
+    for (const auto &[P, E] : M) B.Add(E);
+    return B.Finish();
+}
+
+void Put(const std::string &Path, const std::string &Bytes) { fs::create_directories(fs::path(Path).parent_path()); std::ofstream(Path, std::ios::binary) << Bytes; }
+std::string Read(const std::string &P) { std::ifstream I(P, std::ios::binary); return std::string(std::istreambuf_iterator<char>(I), {}); }
+
+} // namespace
+
+// Teeth: a chunk boundary rule that depends on more than the path, a reader that picks the wrong child, a count that
+// loses a level, or an empty state with no root: entries go missing or the count is off.
+TEST(state_finds_every_entry_at_every_size)
+{
+    const std::string R = Root("sizes");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    for (uint32_t N : { 0u, 1u, 63u, 64u, 1000u, 50000u })
+    {
+        std::map<std::string, Build::StateEntry> M;
+        for (uint32_t I = 0; I < N; ++I) M[PathOf(I)] = FileE(PathOf(I), I);
+        const Build::StateRoot Rt = BuildOf(*S, M);
+        Build::StateReader Rd(*S, Rt);
+        CHECK(Rd.Ok());
+        CHECK(Rd.Count() == N);
+        size_t Seen = 0; bool InOrder = true; std::string Last;
+        Rd.ForEach([&](const Build::StateEntry &E) { if (Seen && !(Last < E.Path)) InOrder = false; Last = E.Path; ++Seen; return true; });
+        CHECK(Seen == N);
+        CHECK(InOrder);
+        for (uint32_t I = 0; I < N; I += std::max(1u, N / 300))
+        {
+            Build::StateEntry E;
+            CHECK(Rd.Get(PathOf(I), &E) && E == M[PathOf(I)]);
+        }
+        Build::StateEntry E;
+        CHECK(!Rd.Get("dir000/nope", &E));
+        if (N >= 1000)
+        {
+            size_t Under = 0;
+            Rd.ForEachFrom("dir005/", [&](const Build::StateEntry &X) { CHECK(X.Path.rfind("dir005/", 0) == 0); ++Under; return true; });
+            CHECK(Under == N / 97 + (N % 97 > 5 ? 1 : 0));
+        }
+    }
+    fs::remove_all(R);
+}
+
+// Teeth: chunk boundaries that shift for a changed value, or a diff that reads (or skips) the wrong chunks, show as
+// too many unshared leaves or a diff that is not exactly the edits.
+TEST(state_diff_finds_exactly_the_edits_and_shares_the_rest)
+{
+    const std::string R = Root("diff");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    std::map<std::string, Build::StateEntry> A;
+    for (uint32_t I = 0; I < 20000; ++I) A[PathOf(I)] = FileE(PathOf(I), I);
+    std::map<std::string, Build::StateEntry> B = A;
+    B.erase(PathOf(0)); B.erase(PathOf(19999)); B.erase(PathOf(7777));          // first, last, middle removed
+    B[PathOf(1234)] = FileE(PathOf(1234), 900001);                             // changed
+    B[PathOf(5)].Mode = "755";                                                 // mode changed
+    B["aaa/new-first.txt"] = FileE("aaa/new-first.txt", 900002);               // added before everything
+    B["zzz/new-last.txt"] = FileE("zzz/new-last.txt", 900003);                 // and after
+    B["dir050/file000050.dat-extra"] = FileE("dir050/file000050.dat-extra", 900004);
+    const Build::StateRoot Ra = BuildOf(*S, A), Rb = BuildOf(*S, B);
+
+    std::map<std::string, std::pair<bool, bool>> Got;                         // path -> (had old, has new)
+    Build::Diff(*S, Ra, Rb, [&](const Build::StateEntry *O, const Build::StateEntry *N) {
+        Got[O ? O->Path : N->Path] = { O != nullptr, N != nullptr };
+        if (O && N) CHECK(!(*O == *N));
+    });
+    std::map<std::string, std::pair<bool, bool>> Want;
+    for (const auto &[P, E] : A) if (!B.count(P)) Want[P] = { true, false }; else if (!(B.at(P) == E)) Want[P] = { true, true };
+    for (const auto &[P, E] : B) if (!A.count(P)) Want[P] = { false, true };
+    CHECK(Got == Want);
+    CHECK(Want.size() == 8);
+
+    const auto La = Build::StateReader(*S, Ra).Leaves(), Lb = Build::StateReader(*S, Rb).Leaves();
+    const std::set<Build::Key> Sa(La.begin(), La.end());
+    size_t Fresh = 0;
+    for (const auto &K : Lb) if (!Sa.count(K)) ++Fresh;
+    CHECK(La.size() > 200);
+    CHECK(Fresh <= 2 * Want.size());                          // a few new chunks around each edit, nothing else
+    fs::remove_all(R);
+}
+
+// Teeth: a state that depends on how it was reached (built whole, or a parent with a diff applied) would give two
+// roots for one set of files: then a build's state could never be found by its content.
+TEST(a_state_is_the_same_tree_however_it_was_reached)
+{
+    const std::string R = Root("same");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    std::map<std::string, Build::StateEntry> A, B;
+    for (uint32_t I = 0; I < 5000; ++I) A[PathOf(I)] = FileE(PathOf(I), I);
+    B = A;
+    for (uint32_t I = 0; I < 5000; I += 37) B.erase(PathOf(I));
+    for (uint32_t I = 6000; I < 6100; ++I) B[PathOf(I)] = FileE(PathOf(I), I);
+    const Build::StateRoot Ra = BuildOf(*S, A), Rb = BuildOf(*S, B);
+    const nlohmann::ordered_json D = Build::FilesDiff(*S, Ra, Rb);
+    std::string Err;
+    const Build::StateRoot Again = Build::ApplyFiles(*S, &Ra, D, &Err);
+    CHECK(Err.empty());
+    CHECK(Again == Rb);
+    CHECK(Build::StateId(Again) == Build::StateId(Rb));
+    Build::StateRoot Parsed;
+    CHECK(Build::ParseStateId(Build::StateId(Rb), &Parsed) && Parsed == Rb);
+    fs::remove_all(R);
+}
+
+// Teeth: a child commit that restates unchanged files, misses a removal (no null), stores the parent's bytes again,
+// or resolves to anything but the folder: each fails here; the engine's cache must make every CID across both units.
+TEST(a_child_commit_lists_only_what_its_build_changed)
+{
+    const std::string R = Root("child");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    const std::string V1 = R + "/v1", V2 = R + "/v2";
+    for (int I = 0; I < 300; ++I) Put(V1 + "/data/f" + std::to_string(I) + ".txt", "content " + std::to_string(I) + "\n");
+    Put(V1 + "/game.exe", std::string(600000, 'g'));
+    Put(V1 + "/old.cfg", "old\n");
+    fs::copy(V1, V2, fs::copy_options::recursive);
+    Put(V2 + "/game.exe", std::string(600000, 'h'));            // changed
+    fs::remove(V2 + "/old.cfg");                                 // removed
+    Put(V2 + "/new.cfg", "new\n");                               // added
+    fs::permissions(V2 + "/data/f7.txt", fs::perms::owner_exec, fs::perm_options::add);   // mode only
+
+    Build::CommitResult A, B, Whole;
+    std::string Err;
+    CHECK(Build::CommitFolder(V1, R + "/pkg", "Game 1.0", S.get(), &A, &Err));
+    CHECK(Build::CommitFolder(V2, R + "/pkg", "Game 1.1", S.get(), &B, &Err, 3, A.Node));
+    CHECK(Err.empty());
+    CHECK(B.Listed == 4);
+    CHECK(B.NewFiles == 2);                                      // game.exe's new bytes, new.cfg (f7's bytes are known)
+    const auto Node = nlohmann::ordered_json::parse(Read(B.Node));
+    CHECK(Node10::Check(Node).empty());
+    CHECK(Node["TAKE"].size() == 1 && Node["TAKE"].begin().key() == A.NodeCid);
+    CHECK(Node["FILES"]["old.cfg"].is_null());
+    CHECK(Node["FILES"]["data/f7.txt"].size() == 3);
+
+    // resolved, the child is exactly the folder: the same state a whole commit of v2 gets
+    CHECK(Build::CommitFolder(V2, R + "/whole", "Game 1.1", S.get(), &Whole, &Err));
+    Build::StateRoot Rs;
+    CHECK(Build::NodeState(*S, B.Node, &Rs, &Err));
+    CHECK(Build::StateId(Rs) == Whole.State);
+    CHECK(B.State == Whole.State);
+
+    // the engine's cache makes every CID the two nodes name, from the two units
+    std::set<std::string> Need;
+    for (const char *F : { "Game 1.0.json", "Game 1.1.json" })
+        for (const auto &[K, V] : nlohmann::ordered_json::parse(Read(R + "/pkg/" + F))["FILES"].items()) if (V.is_array()) Need.insert(V[1].get<std::string>());
+    std::string CErr;
+    std::set<std::string> Made;
+    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
+    for (const std::string &C : Need) CHECK(Made.count(C) == 1);
+    fs::remove_all(R);
+}

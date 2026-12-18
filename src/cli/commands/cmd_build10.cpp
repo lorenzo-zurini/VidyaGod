@@ -7,6 +7,8 @@
 #include "apppaths.h"
 #include "cid.h"
 #include "commit.h"
+#include "resolve.h"
+#include "state.h"
 #include "hasher.h"
 #include "sha256x8.h"
 #include "store.h"
@@ -107,12 +109,15 @@ VG_COMMANDS
         "other. --no-store: make every file, record nothing. --level: zstd's (any level reads the same; 3 is fast).",
         { AsPath(Pos("folder", "the folder to commit")), AsPath(Opt("package", "the package folder to write into", Type::String, true)),
           Opt("label", "the node's label (its file name)", Type::String, true), Opt("level", "zstd level for new bytes (default 3)", Type::Int),
-          Flag("no-store", "do not use or update the content store") },
+          Flag("no-store", "do not use or update the content store"),
+          AsPath(Opt("parent", "a node file of the package this build follows: the node TAKEs it and lists only what changed")) },
         { "build10 commit ~/Games/Quake --package ~/stage/VidyaGod/[777]\\ Quake --label 'Quake 1.09'",
+          "build10 commit ./1.1 --package ./pkg --label 'Game 1.1' --parent './pkg/Game 1.0.json'",
           "build10 commit ./build --package ./pkg --label 'Build 2026-12-18' --level 19" },
         { "Build::CommitFolder", "Build::EncName", "Build::UnitWriter::AddNew", "Build::UnitWriter::Finish", "Build::UnitWriter::Lines",
           "Build::UnitWriter::MemberBytes", "Build::Table::Open", "Build::Table::Put", "Build::Table::Get", "Build::Table::Flush",
-          "Build::KeyOfCid", "Build::KeyOf" }, Command::Needs::Config, false,
+          "Build::KeyOfCid", "Build::KeyOf", "Build::StateBuilder::Add", "Build::StateBuilder::Finish", "Build::StateId",
+          "Build::FilesDiff", "Build::ApplyFiles", "Build::EntryOfValue" }, Command::Needs::Config, false,
         [](Command::Context &, const json &A) {
             const double T0 = Now();
             std::unique_ptr<Build::Table> Store;
@@ -124,12 +129,13 @@ VG_COMMANDS
             }
             Build::CommitResult R;
             if (!Build::CommitFolder(Command::Str(A, "folder"), Command::Str(A, "package"), Command::Str(A, "label"), Store.get(), &R, &Err,
-                                     A.value("level", 3)))
+                                     A.value("level", 3), A.contains("parent") ? Command::Str(A, "parent") : std::string()))
                 throw std::runtime_error(Err);
             const double S = Now() - T0;
             return json{ {"node", R.Node}, {"node_cid", R.NodeCid}, {"unit", R.Unit.empty() ? json() : json(R.Unit)},
                          {"files", R.Files}, {"bytes", R.Bytes}, {"new_files", R.NewFiles}, {"new_bytes", R.NewBytes},
-                         {"unit_bytes", R.UnitBytes}, {"seconds", S}, {"mb_per_s", S > 0 ? R.Bytes / S / 1e6 : 0.0} };
+                         {"unit_bytes", R.UnitBytes}, {"listed", R.Listed}, {"state", R.State.empty() ? json() : json(R.State)},
+                         {"seconds", S}, {"mb_per_s", S > 0 ? R.Bytes / S / 1e6 : 0.0} };
         }, {} });
 
     Command::Register({
@@ -185,6 +191,59 @@ VG_COMMANDS
             std::error_code Ec;
             for (const auto &E : fs::directory_iterator(StoreDir(), Ec)) if (E.is_regular_file(Ec)) Bytes += E.file_size(Ec);
             Out["bytes"] = Bytes;
+            return Out;
+        }, {} });
+
+    Command::Register({
+        "build10 state", "a node's resolved state: its files after TAKE and FILES, read from the content store",
+        "A node's state is a Prolly tree in the content store, resolved once and kept under the node's CID (spec 29, "
+        "section 5). --get PATH: one entry. --under PREFIX: the entries of a folder's subtree. --diff NODE: what changed "
+        "from this node to another, read without opening the chunks they share. --leaves: how many leaf chunks it has.",
+        { AsPath(Pos("node", "a gen 10 node file")), Opt("get", "one path (its gen 10 address)"), Opt("under", "a folder's entries (e.g. \"data/\")"),
+          AsPath(Opt("diff", "another node file to compare with")), Opt("limit", "list at most this many entries (default 200)", Type::Int),
+          Flag("leaves", "count its leaf chunks") },
+        { "build10 state './pkg/Game 1.1.json'", "build10 state './pkg/Game 1.1.json' --diff './pkg/Game 1.0.json'",
+          "build10 state x.json --under 'data/' --limit 20" },
+        { "Build::NodeState", "Build::StateReader::Get", "Build::StateReader::ForEach", "Build::StateReader::ForEachFrom",
+          "Build::StateReader::Count", "Build::StateReader::Ok", "Build::StateReader::Leaves", "Build::Diff", "Build::ValueOfEntry",
+          "Build::ParseStateId", "Build::StateEntry::operator==" }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            std::string Err;
+            auto T = Build::Table::Open(StoreDir(), &Err);
+            if (!T) throw std::runtime_error(Err);
+            Build::StateRoot Root;
+            if (!Build::NodeState(*T, Command::Str(A, "node"), &Root, &Err)) throw std::runtime_error(Err);
+            Build::StateRoot Back;
+            const bool RoundTrips = Build::ParseStateId(Build::StateId(Root), &Back) && Back == Root;
+            Build::StateReader R(*T, Root);
+            if (!R.Ok()) throw std::runtime_error("the state's root chunk is not in the store");
+            json Out = { {"state", Build::StateId(Root)}, {"entries", R.Count()}, {"id_round_trips", RoundTrips} };
+            const long Limit = A.value("limit", 200);
+            if (A.contains("get"))
+            {
+                Build::StateEntry E;
+                Out["get"] = R.Get(Command::Str(A, "get"), &E) ? Build::ValueOfEntry(E) : json();
+            }
+            if (A.contains("under"))
+            {
+                json L = json::object(); long N = 0;
+                R.ForEachFrom(Command::Str(A, "under"), [&](const Build::StateEntry &E) { L[E.Path] = Build::ValueOfEntry(E); return ++N < Limit; });
+                Out["under"] = std::move(L);
+            }
+            if (A.contains("diff"))
+            {
+                Build::StateRoot Other;
+                if (!Build::NodeState(*T, Command::Str(A, "diff"), &Other, &Err)) throw std::runtime_error(Err);
+                json L = json::object(); long N = 0, Changes = 0;
+                Build::Diff(*T, Root, Other, [&](const Build::StateEntry *O, const Build::StateEntry *Nw) {
+                    ++Changes;
+                    if (N++ < Limit) L[O ? O->Path : Nw->Path] = { {"from", O ? Build::ValueOfEntry(*O) : json()}, {"to", Nw ? Build::ValueOfEntry(*Nw) : json()} };
+                });
+                Out["changes"] = Changes;
+                Out["diff"] = std::move(L);
+            }
+            if (Command::Bool(A, "leaves", false)) Out["leaves"] = R.Leaves().size();
+            if (!T->Flush(&Err)) throw std::runtime_error(Err);
             return Out;
         }, {} });
 }

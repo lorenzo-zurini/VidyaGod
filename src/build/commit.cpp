@@ -3,6 +3,8 @@
 #include "hasher.h"
 #include "node10.h"
 #include "parallel.h"
+#include "resolve.h"
+#include "state.h"
 #include "store.h"
 #include "unit.h"
 
@@ -12,6 +14,7 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <regex>
 #include <unordered_set>
 
@@ -80,8 +83,9 @@ bool WriteFileAtomic(const std::string &Path, const std::string &Bytes, std::str
 } // namespace
 
 bool CommitFolder(const std::string &Folder, const std::string &Package, const std::string &Label, Table *Store,
-                  CommitResult *Out, std::string *Error, int Level)
+                  CommitResult *Out, std::string *Error, int Level, const std::string &Parent)
 {
+    if (!Parent.empty() && !Store) { if (Error) *Error = "a commit over a parent needs the content store"; return false; }
     CommitResult R;
     if (!SafeLabel(Label)) { if (Error) *Error = "a label that cannot name a file: " + Label; return false; }
     std::error_code Ec;
@@ -125,8 +129,11 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
         {
             if (X.K != Entry::File) continue;
             ++R.Files; R.Bytes += X.H.Size;
-            std::string Ignored;
-            if (Store && Store->Get(KeyOf(KindNode, "made:" + X.H.Cid), &Ignored)) continue;
+            // made already, by a unit of this package (a package is whole on its own: another package's unit is not
+            // there for a peer that receives only this one, until packages take each other's storage, milestone 3)
+            std::string By;
+            if (Store && Store->Get(KeyOf(KindNode, "made:" + X.H.Cid), &By) && fs::path(By).parent_path() == fs::absolute(Package).lexically_normal()
+                && fs::exists(By, Ec)) continue;
             if (!Seen.insert(X.H.Cid).second) continue;
             New.push_back(&X);
             ++R.NewFiles; R.NewBytes += X.H.Size;
@@ -144,9 +151,7 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
     std::vector<std::string> NewCids;                       // what this unit makes (the store learns only these)
     for (const Entry *X : New) NewCids.push_back(X->H.Cid);
 
-    // 4. the node: LABEL, then FILES in the order convert10 writes them (by address, case folded)
-    nlohmann::ordered_json Node;
-    Node["LABEL"] = Label;
+    // 4. the node's state (every entry by its gen 10 address), and what the node lists: all of it, or the diff
     std::vector<std::pair<std::string, nlohmann::ordered_json>> Files;
     for (const Entry &X : E)
     {
@@ -156,12 +161,44 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
         else { V = nlohmann::ordered_json::array({ X.H.Size, X.H.Cid }); if (X.Exec) V.push_back("755"); }
         Files.emplace_back(EncName(X.Rel), std::move(V));
     }
-    std::stable_sort(Files.begin(), Files.end(), [](const auto &A, const auto &B) {
+    StateRoot Mine{};
+    std::string ParentCid;
+    if (Store)
+    {
+        std::vector<std::pair<std::string, nlohmann::ordered_json>> ByAddr = Files;
+        std::sort(ByAddr.begin(), ByAddr.end(), [](const auto &A, const auto &B) { return A.first < B.first; });
+        StateBuilder SB(*Store);
+        for (const auto &[K, V] : ByAddr) { StateEntry Se; EntryOfValue(K, V, &Se); SB.Add(Se); }
+        Mine = SB.Finish();
+        R.State = StateId(Mine);
+    }
+    if (!Parent.empty())
+    {
+        StateRoot Base{};
+        std::string PErr;
+        if (!NodeState(*Store, Parent, &Base, &PErr)) { fs::remove_all(Work, Ec); if (Error) *Error = "the parent: " + PErr; return false; }
+        std::ifstream Pi(Parent, std::ios::binary);
+        const std::string PBytes((std::istreambuf_iterator<char>(Pi)), {});
+        size_t Pa = 0;
+        ParentCid = Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, PBytes.size() - Pa); std::memcpy(B, PBytes.data() + Pa, K); Pa += K; return K; });
+        const nlohmann::ordered_json D = FilesDiff(*Store, Base, Mine);
+        // proof before anything is written: the parent with this diff is exactly the folder
+        std::string AErr;
+        const StateRoot Again = ApplyFiles(*Store, &Base, D, &AErr);
+        if (!AErr.empty() || !(Again == Mine)) { fs::remove_all(Work, Ec); if (Error) *Error = "the diff from the parent does not give the folder back" + (AErr.empty() ? std::string() : ": " + AErr); return false; }
+        Files.clear();
+        for (auto It = D.begin(); It != D.end(); ++It) Files.emplace_back(It.key(), It.value());
+    }
+    nlohmann::ordered_json Node;
+    Node["LABEL"] = Label;
+    if (!ParentCid.empty()) Node["TAKE"] = nlohmann::ordered_json{ { ParentCid, true } };
+    std::stable_sort(Files.begin(), Files.end(), [](const auto &A, const auto &B) {   // convert10's order: by address, case folded
         std::string La = A.first, Lb = B.first;
         std::transform(La.begin(), La.end(), La.begin(), [](unsigned char C) { return std::tolower(C); });
         std::transform(Lb.begin(), Lb.end(), Lb.begin(), [](unsigned char C) { return std::tolower(C); });
         return La < Lb;
     });
+    R.Listed = Files.size();
     if (!Files.empty())
     {
         nlohmann::ordered_json F = nlohmann::ordered_json::object();
@@ -195,8 +232,9 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
             if (KeyOfCid(X.H.Cid, &K)) Store->Put(K, P);                       // pieces: its piece digests
         }
         for (const std::string &C : NewCids)                                   // made: which unit makes it
-            Store->Put(KeyOf(KindNode, "made:" + C), Package + "/" + fs::path(R.Unit).filename().string());
-        Store->Put(KeyOf(KindNode, "node:" + R.NodeCid), fs::path(R.Node).filename().string());
+            Store->Put(KeyOf(KindNode, "made:" + C), (fs::absolute(Package).lexically_normal() / fs::path(R.Unit).filename()).string());
+        Store->Put(KeyOf(KindNode, "node:" + R.NodeCid), fs::absolute(R.Node).string());
+        Store->Put(KeyOf(KindNode, "nodestate:" + R.NodeCid), R.State);
         if (!Store->Flush(Error)) return false;
     }
     if (Out) *Out = std::move(R);
