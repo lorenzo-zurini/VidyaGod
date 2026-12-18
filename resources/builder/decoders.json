@@ -1,0 +1,909 @@
+{
+ "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. Exported from conv/tree2.py's tables of 2026-12-18 (RULES 2026-12-16c), the rules the gen 10 migration proved; data, read by src/build/decoders.cpp.",
+ "decode_min": 4096,
+ "decode_depth": 8,
+ "decoders": [
+  {
+   "enc": "ZIPSEQ",
+   "mode": "code"
+  },
+  {
+   "enc": "ZIP",
+   "mode": "code"
+  },
+  {
+   "enc": "CAB",
+   "mode": "code"
+  },
+  {
+   "enc": "BSA",
+   "mode": "code"
+  },
+  {
+   "enc": "UNITYFS",
+   "mode": "code"
+  },
+  {
+   "enc": "UNITYSF",
+   "mode": "code"
+  },
+  {
+   "enc": "INNOEXE",
+   "mode": "code"
+  },
+  {
+   "enc": "CDSECTOR",
+   "mode": "code"
+  },
+  {
+   "enc": "CFB",
+   "mode": "code"
+  },
+  {
+   "enc": "FSB",
+   "mode": "code"
+  },
+  {
+   "enc": "UEPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "IDPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "TENTONSPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "CHROMEPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "RFF",
+   "mode": "code"
+  },
+  {
+   "enc": "OZLB",
+   "mode": "code"
+  },
+  {
+   "enc": "DK2WAD",
+   "mode": "code"
+  },
+  {
+   "enc": "DCX",
+   "mode": "code"
+  },
+  {
+   "enc": "BND",
+   "mode": "code"
+  },
+  {
+   "enc": "TPF",
+   "mode": "code"
+  },
+  {
+   "enc": "YAZ0",
+   "mode": "code"
+  },
+  {
+   "enc": "SARC",
+   "mode": "code"
+  },
+  {
+   "enc": "RARC",
+   "mode": "code"
+  },
+  {
+   "enc": "PFS0",
+   "mode": "code"
+  },
+  {
+   "enc": "NCA",
+   "mode": "code"
+  },
+  {
+   "enc": "NSO",
+   "mode": "code"
+  },
+  {
+   "enc": "UPKG",
+   "mode": "code"
+  },
+  {
+   "enc": "UE4PKG",
+   "mode": "code"
+  },
+  {
+   "enc": "UECHUNK",
+   "mode": "code"
+  },
+  {
+   "enc": "AKPK",
+   "mode": "code"
+  },
+  {
+   "enc": "CHM",
+   "mode": "code"
+  },
+  {
+   "enc": "BIFC",
+   "mode": "code"
+  },
+  {
+   "enc": "BIG",
+   "mode": "code"
+  },
+  {
+   "enc": "REFPACK",
+   "mode": "code"
+  },
+  {
+   "enc": "SGA",
+   "mode": "code"
+  },
+  {
+   "enc": "RBF",
+   "mode": "code"
+  },
+  {
+   "enc": "BIGC",
+   "mode": "code"
+  },
+  {
+   "enc": "GZIP",
+   "mode": "code"
+  },
+  {
+   "enc": "BZIP2",
+   "mode": "code"
+  },
+  {
+   "enc": "XZ",
+   "mode": "code"
+  },
+  {
+   "enc": "RFA",
+   "mode": "code"
+  },
+  {
+   "enc": "FORGE",
+   "mode": "code"
+  },
+  {
+   "enc": "ARXPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "MPQ",
+   "mode": "code"
+  },
+  {
+   "enc": "BIFFKEY",
+   "mode": "list"
+  },
+  {
+   "enc": "BIFF",
+   "mode": "list"
+  },
+  {
+   "enc": "ERF",
+   "mode": "list"
+  },
+  {
+   "enc": "REZ",
+   "mode": "list"
+  },
+  {
+   "enc": "LTAR",
+   "mode": "list"
+  },
+  {
+   "enc": "CMBIG",
+   "mode": "list"
+  },
+  {
+   "enc": "TAR",
+   "mode": "list"
+  },
+  {
+   "enc": "TVPK",
+   "mode": "code"
+  },
+  {
+   "enc": "PSARC",
+   "mode": "code"
+  },
+  {
+   "enc": "RCF",
+   "mode": "code"
+  },
+  {
+   "enc": "ROMFS",
+   "mode": "code"
+  },
+  {
+   "enc": "SQUASHFS",
+   "mode": "code"
+  },
+  {
+   "enc": "ZSTDDICT",
+   "mode": "code"
+  },
+  {
+   "enc": "ESP",
+   "mode": "code"
+  },
+  {
+   "enc": "JZ2PAK",
+   "mode": "code"
+  },
+  {
+   "enc": "ARENABSA",
+   "mode": "list"
+  },
+  {
+   "enc": "C3PAK",
+   "mode": "code"
+  },
+  {
+   "enc": "CCD",
+   "mode": "code"
+  },
+  {
+   "enc": "UNITYWEB",
+   "mode": "code"
+  },
+  {
+   "enc": "UNITYRES",
+   "mode": "list"
+  },
+  {
+   "enc": "RAZIP",
+   "mode": "code"
+  },
+  {
+   "enc": "UWSTR",
+   "mode": "code"
+  },
+  {
+   "enc": "XCOMPCK",
+   "mode": "list"
+  },
+  {
+   "enc": "ARCL",
+   "mode": "list"
+  },
+  {
+   "enc": "ZEUSPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "UFOSPK",
+   "mode": "code"
+  },
+  {
+   "enc": "NBSTORE",
+   "mode": "list"
+  },
+  {
+   "enc": "RVZ",
+   "mode": "code"
+  },
+  {
+   "enc": "WAD2",
+   "mode": "list"
+  },
+  {
+   "enc": "WIIPART",
+   "mode": "list"
+  },
+  {
+   "enc": "BLK",
+   "mode": "list"
+  },
+  {
+   "enc": "CHD",
+   "mode": "code"
+  },
+  {
+   "enc": "CSO",
+   "mode": "code"
+  },
+  {
+   "enc": "WBFS",
+   "mode": "code"
+  },
+  {
+   "enc": "BFRES",
+   "mode": "code"
+  },
+  {
+   "enc": "BNTX",
+   "mode": "code"
+  },
+  {
+   "enc": "CPK",
+   "mode": "code"
+  },
+  {
+   "enc": "WWBANK",
+   "mode": "code"
+  },
+  {
+   "enc": "XCOMPRESS",
+   "mode": "code"
+  },
+  {
+   "enc": "IPK",
+   "mode": "code"
+  },
+  {
+   "enc": "LGRES",
+   "mode": "code"
+  },
+  {
+   "enc": "SEVENZIP",
+   "mode": "code"
+  },
+  {
+   "enc": "GCM",
+   "mode": "list"
+  },
+  {
+   "enc": "NRG",
+   "mode": "list"
+  },
+  {
+   "enc": "HHAR",
+   "mode": "list"
+  },
+  {
+   "enc": "SH3ARC",
+   "mode": "list"
+  },
+  {
+   "enc": "ILFFRES",
+   "mode": "list"
+  },
+  {
+   "enc": "GODOTPCK",
+   "mode": "list"
+  },
+  {
+   "enc": "ZSTD",
+   "mode": "code"
+  },
+  {
+   "enc": "ISCAB",
+   "mode": "code"
+  },
+  {
+   "enc": "BXF",
+   "mode": "code"
+  },
+  {
+   "enc": "VFS4A",
+   "mode": "code"
+  },
+  {
+   "enc": "ISO9660",
+   "mode": "list"
+  },
+  {
+   "enc": "DFBSA",
+   "mode": "list"
+  },
+  {
+   "enc": "SC3PAK",
+   "mode": "list"
+  },
+  {
+   "enc": "WOWAD",
+   "mode": "list"
+  },
+  {
+   "enc": "EASCHL",
+   "mode": "list"
+  },
+  {
+   "enc": "CMPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "WOCMP",
+   "mode": "code"
+  },
+  {
+   "enc": "ROLBIG",
+   "mode": "code"
+  },
+  {
+   "enc": "GITPACK",
+   "mode": "code"
+  },
+  {
+   "enc": "MOLEBOX",
+   "mode": "code"
+  },
+  {
+   "enc": "XDVDFS",
+   "mode": "list"
+  },
+  {
+   "enc": "WAD",
+   "mode": "list"
+  },
+  {
+   "enc": "GRP",
+   "mode": "list"
+  },
+  {
+   "enc": "AFS",
+   "mode": "list"
+  },
+  {
+   "enc": "DGO",
+   "mode": "list"
+  }
+ ],
+ "enc_ext": {
+  "UNITYRES": [
+   ".resource"
+  ],
+  "MOLEBOX": [
+   ".pak"
+  ],
+  "DFBSA": [
+   ".bsa"
+  ],
+  "SC3PAK": [
+   ".pak"
+  ],
+  "CMPAK": [
+   ".pak"
+  ],
+  "WOWAD": [
+   ".wad"
+  ],
+  "WOCMP": [
+   ".cmp"
+  ],
+  "TVPK": [
+   ".vpk"
+  ],
+  "CHROMEPAK": [
+   ".pak"
+  ],
+  "BLK": [
+   ".blk"
+  ],
+  "ZEUSPAK": [
+   ".pak"
+  ],
+  "UFOSPK": [
+   ".pck",
+   ".spk"
+  ]
+ },
+ "plain_magic_hex": [
+  "4f676753",
+  "89504e47",
+  "ffd8ff",
+  "44445320",
+  "7f454c46",
+  "664c6143",
+  "42494b69",
+  "42494b62",
+  "4b4232",
+  "494433",
+  "cffaedfe",
+  "cefaedfe",
+  "cafebabe",
+  "47494638",
+  "1a45dfa3",
+  "52494646",
+  "464f524d",
+  "25504446",
+  "000001ba"
+ ],
+ "plain_ext": [
+  ".dll",
+  ".so",
+  ".dylib",
+  ".pdb",
+  ".dbg",
+  ".ogg",
+  ".mp3",
+  ".wav",
+  ".png",
+  ".jpg",
+  ".dds",
+  ".bik",
+  ".bk2",
+  ".ogv",
+  ".webm",
+  ".mp4",
+  ".avi",
+  ".flac",
+  ".ttf",
+  ".otf",
+  ".rar"
+ ],
+ "undecoded_magic": [
+  {
+   "hex": "42534100",
+   "type": "BSA"
+  },
+  {
+   "hex": "42544458",
+   "type": "BA2"
+  },
+  {
+   "hex": "5041434b",
+   "type": "PAK (id)"
+  },
+  {
+   "hex": "4d50511a",
+   "type": "MPQ"
+  },
+  {
+   "hex": "52617221",
+   "type": "RAR"
+  },
+  {
+   "hex": "377abcaf271c",
+   "type": "7z"
+  },
+  {
+   "hex": "556e6974794653",
+   "type": "Unity bundle"
+  },
+  {
+   "hex": "556e697479576562",
+   "type": "Unity bundle"
+  },
+  {
+   "hex": "556e697479526177",
+   "type": "Unity bundle"
+  },
+  {
+   "hex": "59617a30",
+   "type": "Yaz0"
+  },
+  {
+   "hex": "53415243",
+   "type": "SARC"
+  },
+  {
+   "hex": "44435800",
+   "type": "DCX"
+  },
+  {
+   "hex": "424946465631",
+   "type": "BIF"
+  },
+  {
+   "hex": "424946435631",
+   "type": "BIF"
+  },
+  {
+   "hex": "c1832a9e",
+   "type": "UPK"
+  },
+  {
+   "hex": "42494746",
+   "type": "BIG"
+  },
+  {
+   "hex": "42494734",
+   "type": "BIG"
+  },
+  {
+   "hex": "4d436f6d70724844",
+   "type": "CHD"
+  },
+  {
+   "hex": "50414b00",
+   "type": "PAK"
+  },
+  {
+   "hex": "1f8b08",
+   "type": "gzip"
+  },
+  {
+   "hex": "fd377a585a00",
+   "type": "xz"
+  },
+  {
+   "hex": "28b52ffd",
+   "type": "zstd"
+  },
+  {
+   "hex": "425a68",
+   "type": "bzip2"
+  },
+  {
+   "hex": "49574144",
+   "type": "WAD"
+  },
+  {
+   "hex": "50574144",
+   "type": "WAD"
+  },
+  {
+   "hex": "4b656e53696c7665726d616e",
+   "type": "GRP"
+  },
+  {
+   "hex": "3412aa55",
+   "type": "VPK"
+  },
+  {
+   "hex": "50534152",
+   "type": "PSARC"
+  },
+  {
+   "hex": "50465330",
+   "type": "PFS0"
+  },
+  {
+   "hex": "4e434133",
+   "type": "NCA"
+  },
+  {
+   "hex": "424e4433",
+   "type": "BND"
+  },
+  {
+   "hex": "424e4434",
+   "type": "BND"
+  },
+  {
+   "hex": "42484634",
+   "type": "BHD"
+  },
+  {
+   "hex": "525046",
+   "type": "RPF"
+  },
+  {
+   "hex": "43504b20",
+   "type": "CPK"
+  },
+  {
+   "hex": "41465300",
+   "type": "AFS"
+  },
+  {
+   "hex": "46534235",
+   "type": "FSB"
+  },
+  {
+   "hex": "46534234",
+   "type": "FSB"
+  },
+  {
+   "hex": "5850330d0a",
+   "type": "XP3"
+  },
+  {
+   "hex": "4d534346",
+   "type": "CAB"
+  },
+  {
+   "hex": "504b0304",
+   "type": "ZIP"
+  },
+  {
+   "hex": "49536328",
+   "type": "InstallShield cabinet"
+  },
+  {
+   "hex": "49545346",
+   "type": "CHM"
+  },
+  {
+   "hex": "d0cf11e0",
+   "type": "OLE compound file (MSI)"
+  },
+  {
+   "hex": "68737173",
+   "type": "SquashFS"
+  },
+  {
+   "hex": "73717368",
+   "type": "SquashFS (big-endian)"
+  }
+ ],
+ "undecoded_ext": [
+  ".7z",
+  ".afs",
+  ".apk",
+  ".appimage",
+  ".arc",
+  ".arch00",
+  ".assets",
+  ".ba2",
+  ".bank",
+  ".bdt",
+  ".bfres",
+  ".bhd",
+  ".bif",
+  ".big",
+  ".bsa",
+  ".bsm",
+  ".bundle",
+  ".cab",
+  ".ccd",
+  ".chd",
+  ".cpk",
+  ".crf",
+  ".cso",
+  ".dcx",
+  ".dgo",
+  ".forge",
+  ".fsb",
+  ".gcm",
+  ".gog",
+  ".goo",
+  ".grp",
+  ".ipk",
+  ".iso",
+  ".ja",
+  ".jar",
+  ".mdf",
+  ".mpq",
+  ".msi",
+  ".mzz",
+  ".nca",
+  ".npk",
+  ".nrg",
+  ".nsp",
+  ".obb",
+  ".pak",
+  ".pck",
+  ".pfd",
+  ".pk3",
+  ".pk4",
+  ".psarc",
+  ".rar",
+  ".rcf",
+  ".res",
+  ".resource",
+  ".rez",
+  ".rfa",
+  ".rpf",
+  ".sarc",
+  ".sbfres",
+  ".sqfs",
+  ".squashfs",
+  ".szs",
+  ".tfc",
+  ".tpfbdt",
+  ".unity3d",
+  ".upk",
+  ".utx",
+  ".vfs0",
+  ".vfs1",
+  ".vol",
+  ".vpk",
+  ".wad",
+  ".wbfs",
+  ".xci",
+  ".xiso",
+  ".xp3",
+  ".xpi",
+  ".zip"
+ ],
+ "unreadable": [
+  {
+   "enc": "GZIP",
+   "message": "its first member does not read"
+  },
+  {
+   "enc": "BZIP2",
+   "message": "its first stream does not read"
+  },
+  {
+   "enc": "CFB",
+   "message": "is past the file's end"
+  }
+ ],
+ "image_encs": [
+  "CCD",
+  "CDSECTOR",
+  "CHD",
+  "CSO",
+  "GCM",
+  "ISO9660",
+  "NCA",
+  "NRG",
+  "PFS0",
+  "ROMFS",
+  "RVZ",
+  "WBFS",
+  "WIIPART",
+  "XDVDFS"
+ ],
+ "side_rules": {
+  "ISCAB": {
+   "pattern": "^(.*?)\\d+\\.cab$",
+   "candidates": [
+    [
+     "\\g<1>1.hdr",
+     "../*/\\g<1>1.hdr"
+    ]
+   ]
+  },
+  "BXF": {
+   "pattern": "^(.*)bdt(|\\.patch)$",
+   "candidates": [
+    [
+     "\\g<1>bhd\\g<2>"
+    ]
+   ]
+  },
+  "VFS4A": {
+   "pattern": "\\.vfs\\d+$",
+   "candidates": [
+    [
+     "content.vfx",
+     "content.vfi"
+    ]
+   ]
+  },
+  "BIFFKEY": {
+   "pattern": "\\.bif$",
+   "candidates": [
+    [
+     "../chitin.key",
+     "chitin.key",
+     "../../chitin.key",
+     "../*.key",
+     "*.key"
+    ]
+   ]
+  },
+  "XCOMPCK": {
+   "pattern": "^(.*)\\.pck$",
+   "candidates": [
+    [
+     "\\g<1>.tab",
+     "\\g<1>.TAB"
+    ]
+   ]
+  },
+  "BLK": {
+   "pattern": "\\.blk$",
+   "candidates": [
+    [
+     "Catalog.bdc"
+    ]
+   ]
+  },
+  "ZSTDDICT": {
+   "pattern": "\\.zs$",
+   "candidates": [
+    [
+     "/Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic",
+     "/Pack/ZsDic.pack.zs#ZSTD#SARC:bcett.byml.zsdic",
+     "/Pack/ZsDic.pack.zs#ZSTD#SARC:pack.zsdic",
+     "/romfs/Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic",
+     "/romfs/Pack/ZsDic.pack.zs#ZSTD#SARC:bcett.byml.zsdic",
+     "/romfs/Pack/ZsDic.pack.zs#ZSTD#SARC:pack.zsdic",
+     "/romfs/*#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic",
+     "/romfs/*#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:bcett.byml.zsdic",
+     "/romfs/*#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:pack.zsdic"
+    ]
+   ]
+  }
+ },
+ "side_providers": [
+  "(^|/)ZsDic\\.pack\\.zs$"
+ ],
+ "side_absent_none": [
+  "XCOMPCK"
+ ]
+}

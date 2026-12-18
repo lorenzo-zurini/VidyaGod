@@ -43,6 +43,20 @@ public:
     bool AddBest(const std::string &Address, const Hashed &H, const unsigned char *P, const std::string &BaseCid,
                  const std::string &BaseFile, bool *Patched, std::string *Error = nullptr, unsigned Threads = 0);
 
+    // The lines a decoded container needs (spec 26.2): its encoding declared once ("enc <ENC> <plugin> <version>"); a
+    // container a list-only plugin reads in place ("open <CID> <ENC>"); a coded container, made by its plugin from its
+    // content and its record ("coded <addr> <size> <CID> <ENC> rec/… <content CID>"; the record stored as a member);
+    // and its content, assembled from its members' bytes and the bytes between them ("pieces <addr> <size> <CID>
+    // add/…|- <pieces>": Gap holds the in-between bytes in order, Pieces the text joined by ", ").
+    void AddEnc(const std::string &Enc, uint32_t Version);
+    void AddOpen(const std::string &Cid, const std::string &Enc);
+    bool AddCoded(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &Enc,
+                  const unsigned char *Record, uint64_t RecordSize, const std::string &ContentCid, std::string *Error = nullptr);
+    bool AddPieces(const std::string &Address, uint64_t Size, const std::string &Cid, const unsigned char *Gap, uint64_t GapSize,
+                   const std::string &Pieces, std::string *Error = nullptr);
+    // Whether the unit makes this CID already (a line was added for it).
+    bool Makes(const std::string &Cid) const { std::lock_guard<std::mutex> G(Mu); return Made.count(Cid) != 0; }
+
     // How many lines, and how many bytes of members, so far.
     size_t Lines() const { std::lock_guard<std::mutex> G(Mu); return Table.size(); }
     uint64_t MemberBytes() const;
@@ -53,6 +67,7 @@ public:
 
 private:
     struct Line { std::string Address, Text; };              // Text: the whole line, "\n" included
+    std::vector<std::string> Encs, Opens;                    // the declaration lines, kept apart (they come first)
     struct Member { std::string Name, Path; uint64_t Size = 0; uint32_t Crc = 0; };
     std::string Work;
     int Level;

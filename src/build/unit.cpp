@@ -287,12 +287,88 @@ bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const unsi
     return true;
 }
 
+void UnitWriter::AddEnc(const std::string &Enc, uint32_t Version)
+{
+    const std::string L = "enc\t" + Enc + "\t" + Enc + "\t" + std::to_string(Version) + "\n";   // (a native plugin: its own name)
+    std::lock_guard<std::mutex> G(Mu);
+    if (std::find(Encs.begin(), Encs.end(), L) == Encs.end()) Encs.push_back(L);
+}
+
+void UnitWriter::AddOpen(const std::string &Cid, const std::string &Enc)
+{
+    const std::string L = "open\t" + Cid + "\t" + Enc + "\n";
+    std::lock_guard<std::mutex> G(Mu);
+    if (std::find(Opens.begin(), Opens.end(), L) == Opens.end()) Opens.push_back(L);
+}
+
+namespace {
+bool WriteMember(const std::string &Path, const unsigned char *P, uint64_t N, uint32_t *Crc)
+{
+    const int Fd = ::open(Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (Fd < 0) return false;
+    const bool Ok = N == 0 || WriteAll(Fd, P, static_cast<size_t>(N));
+    ::close(Fd);
+    *Crc = Crc32(0, P, static_cast<size_t>(N));
+    return Ok;
+}
+}
+
+bool UnitWriter::AddCoded(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &Enc,
+                          const unsigned char *Record, uint64_t RecordSize, const std::string &ContentCid, std::string *Error)
+{
+    {
+        std::lock_guard<std::mutex> G(Mu);
+        if (!Made.insert(Cid).second) return true;
+    }
+    std::string Lower = Enc;
+    std::transform(Lower.begin(), Lower.end(), Lower.begin(), [](unsigned char C) { return std::tolower(C); });
+    Member M;
+    M.Name = "rec/" + Cid + "." + Lower;
+    M.Path = Work + "/" + Cid + ".rec";
+    M.Size = RecordSize;
+    if (!WriteMember(M.Path, Record, RecordSize, &M.Crc)) { if (Error) *Error = M.Path + ": cannot be written"; return false; }
+    std::lock_guard<std::mutex> G(Mu);
+    Members.push_back(M);
+    Table.push_back({ Address, "coded\t" + Address + "\t" + std::to_string(Size) + "\t" + Cid + "\t" + Enc + "\t" + M.Name + "\t" + ContentCid + "\n" });
+    return true;
+}
+
+bool UnitWriter::AddPieces(const std::string &Address, uint64_t Size, const std::string &Cid, const unsigned char *Gap, uint64_t GapSize,
+                           const std::string &Pieces, std::string *Error)
+{
+    {
+        std::lock_guard<std::mutex> G(Mu);
+        if (!Made.insert(Cid).second) return true;
+    }
+    std::string Add = "-";
+    if (GapSize)
+    {
+        Member M;
+        M.Name = "add/" + Cid + ".zst";
+        M.Path = Work + "/" + Cid + ".gap.zst";
+        const int Fd = ::open(M.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        const bool Ok = Fd >= 0 && SeekableTo(Gap, GapSize, Level, 1, Fd, &M.Crc, &M.Size, Error);
+        if (Fd >= 0) ::close(Fd);
+        if (!Ok) { if (Error && Error->empty()) *Error = M.Path + ": cannot be written"; return false; }
+        std::lock_guard<std::mutex> G(Mu);
+        Members.push_back(M);
+        Add = M.Name;
+    }
+    std::lock_guard<std::mutex> G(Mu);
+    Table.push_back({ Address, "pieces\t" + Address + "\t" + std::to_string(Size) + "\t" + Cid + "\t" + Add + "\t" + Pieces + "\n" });
+    return true;
+}
+
 bool UnitWriter::Finish(const std::string &OutPath, std::string *Error)
 {
     if (Error) Error->clear();
-    if (Table.empty()) return false;
+    if (Table.empty() && Opens.empty()) return false;
     std::sort(Table.begin(), Table.end(), [](const Line &A, const Line &B) { return A.Address < B.Address; });
+    std::sort(Encs.begin(), Encs.end());
+    std::sort(Opens.begin(), Opens.end());                   // (by CID: "open\t<CID>…")
     std::string Tree = "VGTREE 2\n";
+    for (const std::string &L : Encs) Tree += L;
+    for (const std::string &L : Opens) Tree += L;
     for (const Line &L : Table) Tree += L.Text;
     if (Tree.size() > (256u << 20) || Table.size() > (1u << 22)) { if (Error) *Error = "the table is over the spec's limits (26.3)"; return false; }
     std::sort(Members.begin(), Members.end(), [](const Member &A, const Member &B) {

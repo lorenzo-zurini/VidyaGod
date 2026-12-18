@@ -236,3 +236,57 @@ TEST(a_commit_takes_any_source_and_its_facts)
     CHECK(Err.find("not enough room") != std::string::npos);
     fs::remove_all(R);
 }
+
+#include <zip.h>
+
+namespace {
+// A deflated zip (what a depot or an installer holds): members compressed, so storing it whole stores them compressed.
+void MakeZip(const std::string &Path, const std::map<std::string, std::string> &Files)
+{
+    int Err = 0;
+    zip_t *Z = zip_open(Path.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &Err);
+    if (!Z) return;
+    for (const auto &[N, B] : Files)
+    {
+        zip_source_t *S = zip_source_buffer(Z, B.data(), B.size(), 0);
+        const zip_int64_t I = zip_file_add(Z, N.c_str(), S, ZIP_FL_OVERWRITE);
+        zip_set_file_compression(Z, static_cast<zip_uint64_t>(I), ZIP_CM_DEFLATE, 9);
+    }
+    zip_close(Z);
+}
+}
+
+// Teeth: a container stored whole instead of decoded (its members compressed inside, never deduped or patched), a
+// coded line the engine cannot make back, a content whose pieces miss a member or a gap, or a member made by nothing:
+// each fails here, the engine's cache (which makes every coded line through the plugin, and hashes it) being the judge.
+TEST(a_container_is_decoded_proven_and_its_members_stored_as_files)
+{
+    const std::string R = Root("decode");
+    std::map<std::string, std::string> Files;
+    for (int I = 0; I < 6; ++I) Files["data/level" + std::to_string(I) + ".txt"] = std::string(20000 + I * 977, static_cast<char>('a' + I)) + Noise(5000, I);
+    Files["readme.txt"] = "hello zip\n";
+    fs::create_directories(R + "/src");
+    MakeZip(R + "/src/game.pk3", Files);
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Zipped", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty());
+    CHECK(Res.Decoded == 1);
+    CHECK(Res.Members == Files.size());
+    const auto Ms = Members(Read(Res.Unit));
+    std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    CHECK(Tree.find("\nenc\tZIP\tZIP\t") != std::string::npos);
+    CHECK(Tree.find("\ncoded\tgame.pk3\t") != std::string::npos);
+    CHECK(Tree.find("\npieces\tgame.pk3#ZIP\t") != std::string::npos);
+    CHECK(Tree.find("\nnew\tgame.pk3#ZIP:data/level3.txt\t") != std::string::npos);
+    // the engine makes the zip back, bit for bit, from what the unit holds
+    const std::string ZipCid = nlohmann::ordered_json::parse(Read(Res.Node))["FILES"]["game.pk3"][1].get<std::string>();
+    std::string CErr;
+    std::map<std::string, int> State;
+    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) State[P.Cid] = std::max(State[P.Cid], P.State);
+    CHECK(CErr.empty());
+    CHECK(State.count(ZipCid) && State[ZipCid] == 1);
+    fs::remove_all(R);
+}

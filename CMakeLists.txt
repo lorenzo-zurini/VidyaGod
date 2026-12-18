@@ -111,6 +111,14 @@ target_link_libraries(vg_imgui PUBLIC Qt6::OpenGL)
 
 # Everything except the entry point (main.cpp) + translations. Compiled once into an OBJECT library so both the
 # VidyaGod executable and the GUI test exe reuse the same objects.
+# The builder's decoding rules (resources/builder/decoders.json) compiled in as a string: data the app ships, edited
+# as data; a change re-runs configure.
+file(READ ${CMAKE_SOURCE_DIR}/resources/builder/decoders.json VG_DECODERS_JSON)
+file(WRITE ${CMAKE_BINARY_DIR}/generated/decoders_json.h
+     "// generated from resources/builder/decoders.json by CMakeLists.txt: do not edit\n#pragma once\nstatic const char *const DecodersJson = R\"VGJSON(${VG_DECODERS_JSON})VGJSON\";\n")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/resources/builder/decoders.json)
+list(APPEND VG_SRC_DIRS ${CMAKE_BINARY_DIR}/generated)
+
 set(SHARED_SOURCES
     src/ui/mainwindow.cpp
     src/ui/activitystrip.h
@@ -299,6 +307,7 @@ set(SHARED_SOURCES
     src/build/bases.cpp         # the builder: a package's bytes read back flat, the bases of its patches
     src/build/source.cpp        # the builder: what a commit is made from (a folder; adapters elsewhere)
     src/build/viewsource.cpp    # the builder: a mounted view of any node as a source (the engine's ops, VidyaGodFS in-process)
+    src/build/decoders.cpp      # the builder: containers decoded and proven at commit time (rules: resources/builder/decoders.json)
     src/format/contentfile.h
     src/format/contentfile.cpp
     src/format/nodefiles.h
@@ -616,6 +625,7 @@ add_executable(vg_tests
     src/build/bases.cpp
     src/build/source.cpp
     src/build/viewsource.cpp
+    src/build/decoders.cpp
     src/editor/pkggraph.cpp
     src/editor/pkglayout.cpp
     src/library/pkgdoc.cpp

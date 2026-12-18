@@ -279,7 +279,9 @@ VG_COMMANDS
           Opt("level", "zstd level for new bytes (default 3)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int) },
         { "build10 view-commit 'Quake - 2021-09-02 (Depot 2311, Manifest 947628010037664027)' --package ~/gen10/Quake --label 'Quake 2021-09-02'" },
         { "Build::ViewSource::Open", "Build::ViewSource::List", "Build::ViewSource::Bytes", "Build::ViewSource::Recipe", "Build::ViewSource::Facts",
-          "Build::ViewSource::Name", "Build::ViewSource::Unread", "Build::AddressOfViewPath", "Build::Source::Recipe" }, Command::Needs::Config, false,
+          "Build::ViewSource::Name", "Build::ViewSource::Unread", "Build::AddressOfViewPath", "Build::Source::Recipe",
+          "Build::Detect", "Build::DecodeProven", "Build::DecodeMin", "Build::DecodeDepth", "Build::UnitWriter::AddEnc", "Build::UnitWriter::AddOpen",
+          "Build::UnitWriter::AddCoded", "Build::UnitWriter::AddPieces", "Build::UnitWriter::Makes" }, Command::Needs::Config, false,
         [](Command::Context &C, const json &A) {
             const double T0 = Now();
             const auto I = Index(C);
@@ -312,6 +314,8 @@ VG_COMMANDS
                          {"files", R.Files}, {"bytes", R.Bytes}, {"known_by_recipe", R.KnownByRecipe}, {"new_files", R.NewFiles},
                          {"new_bytes", R.NewBytes}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"listed", R.Listed},
                          {"unread_ops", json(V->Unread())}, {"plan_facts", Facts}, {"resolve_seconds", TResolve}, {"seconds", S},
+                         {"decoded", R.Decoded}, {"opened", R.Opened}, {"members", R.Members}, {"refused", R.Refused}, {"undecoded", R.Undecoded},
+                         {"refused_examples", R.RefusedExamples}, {"undecoded_examples", R.UndecodedExamples},
                          {"phases", { {"list", R.ListS}, {"hash", R.HashS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"write", R.WriteS} }},
                          {"mb_per_s", S > 0 ? R.Bytes / S / 1e6 : 0.0} };
         }, {} });

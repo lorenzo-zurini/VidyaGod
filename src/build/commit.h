@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // A commit (spec 29, section 4): the only write the builder makes. One node, and the unit that makes the CIDs it
@@ -28,6 +29,9 @@ struct CommitResult
     uint64_t Listed = 0;           // FILES entries the node lists (all of them, or the diff from its parent)
     uint64_t Patched = 0;          // new files stored as a zpatch over their parent's version
     uint64_t KnownByRecipe = 0;    // files not read at all: the store knew their source recipe's CID
+    uint64_t Decoded = 0, Opened = 0, Members = 0;      // containers decoded (coded lines), read in place (open), members found
+    uint64_t Refused = 0, Undecoded = 0;                // containers kept whole: a plugin refused it / no plugin reads it
+    std::vector<std::string> RefusedExamples, UndecodedExamples;
     double ListS = 0, HashS = 0, BasesS = 0, StoreS = 0, WriteS = 0;   // where the time went, by phase
     std::string State;             // the node's resolved state (StateId), when there is a store
 };

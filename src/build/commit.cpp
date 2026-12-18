@@ -1,4 +1,5 @@
 #include "commit.h"
+#include "decoders.h"
 #include "cid.h"
 #include "hasher.h"
 #include "node10.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <chrono>
 #include <thread>
 #include <cerrno>
@@ -162,47 +164,179 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         { if (Error) *Error = "not enough room: " + std::to_string(Sp.available >> 30) + " GB free, this commit may write up to " + std::to_string(Most >> 30) + " GB and " + std::to_string(O.MinFree >> 30) + " GB must stay free"; return false; }
     }
 
-    // 3. the unit: a line for each CID nothing makes yet
+    // 3. the unit: a line for each CID nothing makes yet. Items are the source's files, then the members found in the
+    //    containers decoded among them (spec 29, 6.3), each placed alike: made already, a patch, or new.
     const std::string Work = Package + "/.vgbuild-" + std::to_string(::getpid());
     UnitWriter U(Work, Level);
-    std::vector<const Entry *> New;                         // the files whose CID nothing makes yet, first address each
+    const std::string PkgAbs = fs::absolute(Package, Ec).lexically_normal().string();
+    auto MadeHere = [&](const std::string &C) {
+        std::string By;
+        return Store && Store->Get(KeyOf(KindNode, "made:" + C), &By) && fs::path(By).parent_path() == fs::path(PkgAbs) && fs::exists(By, Ec);
+    };
+    struct Item
     {
-        std::unordered_set<std::string> Seen;
-        for (const Entry &X : E)
+        std::string Addr;                  // its path, or <container's address>#<ENC>:<member>
+        Hashed H;
+        std::shared_ptr<Flat> Bytes;
+        const SourceEntry *S = nullptr;    // a file of the source (its bytes read again when not kept)
+        std::vector<uint64_t> Fp;
+        unsigned Depth = 0;
+        bool Coded = false, InOpen = false;   // made by a coded line / by an open line's container
+    };
+    std::deque<Item> Items;
+    for (Entry &X : E)
+        if (X.S.K == StateEntry::File)
         {
-            if (X.S.K != StateEntry::File) continue;
             ++R.Files; R.Bytes += X.H.Size;
-            // made already, by a unit of this package (a package is whole on its own: another package's unit is not
-            // there for a peer that receives only this one, until packages take each other's storage, milestone 3)
-            std::string By;
-            if (Store && Store->Get(KeyOf(KindNode, "made:" + X.H.Cid), &By) && fs::path(By).parent_path() == fs::absolute(Package).lexically_normal()
-                && fs::exists(By, Ec)) continue;
-            if (!Seen.insert(X.H.Cid).second) continue;
-            New.push_back(&X);
-            ++R.NewFiles; R.NewBytes += X.H.Size;
+            Item I; I.Addr = X.S.Path; I.H = X.H; I.Bytes = X.Bytes; I.S = &X.S; I.Fp = X.Fp;
+            Items.push_back(std::move(I));
+        }
+    // 3a. containers: what a plugin reads is decoded and proven here, its members become items of their own
+    std::vector<std::shared_ptr<Flat>> Held;                // contents the members' bytes are windows into
+    std::vector<std::string> CodedCids;                     // containers and contents the unit makes by coded/pieces lines
+    std::unordered_set<std::string> Looked;
+    auto MemberAddr = [](const std::string &A, const std::string &Enc, const std::string &P) {
+        std::string M;
+        for (char C : P) { if (C == '#') M += "%23"; else if (C == '\t' || C == '\n' || C == '\r') M += ' '; else M += C; }
+        return A + "#" + Enc + ":" + M;
+    };
+    for (size_t K = 0; K < Items.size(); ++K)
+    {
+        Item &It = Items[K];
+        if (It.H.Size < DecodeMin() || It.Depth >= DecodeDepth() || It.InOpen && It.Depth == 0) continue;
+        if (!Looked.insert(It.H.Cid).second || MadeHere(It.H.Cid)) continue;     // decided once; made already: nothing to do
+        if (!It.Bytes && It.S) { std::string BErr; It.Bytes = Src.Bytes(*It.S, &BErr); }
+        if (!It.Bytes || It.Bytes->N != It.H.Size) continue;
+        const Detection D = Detect(It.Bytes->P, It.H.Size, It.Addr);
+        if (D.K == Detection::NoPlugin) { ++R.Undecoded; if (R.UndecodedExamples.size() < 5) R.UndecodedExamples.push_back(It.Addr + " (" + D.Type + ")"); continue; }
+        if (D.K == Detection::Refused) { ++R.Refused; if (R.RefusedExamples.size() < 5) R.RefusedExamples.push_back(It.Addr + ": " + D.Why); continue; }
+        if (D.K != Detection::Container) continue;
+        for (const Candidate &C : D.Ok)
+        {
+            std::vector<Item> Ms;
+            if (C.ListOnly)
+            {   // read in place: the container stays a file, an open line lists its members
+                for (const plugins::Member &M : C.Members)
+                {
+                    if (M.kind != VG_FILE || M.where != VG_IN_CONTAINER || M.extents.size() != 1) continue;
+                    if (M.extents[0].at + M.extents[0].n > It.H.Size) continue;
+                    Item Mi; Mi.Addr = MemberAddr(It.Addr, C.Enc, M.path); Mi.Depth = It.Depth + 1; Mi.InOpen = true;
+                    Mi.Bytes = std::make_shared<Flat>(It.Bytes->P + M.extents[0].at, M.extents[0].n, -1, false);
+                    Mi.H = HashBytes(Mi.Bytes->P, Mi.Bytes->N, 1);
+                    Ms.push_back(std::move(Mi));
+                }
+                U.AddEnc(C.Enc, C.Version);
+                U.AddOpen(It.H.Cid, C.Enc);
+                Held.push_back(It.Bytes);
+                ++R.Opened;
+                for (Item &Mi : Ms) Items.push_back(std::move(Mi));
+                break;
+            }
+            Decoded Dd;
+            std::string DErr;
+            if (!DecodeProven(C, It.Bytes->P, It.H.Size, It.H.Cid, Work, &Dd, &DErr))
+            { ++R.Refused; if (R.RefusedExamples.size() < 5) R.RefusedExamples.push_back(It.Addr + ": " + DErr); continue; }
+            // the members, as windows into the content (a member in several runs is copied once, flat)
+            struct Run { uint64_t At, N, MemberAt; size_t Member; };
+            std::vector<Run> Runs;
+            bool Bad = false;
+            for (const plugins::Member &M : Dd.Members)
+            {
+                if (M.kind != VG_FILE) continue;
+                if (M.where != VG_IN_CONTENT) { Bad = true; break; }
+                Item Mi; Mi.Addr = MemberAddr(It.Addr, C.Enc, M.path); Mi.Depth = It.Depth + 1;
+                uint64_t Off = 0;
+                for (const vg_extent &X : M.extents)
+                {
+                    if (X.at + X.n > Dd.Content->N) { Bad = true; break; }
+                    Runs.push_back({ X.at, X.n, Off, Ms.size() });
+                    Off += X.n;
+                }
+                if (Bad) break;
+                if (M.extents.size() == 1) Mi.Bytes = std::make_shared<Flat>(Dd.Content->P + M.extents[0].at, M.extents[0].n, -1, false);
+                else
+                {   // a member in several runs: its bytes joined once (the Flat keeps the buffer alive)
+                    auto Buf = std::make_shared<std::string>();
+                    Buf->reserve(static_cast<size_t>(Off));
+                    for (const vg_extent &X : M.extents) Buf->append(reinterpret_cast<const char *>(Dd.Content->P + X.at), static_cast<size_t>(X.n));
+                    Mi.Bytes = std::shared_ptr<Flat>(new Flat(reinterpret_cast<const unsigned char *>(Buf->data()), Buf->size(), -1, false),
+                                                     [Buf](Flat *F) { delete F; });
+                }
+                Mi.H = HashBytes(Mi.Bytes->P, Mi.Bytes->N, 1, Mi.Bytes->N >= (64u << 10) && Store ? &Mi.Fp : nullptr);
+                Ms.push_back(std::move(Mi));
+            }
+            if (Bad) { ++R.Refused; if (R.RefusedExamples.size() < 5) R.RefusedExamples.push_back(It.Addr + ": " + C.Enc + " lists a member outside its content"); continue; }
+            // the content: its members' runs in order, the bytes between them as one add
+            std::sort(Runs.begin(), Runs.end(), [](const Run &A, const Run &B) { return A.At < B.At; });
+            std::string Pieces, Gap;
+            size_t NPieces = 0;
+            uint64_t At = 0;
+            auto Sep = [&] { if (NPieces++) Pieces += ", "; };
+            for (const Run &X : Runs)
+            {
+                if (X.At < At) { Bad = true; break; }                              // (overlapping runs: kept whole)
+                if (X.At > At) { Sep(); Pieces += "new " + std::to_string(X.At - At); Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(X.At - At)); }
+                if (X.N) { Sep(); Pieces += Ms[X.Member].H.Cid + " " + std::to_string(X.MemberAt) + ".." + std::to_string(X.MemberAt + X.N); }
+                At = X.At + X.N;
+            }
+            if (Bad) { ++R.Refused; if (R.RefusedExamples.size() < 5) R.RefusedExamples.push_back(It.Addr + ": " + C.Enc + " lists overlapping members"); continue; }
+            if (At < Dd.Content->N) { Sep(); Pieces += "new " + std::to_string(Dd.Content->N - At); Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(Dd.Content->N - At)); }
+            const Hashed Ch = HashBytes(Dd.Content->P, Dd.Content->N, 1);
+            std::string LErr;
+            U.AddEnc(C.Enc, C.Version);
+            if (!U.AddCoded(It.Addr, It.H.Size, It.H.Cid, C.Enc, Dd.Record->P, Dd.Record->N, Ch.Cid, &LErr) ||
+                (!MadeHere(Ch.Cid) && !U.AddPieces(It.Addr + "#" + C.Enc, Ch.Size, Ch.Cid, reinterpret_cast<const unsigned char *>(Gap.data()), Gap.size(), Pieces.empty() ? std::string("new 0") : Pieces, &LErr)))
+            { fs::remove_all(Work, Ec); if (Error) *Error = LErr; return false; }
+            It.Coded = true;
+            ++R.Decoded; R.Members += Ms.size();
+            Held.push_back(Dd.Content);
+            CodedCids.push_back(It.H.Cid); CodedCids.push_back(Ch.Cid);
+            for (Item &Mi : Ms) Items.push_back(std::move(Mi));
+            break;
         }
     }
-    // A changed file with a parent: its base is the parent's file at the same path, when that is worth a patch and not
-    // already MaxDepth patches deep (spec 29, 6.2: a read never chains further than that).
+
+    // 3b. what needs storage: every item no line makes yet (not decoded, not read in place), first address each
+    std::vector<Item *> New;
+    {
+        std::unordered_set<std::string> Seen;
+        for (Item &It : Items)
+        {
+            if (It.Coded || It.InOpen) continue;
+            if (MadeHere(It.H.Cid) || U.Makes(It.H.Cid)) continue;
+            if (!Seen.insert(It.H.Cid).second) continue;
+            New.push_back(&It);
+            ++R.NewFiles; R.NewBytes += It.H.Size;
+        }
+    }
+    // A changed item: its base is what its address held before (the parent's file at its path; a member's previous
+    // build, remembered by address), when that is worth a patch and not MaxDepth patches deep already (spec 29, 6.2).
     std::vector<std::string> BaseOf(New.size());
     StateRoot ParentState{};
     const bool HaveParent = !Parent.empty() && NodeState(*Store, Parent, &ParentState, nullptr);
     std::unique_ptr<Bases> Bs;
-    if (HaveParent && !O.CacheDir.empty())
+    if (Store && !O.CacheDir.empty())
     {
-        StateReader PR(*Store, ParentState);
+        std::unique_ptr<StateReader> PR;
+        if (HaveParent) PR = std::make_unique<StateReader>(*Store, ParentState);
         std::set<std::string> Need;
+        auto Usable = [&](const std::string &C, uint64_t Size, const std::string &Self) {
+            if (C.empty() || C == Self || Size < (64u << 10) || !MadeHere(C)) return false;
+            std::string D;
+            return !(Store->Get(KeyOf(KindNode, "depth:" + C), &D) && std::stoul(D) >= O.MaxDepth);
+        };
         for (size_t I = 0; I < New.size(); ++I)
         {
+            if (New[I]->H.Size < (64u << 10)) continue;
             StateEntry Pe;
-            if (New[I]->H.Size < (64u << 10) || !PR.Get(EncName(New[I]->S.Path), &Pe) || Pe.K != StateEntry::File || Pe.Cid == New[I]->H.Cid || Pe.Size < (64u << 10)) continue;
-            std::string D;
-            if (Store->Get(KeyOf(KindNode, "depth:" + Pe.Cid), &D) && std::stoul(D) >= O.MaxDepth) continue;
-            BaseOf[I] = Pe.Cid;
-            Need.insert(Pe.Cid);
+            if (PR && New[I]->S && PR->Get(EncName(New[I]->Addr), &Pe) && Pe.K == StateEntry::File && Usable(Pe.Cid, Pe.Size, New[I]->H.Cid))
+            { BaseOf[I] = Pe.Cid; Need.insert(Pe.Cid); continue; }
+            std::string Prev;
+            if (Store->Get(KeyOf(KindNode, "addr:" + PkgAbs + "\t" + New[I]->Addr), &Prev) && Usable(Prev, 1u << 20, New[I]->H.Cid))
+            { BaseOf[I] = Prev; Need.insert(Prev); }
         }
-        // a file with no counterpart at its path (moved, renamed, split): the match index votes for the CID it shares
-        // most chunks with, among those this package makes
+        // an item with no counterpart at its address (moved, renamed, split): the match index votes for the CID it
+        // shares most chunks with, among those this package makes
         for (size_t I = 0; I < New.size(); ++I)
         {
             if (!BaseOf[I].empty() || New[I]->Fp.size() < 4) continue;
@@ -214,9 +348,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             }
             const auto Best = std::max_element(Votes.begin(), Votes.end(), [](const auto &A, const auto &B) { return A.second < B.second; });
             if (Best == Votes.end() || Best->second * 10 < New[I]->Fp.size() || Best->second < 4) continue;
-            std::string By, D;
-            if (!Store->Get(KeyOf(KindNode, "made:" + Best->first), &By) || fs::path(By).parent_path() != fs::absolute(Package).lexically_normal()) continue;
-            if (Store->Get(KeyOf(KindNode, "depth:" + Best->first), &D) && std::stoul(D) >= O.MaxDepth) continue;
+            if (!Usable(Best->first, 1u << 20, New[I]->H.Cid)) continue;
             BaseOf[I] = Best->first;
             Need.insert(Best->first);
         }
@@ -244,21 +376,22 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         if (!Ok || ::rename(Tmp.c_str(), To.c_str()) != 0) ::unlink(Tmp.c_str());
     };
     auto Add = [&](size_t I, unsigned Th) {
-        std::shared_ptr<Flat> F = New[I]->Bytes ? New[I]->Bytes : std::shared_ptr<Flat>(Src.Bytes(New[I]->S, &AddErr[I]));
-        if (!F) { if (AddErr[I].empty()) AddErr[I] = New[I]->S.Path + ": its bytes do not read"; return; }
-        if (F->N != New[I]->H.Size) { AddErr[I] = New[I]->S.Path + ": changed while it was committed"; return; }
+        std::shared_ptr<Flat> F = New[I]->Bytes;
+        if (!F && New[I]->S) F = std::shared_ptr<Flat>(Src.Bytes(*New[I]->S, &AddErr[I]));
+        if (!F) { if (AddErr[I].empty()) AddErr[I] = New[I]->Addr + ": its bytes do not read"; return; }
+        if (F->N != New[I]->H.Size) { AddErr[I] = New[I]->Addr + ": changed while it was committed"; return; }
         if (Bs && !BaseOf[I].empty())
         {
             std::string FErr;
             const std::string Flat = Bs->Flat(BaseOf[I], &FErr);
-            if (!Flat.empty()) { bool P = false; if (U.AddBest(New[I]->S.Path, New[I]->H, F->P, BaseOf[I], Flat, &P, &AddErr[I], Th)) { WasPatched[I] = P; KeepFlat(I, *F); } return; }
+            if (!Flat.empty()) { bool P = false; if (U.AddBest(New[I]->Addr, New[I]->H, F->P, BaseOf[I], Flat, &P, &AddErr[I], Th)) { WasPatched[I] = P; KeepFlat(I, *F); } return; }
         }
-        if (U.AddNew(New[I]->S.Path, New[I]->H, F->P, &AddErr[I], Th)) KeepFlat(I, *F);
+        if (U.AddNew(New[I]->Addr, New[I]->H, F->P, &AddErr[I], Th)) KeepFlat(I, *F);
     };
-    // Small files in parallel, one thread each; big ones one at a time, each by every thread (its frames in parallel).
+    // Small items in parallel, one thread each; big ones one at a time, each by every thread (its frames in parallel).
     constexpr uint64_t Big = 8u << 20;
     Parallel::For(New.size(), [&](size_t I) { if (New[I]->H.Size < Big) Add(I, 1); });
-    {   // big files patched over a base: a patch frame runs on one thread, so up to four of them at once (each holds
+    {   // big items patched over a base: a patch frame runs on one thread, so up to four of them at once (each holds
         // its base and target mapped and zstd's tables, a few hundred MB: four stay well inside the memory budget)
         std::vector<size_t> Patch;
         for (size_t I = 0; I < New.size(); ++I) if (New[I]->H.Size >= Big && Bs && !BaseOf[I].empty()) Patch.push_back(I);
@@ -268,16 +401,15 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             Pool.emplace_back([&] { for (size_t K; (K = Next.fetch_add(1)) < Patch.size();) Add(Patch[K], 4); });
         for (auto &Th : Pool) Th.join();
     }
-    for (size_t I = 0; I < New.size(); ++I)                 // big files stored whole: one at a time, every thread on its frames
+    for (size_t I = 0; I < New.size(); ++I)                 // big items stored whole: one at a time, every thread on its frames
         if (New[I]->H.Size >= Big && !(Bs && !BaseOf[I].empty())) Add(I, 0);
     for (const std::string &X : AddErr) if (!X.empty()) { Bs.reset(); fs::remove_all(Work, Ec); if (Error) *Error = X; return false; }
     Bs.reset();
-    for (Entry &X : E) X.Bytes.reset();
     for (size_t I = 0; I < New.size(); ++I) R.Patched += WasPatched[I];
     Lap(R.StoreS);
 
-    std::vector<std::string> NewCids;                       // what this unit makes (the store learns only these)
-    for (const Entry *X : New) NewCids.push_back(X->H.Cid);
+    std::vector<std::string> NewCids = CodedCids;           // what this unit makes (the store learns only these)
+    for (const Item *X : New) NewCids.push_back(X->H.Cid);
 
     // 4. the node's state (every entry by its gen 10 address), and what the node lists: all of it, or the diff
     std::vector<std::pair<std::string, nlohmann::ordered_json>> Files;
@@ -365,6 +497,8 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             Key K;
             if (KeyOfCid(X.H.Cid, &K)) Store->Put(K, P);                       // pieces: its piece digests
         }
+        for (const Item &It : Items)                                           // addr: what each address holds now
+            Store->Put(KeyOf(KindNode, "addr:" + PkgAbs + "\t" + It.Addr), It.H.Cid);
         for (size_t I = 0; I < New.size(); ++I)                                 // depth: how many patches deep a read goes
             if (WasPatched[I])
             {
@@ -372,7 +506,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 const unsigned Below = Store->Get(KeyOf(KindNode, "depth:" + BaseOf[I]), &D) ? static_cast<unsigned>(std::stoul(D)) : 0;
                 Store->Put(KeyOf(KindNode, "depth:" + New[I]->H.Cid), std::to_string(Below + 1));
             }
-        for (const Entry *X : New)                                              // match: its chunks, for later builds
+        for (const Item *X : New)                                               // match: its chunks, for later builds
             for (uint64_t F : X->Fp) Store->Put(KeyOf(KindChunk, std::string(reinterpret_cast<const char *>(&F), 8)), X->H.Cid);
         for (const std::string &C : NewCids)                                   // made: which unit makes it
             Store->Put(KeyOf(KindNode, "made:" + C), (fs::absolute(Package).lexically_normal() / fs::path(R.Unit).filename()).string());
