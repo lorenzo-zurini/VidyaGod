@@ -26,9 +26,11 @@
 #include <memory>
 #include <regex>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -182,6 +184,8 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         std::vector<uint64_t> Fp;
         unsigned Depth = 0;
         bool Coded = false, InOpen = false;   // made by a coded line / by an open line's container
+        bool Provider = false;                // holds side inputs (decoders.json side_providers), or is inside one
+        bool Probe = false;                   // inside a provider the package made already: looked at, no line written
     };
     std::deque<Item> Items;
     for (Entry &X : E)
@@ -194,48 +198,132 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     // 3a. containers: what a plugin reads is decoded and proven here, its members become items of their own
     std::vector<std::shared_ptr<Flat>> Held;                // contents the members' bytes are windows into
     std::vector<std::string> CodedCids;                     // containers and contents the unit makes by coded/pieces lines
-    std::unordered_set<std::string> Looked;
+    std::unordered_set<std::string> Looked, SideUsed;       // (SideUsed: CIDs a coded or open line names as a side input)
     auto MemberAddr = [](const std::string &A, const std::string &Enc, const std::string &P) {
         std::string M;
         for (char C : P) { if (C == '#') M += "%23"; else if (C == '\t' || C == '\n' || C == '\r') M += ' '; else M += C; }
         return A + "#" + Enc + ":" + M;
     };
-    for (size_t K = 0; K < Items.size(); ++K)
-    {
+    auto Lower = [](std::string X) { std::transform(X.begin(), X.end(), X.begin(), [](unsigned char C) { return std::tolower(C); }); return X; };
+    // where side inputs are looked for (spec 26.4): every item by its address, any case (the first in path order wins),
+    // and each decoded container's members
+    std::map<std::string, size_t> ByLower;
+    std::unordered_map<std::string, std::vector<size_t>> MembersOf;   // "<container address>#<ENC>" -> its members
+    for (size_t I = 0; I < Items.size(); ++I) { Items[I].Provider = SideProvider(Items[I].Addr); ByLower.emplace(Lower(Items[I].Addr), I); }
+    auto Push = [&](Item &&Mi, const std::string &Of) {
+        Items.push_back(std::move(Mi));
+        const size_t I = Items.size() - 1;
+        ByLower.emplace(Lower(Items[I].Addr), I);
+        MembersOf[Of].push_back(I);
+    };
+    auto BytesOf = [&](size_t I) -> std::shared_ptr<Flat> {
+        Item &X = Items[I];
+        if (!X.Bytes && X.S) { std::string BErr; X.Bytes = Src.Bytes(*X.S, &BErr); }
+        return X.Bytes && X.Bytes->N == X.H.Size ? X.Bytes : nullptr;
+    };
+    const SideFinder Find = [&](const std::string &Q) {
+        std::vector<SideFile> Out;
+        const size_t H = Q.find('#');
+        const std::string File = Lower(Q.substr(0, H));
+        std::vector<size_t> Hits;
+        if (File.find_first_of("*?[") == std::string::npos) { if (const auto It = ByLower.find(File); It != ByLower.end()) Hits.push_back(It->second); }
+        else
+        {   // a wildcard: as many folders deep (fnmatch's '*' crosses '/' as Python's does), in path order
+            const auto Slashes = std::count(File.begin(), File.end(), '/'), Hashes = std::count(File.begin(), File.end(), '#');
+            for (const auto &[A, I] : ByLower)
+                if (std::count(A.begin(), A.end(), '/') == Slashes && std::count(A.begin(), A.end(), '#') == Hashes && ::fnmatch(File.c_str(), A.c_str(), FNM_NOESCAPE) == 0)
+                    Hits.push_back(I);
+        }
+        for (size_t Cur : Hits)
+        {   // then "#ENC:member" (or "#ENC": a stream's one member) into what was decoded, part by part
+            bool Ok = true;
+            for (size_t P = H; Ok && P != std::string::npos;)
+            {
+                const size_t N = Q.find('#', P + 1);
+                const std::string Part = Q.substr(P + 1, N == std::string::npos ? std::string::npos : N - P - 1);
+                const size_t Colon = Part.find(':');
+                const std::string Enc = Part.substr(0, Colon);
+                const auto M = MembersOf.find(Items[Cur].Addr + "#" + Enc);
+                Ok = false;
+                if (M != MembersOf.end())
+                {
+                    if (Colon == std::string::npos) { if (M->second.size() == 1) { Cur = M->second[0]; Ok = true; } }
+                    else
+                    {
+                        const std::string Want = MemberAddr(Items[Cur].Addr, Enc, Part.substr(Colon + 1));
+                        for (size_t J : M->second) if (Items[J].Addr == Want) { Cur = J; Ok = true; break; }
+                    }
+                }
+                P = N;
+            }
+            if (!Ok) continue;
+            if (auto B = BytesOf(Cur)) Out.push_back({ Items[Cur].Addr, Items[Cur].H.Cid, std::move(B) });
+        }
+        return Out;
+    };
+    auto CidsOf = [](const std::vector<SideFile> &S) { std::vector<std::string> R; for (const SideFile &X : S) R.push_back(X.Cid); return R; };
+    auto Example = [](std::vector<std::string> &V, const std::string &X) { if (V.size() < 5) V.push_back(X); };
+
+    // One item looked at: Done, Waits (a side input not among the items yet: *Why says which) or Failed (*Error set).
+    // Final: no more items will come, so what a side input was waited for is decided with the sides found (or kept whole).
+    enum { Done, Waits, Failed };
+    auto Expand = [&](size_t K, std::string *Why, bool Final) -> int {
         Item &It = Items[K];
-        if (It.H.Size < DecodeMin() || It.Depth >= DecodeDepth() || It.InOpen && It.Depth == 0) continue;
-        if (!Looked.insert(It.H.Cid).second || MadeHere(It.H.Cid)) continue;     // decided once; made already: nothing to do
-        if (!It.Bytes && It.S) { std::string BErr; It.Bytes = Src.Bytes(*It.S, &BErr); }
-        if (!It.Bytes || It.Bytes->N != It.H.Size) continue;
-        const Detection D = Detect(It.Bytes->P, It.H.Size, It.Addr);
-        if (D.K == Detection::NoPlugin) { ++R.Undecoded; if (R.UndecodedExamples.size() < 5) R.UndecodedExamples.push_back(It.Addr + " (" + D.Type + ")"); continue; }
-        if (D.K == Detection::Refused) { ++R.Refused; if (R.RefusedExamples.size() < 5) R.RefusedExamples.push_back(It.Addr + ": " + D.Why); continue; }
-        if (D.K != Detection::Container) continue;
+        bool Probe = It.Probe;
+        if (!Probe && MadeHere(It.H.Cid)) { if (!It.Provider) return Done; Probe = true; }   // made already: nothing to do
+        const bool Force = It.Provider;                                                     // (a provider whatever its size)
+        if ((It.H.Size < DecodeMin() && !Force) || It.Depth >= DecodeDepth() || (It.InOpen && It.Depth == 0)) return Done;
+        const std::string Key = It.H.Cid + (Probe ? "?" : "");
+        if (!Looked.insert(Key).second) return Done;                                        // decided once
+        const auto B = BytesOf(K);
+        if (!B) return Done;
+        const Detection D = Detect(B->P, It.H.Size, It.Addr, Find, It.H.Cid, Force);
+        // (a provider never waits: what others wait for is inside it, and a side inside itself is no side of its own)
+        if (!Final && !It.Provider && !D.Missing.empty()) { Looked.erase(Key); *Why = D.Missing; return Waits; }
+        if (D.K == Detection::SideMissing)
+        { if (!Probe) { ++R.Refused; ++R.SideMissing; Example(R.RefusedExamples, It.Addr + ": " + D.Why); } return Done; }
+        if (Probe && D.K != Detection::Container) return Done;
+        if (D.K == Detection::NoPlugin) { ++R.Undecoded; Example(R.UndecodedExamples, It.Addr + " (" + D.Type + ")"); return Done; }
+        if (D.K == Detection::Refused) { ++R.Refused; Example(R.RefusedExamples, It.Addr + ": " + D.Why); return Done; }
+        if (D.K != Detection::Container) return Done;
+        const std::string Addr = It.Addr;                                                   // (Items grows below)
+        const unsigned Depth = It.Depth;
+        const bool Provider = It.Provider;
         for (const Candidate &C : D.Ok)
         {
             std::vector<Item> Ms;
+            auto Member = [&](const std::string &Path) {
+                Item Mi; Mi.Addr = MemberAddr(Addr, C.Enc, Path); Mi.Depth = Depth + 1; Mi.Probe = Probe;
+                Mi.Provider = Provider || SideProvider(Mi.Addr);
+                return Mi;
+            };
             if (C.ListOnly)
             {   // read in place: the container stays a file, an open line lists its members
                 for (const plugins::Member &M : C.Members)
                 {
                     if (M.kind != VG_FILE || M.where != VG_IN_CONTAINER || M.extents.size() != 1) continue;
                     if (M.extents[0].at + M.extents[0].n > It.H.Size) continue;
-                    Item Mi; Mi.Addr = MemberAddr(It.Addr, C.Enc, M.path); Mi.Depth = It.Depth + 1; Mi.InOpen = true;
-                    Mi.Bytes = std::make_shared<Flat>(It.Bytes->P + M.extents[0].at, M.extents[0].n, -1, false);
+                    Item Mi = Member(M.path); Mi.InOpen = true;
+                    Mi.Bytes = std::make_shared<Flat>(B->P + M.extents[0].at, M.extents[0].n, -1, false);
                     Mi.H = HashBytes(Mi.Bytes->P, Mi.Bytes->N, 1);
                     Ms.push_back(std::move(Mi));
                 }
-                U.AddEnc(C.Enc, C.Version);
-                U.AddOpen(It.H.Cid, C.Enc);
-                Held.push_back(It.Bytes);
-                ++R.Opened;
-                for (Item &Mi : Ms) Items.push_back(std::move(Mi));
-                break;
+                if (!Probe)
+                {
+                    U.AddEnc(C.Enc, C.Version);
+                    U.AddOpen(It.H.Cid, C.Enc, CidsOf(C.Sides));
+                    for (const SideFile &X : C.Sides) SideUsed.insert(X.Cid);
+                    ++R.Opened;
+                }
+                else ++R.Probed;
+                Held.push_back(B);
+                for (Item &Mi : Ms) Push(std::move(Mi), Addr + "#" + C.Enc);
+                return Done;
             }
             Decoded Dd;
             std::string DErr;
-            if (!DecodeProven(C, It.Bytes->P, It.H.Size, It.H.Cid, Work, &Dd, &DErr))
-            { ++R.Refused; if (R.RefusedExamples.size() < 5) R.RefusedExamples.push_back(It.Addr + ": " + DErr); continue; }
+            if (!DecodeProven(C, B->P, It.H.Size, It.H.Cid, Work, &Dd, &DErr))
+            { if (!Probe) { ++R.Refused; Example(R.RefusedExamples, Addr + ": " + DErr); } continue; }
             // the members, as windows into the content (a member in several runs is copied once, flat)
             struct Run { uint64_t At, N, MemberAt; size_t Member; };
             std::vector<Run> Runs;
@@ -244,7 +332,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             {
                 if (M.kind != VG_FILE) continue;
                 if (M.where != VG_IN_CONTENT) { Bad = true; break; }
-                Item Mi; Mi.Addr = MemberAddr(It.Addr, C.Enc, M.path); Mi.Depth = It.Depth + 1;
+                Item Mi = Member(M.path);
                 uint64_t Off = 0;
                 for (const vg_extent &X : M.extents)
                 {
@@ -262,12 +350,19 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                     Mi.Bytes = std::shared_ptr<Flat>(new Flat(reinterpret_cast<const unsigned char *>(Buf->data()), Buf->size(), -1, false),
                                                      [Buf](Flat *F) { delete F; });
                 }
-                Mi.H = HashBytes(Mi.Bytes->P, Mi.Bytes->N, 1, Mi.Bytes->N >= (64u << 10) && Store ? &Mi.Fp : nullptr);
+                Mi.H = HashBytes(Mi.Bytes->P, Mi.Bytes->N, 1, Mi.Bytes->N >= (64u << 10) && Store && !Probe ? &Mi.Fp : nullptr);
                 Ms.push_back(std::move(Mi));
             }
-            if (Bad) { ++R.Refused; if (R.RefusedExamples.size() < 5) R.RefusedExamples.push_back(It.Addr + ": " + C.Enc + " lists a member outside its content"); continue; }
+            if (Bad) { if (!Probe) { ++R.Refused; Example(R.RefusedExamples, Addr + ": " + C.Enc + " lists a member outside its content"); } continue; }
+            if (Probe)
+            {   // its members are looked at (side inputs are found among them); the package makes it already
+                ++R.Probed;
+                Held.push_back(Dd.Content);
+                for (Item &Mi : Ms) Push(std::move(Mi), Addr + "#" + C.Enc);
+                return Done;
+            }
             // the content: its members' runs in order, the bytes between them as one add
-            std::sort(Runs.begin(), Runs.end(), [](const Run &A, const Run &B) { return A.At < B.At; });
+            std::sort(Runs.begin(), Runs.end(), [](const Run &A, const Run &X) { return A.At < X.At; });
             std::string Pieces, Gap;
             size_t NPieces = 0;
             uint64_t At = 0;
@@ -279,20 +374,60 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 if (X.N) { Sep(); Pieces += Ms[X.Member].H.Cid + " " + std::to_string(X.MemberAt) + ".." + std::to_string(X.MemberAt + X.N); }
                 At = X.At + X.N;
             }
-            if (Bad) { ++R.Refused; if (R.RefusedExamples.size() < 5) R.RefusedExamples.push_back(It.Addr + ": " + C.Enc + " lists overlapping members"); continue; }
+            if (Bad) { ++R.Refused; Example(R.RefusedExamples, Addr + ": " + C.Enc + " lists overlapping members"); continue; }
             if (At < Dd.Content->N) { Sep(); Pieces += "new " + std::to_string(Dd.Content->N - At); Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(Dd.Content->N - At)); }
             const Hashed Ch = HashBytes(Dd.Content->P, Dd.Content->N, 1);
             std::string LErr;
             U.AddEnc(C.Enc, C.Version);
-            if (!U.AddCoded(It.Addr, It.H.Size, It.H.Cid, C.Enc, Dd.Record->P, Dd.Record->N, Ch.Cid, &LErr) ||
-                (!MadeHere(Ch.Cid) && !U.AddPieces(It.Addr + "#" + C.Enc, Ch.Size, Ch.Cid, reinterpret_cast<const unsigned char *>(Gap.data()), Gap.size(), Pieces.empty() ? std::string("new 0") : Pieces, &LErr)))
-            { fs::remove_all(Work, Ec); if (Error) *Error = LErr; return false; }
+            // (a content that is one of its members, a stream's: that member's own line makes it, no pieces line over itself)
+            const bool OneMember = std::any_of(Ms.begin(), Ms.end(), [&](const Item &Mi) { return Mi.H.Cid == Ch.Cid; });
+            if (!U.AddCoded(Addr, It.H.Size, It.H.Cid, C.Enc, Dd.Record->P, Dd.Record->N, Ch.Cid, CidsOf(C.Sides), &LErr) ||
+                (!OneMember && !MadeHere(Ch.Cid) && !U.AddPieces(Addr + "#" + C.Enc, Ch.Size, Ch.Cid, reinterpret_cast<const unsigned char *>(Gap.data()), Gap.size(), Pieces.empty() ? std::string("new 0") : Pieces, &LErr)))
+            { if (Error) *Error = LErr; return Failed; }
+            for (const SideFile &X : C.Sides) SideUsed.insert(X.Cid);
             It.Coded = true;
             ++R.Decoded; R.Members += Ms.size();
             Held.push_back(Dd.Content);
             CodedCids.push_back(It.H.Cid); CodedCids.push_back(Ch.Cid);
-            for (Item &Mi : Ms) Items.push_back(std::move(Mi));
-            break;
+            for (Item &Mi : Ms) Push(std::move(Mi), Addr + "#" + C.Enc);
+            return Done;
+        }
+        return Done;
+    };
+    // Every item in order, members after their containers. A container waiting for a side input not among the items
+    // yet is tried again whenever items were added since (its side may be a member of a container decoded later: TotK's
+    // dictionaries); when nothing more comes for any, they are decided with what was found, and whatever that adds goes on.
+    struct Wait { size_t I; size_t Stamp; };
+    std::vector<Wait> Waiting;
+    for (size_t K = 0;;)
+    {
+        for (; K < Items.size(); ++K)
+        {
+            std::string Why;
+            const int X = Expand(K, &Why, false);
+            if (X == Failed) { fs::remove_all(Work, Ec); return false; }
+            if (X == Waits) Waiting.push_back({ K, Items.size() });
+        }
+        if (Waiting.empty()) break;
+        bool Any = false;
+        std::vector<Wait> Again;
+        Again.swap(Waiting);
+        for (const Wait &W : Again)
+        {
+            if (W.Stamp >= Items.size()) { Waiting.push_back(W); continue; }
+            Any = true;
+            std::string Why;
+            const int X = Expand(W.I, &Why, false);
+            if (X == Failed) { fs::remove_all(Work, Ec); return false; }
+            if (X == Waits) Waiting.push_back({ W.I, Items.size() });
+        }
+        if (Any) continue;
+        std::vector<Wait> Last;
+        Last.swap(Waiting);
+        for (const Wait &W : Last)
+        {
+            std::string Why;
+            if (Expand(W.I, &Why, true) == Failed) { fs::remove_all(Work, Ec); return false; }
         }
     }
 
@@ -302,7 +437,8 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         std::unordered_set<std::string> Seen;
         for (Item &It : Items)
         {
-            if (It.Coded || It.InOpen) continue;
+            // (a probed member is stored only when a line names it as a side input and nothing makes it)
+            if (It.Probe ? !SideUsed.count(It.H.Cid) : (It.Coded || It.InOpen)) continue;
             if (MadeHere(It.H.Cid) || U.Makes(It.H.Cid)) continue;
             if (!Seen.insert(It.H.Cid).second) continue;
             New.push_back(&It);

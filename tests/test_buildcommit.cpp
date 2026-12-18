@@ -265,8 +265,10 @@ TEST(a_container_is_decoded_proven_and_its_members_stored_as_files)
     std::map<std::string, std::string> Files;
     for (int I = 0; I < 6; ++I) Files["data/level" + std::to_string(I) + ".txt"] = std::string(20000 + I * 977, static_cast<char>('a' + I)) + Noise(5000, I);
     Files["readme.txt"] = "hello zip\n";
+    Files["maps/a#b.txt"] = Noise(5000, 77);               // ('#' is the address's own separator: escaped)
     fs::create_directories(R + "/src");
     MakeZip(R + "/src/game.pk3", Files);
+    fs::copy_file(R + "/src/game.pk3", R + "/src/zcopy.pk3");   // (the same container twice: decoded once)
     auto Store = Build::Table::Open(R + "/store");
     Build::CommitResult Res;
     std::string Err;
@@ -281,6 +283,8 @@ TEST(a_container_is_decoded_proven_and_its_members_stored_as_files)
     CHECK(Tree.find("\ncoded\tgame.pk3\t") != std::string::npos);
     CHECK(Tree.find("\npieces\tgame.pk3#ZIP\t") != std::string::npos);
     CHECK(Tree.find("\nnew\tgame.pk3#ZIP:data/level3.txt\t") != std::string::npos);
+    CHECK(Tree.find("\nnew\tgame.pk3#ZIP:maps/a%23b.txt\t") != std::string::npos);
+    CHECK(Tree.find("zcopy.pk3") == std::string::npos);
     // the engine makes the zip back, bit for bit, from what the unit holds
     const std::string ZipCid = nlohmann::ordered_json::parse(Read(Res.Node))["FILES"]["game.pk3"][1].get<std::string>();
     std::string CErr;
@@ -288,5 +292,270 @@ TEST(a_container_is_decoded_proven_and_its_members_stored_as_files)
     for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) State[P.Cid] = std::max(State[P.Cid], P.State);
     CHECK(CErr.empty());
     CHECK(State.count(ZipCid) && State[ZipCid] == 1);
+    fs::remove_all(R);
+}
+
+#include "decoders.h"
+#include <zstd.h>
+
+// Where side inputs are looked for (decoders.json side_rules, as the migration proved them): from the container's folder,
+// never above the root, a rooted path, wildcards and members kept as written; providers matched anywhere in an address.
+TEST(side_inputs_are_looked_for_where_the_rules_say)
+{
+    using V = std::vector<std::vector<std::string>>;
+    const auto Is = Build::SideCandidates("ISCAB", "disk1/data2.cab");
+    CHECK(Is && *Is == V({ { "disk1/data1.hdr", "*/data1.hdr" } }));
+    const auto Bx = Build::SideCandidates("BXF", "chr/c1000.tpfbdt.patch");
+    CHECK(Bx && *Bx == V({ { "chr/c1000.tpfbhd.patch" } }));
+    const auto Bi = Build::SideCandidates("BIFFKEY", "data/AREA.BIF");                 // (any case: the rule's own)
+    CHECK(Bi && *Bi == V({ { "chitin.key", "data/chitin.key", "*.key", "data/*.key" } }));   // ../../ is above the root
+    const auto Zs = Build::SideCandidates("ZSTDDICT", "romfs.bin#ROMFS:Model/a.bfres.zs");
+    CHECK(Zs && Zs->size() == 1 && (*Zs)[0].size() == 9 && (*Zs)[0][0] == "Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic");
+    const auto Pk = Build::SideCandidates("XCOMPCK", "a.zip#ZIP:units/xcom.pck");      // (a member's sibling member)
+    CHECK(Pk && *Pk == V({ { "a.zip#ZIP:units/xcom.tab", "a.zip#ZIP:units/xcom.TAB" } }));
+    CHECK(!Build::SideCandidates("BXF", "chr/c1000.tpf"));                             // not one of its containers
+    CHECK(!Build::SideCandidates("ZIP", "a.zip"));                                     // no rule
+    CHECK(Build::SideProvider("romfs.bin#ROMFS:Pack/ZsDic.pack.zs"));
+    CHECK(Build::SideProvider("Pack/zsdic.pack.zs"));
+    CHECK(!Build::SideProvider("Pack/ZsDic.pack.zs.bak") && !Build::SideProvider("Pack/MyZsDic.pack.zs"));
+}
+
+namespace {
+void W(std::string &B, uint64_t V, int N, bool Be) { for (int I = 0; I < N; ++I) B += static_cast<char>(V >> (8 * (Be ? N - 1 - I : I))); }
+void P(std::string &B, size_t At, uint64_t V, int N, bool Be) { for (int I = 0; I < N; ++I) B[At + I] = static_cast<char>(V >> (8 * (Be ? N - 1 - I : I))); }
+void Pad(std::string &B, size_t A) { while (B.size() % A) B += '\0'; }
+
+// A BHF3 header and its BDF3 data (the BXF plugin's test fixture): the data file is the container, the header its side.
+void MakeBxf(const std::vector<std::pair<std::string, std::string>> &F, std::string *Bhd, std::string *Bdt)
+{
+    std::string &B = *Bhd, &D = *Bdt;
+    B = std::string("BHF307D7R6\0\0", 12) + std::string("\x2E\x01\x01\x00", 4);
+    W(B, F.size(), 4, true); W(B, 0, 4, true); W(B, 0, 4, true); W(B, 0, 4, true);
+    const size_t Ent = B.size();
+    B.append(F.size() * 24, '\0');
+    std::vector<size_t> No;
+    for (const auto &X : F) { No.push_back(B.size()); B += X.first; B += '\0'; }
+    D = std::string("BDF307D7R6\0\0\0\0\0\0", 16);
+    for (size_t I = 0; I < F.size(); ++I)
+    {
+        Pad(D, 16);
+        const size_t At = D.size();
+        D += F[I].second;
+        const size_t E = Ent + I * 24;
+        B[E] = 0x40;
+        P(B, E + 4, F[I].second.size(), 4, true); P(B, E + 8, At, 4, true); P(B, E + 12, 100 + I, 4, true);
+        P(B, E + 16, No[I], 4, true); P(B, E + 20, F[I].second.size(), 4, true);
+    }
+}
+
+// An X-COM sprite pack and its index of 16-bit places (the XCOMPCK plugin's test fixture)
+void MakePck(unsigned N, std::string *Pck, std::string *Tab)
+{
+    for (unsigned K = 0; K < N; ++K)
+    {
+        W(*Tab, Pck->size(), 2, false);
+        const unsigned Seed = K * 13 + 1;
+        *Pck += static_cast<char>(K % 5);
+        for (unsigned I = 0; I < 20 + Seed % 30; ++I)
+        {
+            if (I % 7 == 3) { *Pck += '\xFE'; *Pck += static_cast<char>(1 + (Seed + I) % 40); }
+            else *Pck += static_cast<char>((Seed * 31 + I * 7) % 0xFE);
+        }
+        *Pck += '\xFF';
+    }
+}
+
+// A little-endian SARC (the SARC plugin's test fixture)
+std::string MakeSarc(const std::vector<std::pair<std::string, std::string>> &F)
+{
+    std::string B = "SARC";
+    W(B, 0x14, 2, false); B += "\xFF\xFE"; W(B, 0, 4, false); W(B, 0, 4, false); W(B, 0x100, 2, false); W(B, 0, 2, false);
+    B += "SFAT"; W(B, 0xC, 2, false); W(B, F.size(), 2, false); W(B, 0x65, 4, false);
+    const size_t Nodes = B.size();
+    B.append(F.size() * 16, '\0');
+    B += "SFNT"; W(B, 8, 2, false); W(B, 0, 2, false);
+    const size_t Nb = B.size();
+    for (size_t I = 0; I < F.size(); ++I)
+    {
+        P(B, Nodes + 16 * I + 4, 0x01000000u | static_cast<uint32_t>((B.size() - Nb) / 4), 4, false);
+        B += F[I].first; B += '\0';
+        while ((B.size() - Nb) % 4) B += '\0';
+        P(B, Nodes + 16 * I, 0x1000u + I, 4, false);
+    }
+    Pad(B, 0x100);
+    const size_t Data = B.size();
+    P(B, 0x0C, Data, 4, false);
+    for (size_t I = 0; I < F.size(); ++I)
+    {
+        Pad(B, 0x80);
+        P(B, Nodes + 16 * I + 8, B.size() - Data, 4, false);
+        B += F[I].second;
+        P(B, Nodes + 16 * I + 12, B.size() - Data, 4, false);
+    }
+    P(B, 8, B.size(), 4, false);
+    return B;
+}
+
+std::string Zstd(const std::string &In, const std::string &Dict = std::string())
+{
+    std::string Out(ZSTD_compressBound(In.size()), '\0');
+    ZSTD_CCtx *C = ZSTD_createCCtx();
+    const size_t N = Dict.empty() ? ZSTD_compressCCtx(C, Out.data(), Out.size(), In.data(), In.size(), 19)
+                                  : ZSTD_compress_usingDict(C, Out.data(), Out.size(), In.data(), In.size(), Dict.data(), Dict.size(), 19);
+    ZSTD_freeCCtx(C);
+    Out.resize(ZSTD_isError(N) ? 0 : N);
+    return Out;
+}
+
+// Every CID the node's FILES name, made by the package's storage and checked by the engine's own cache
+bool EngineMakesEveryFile(const std::string &Node, const std::string &Pkg, const std::string &Cache)
+{
+    std::string CErr;
+    std::map<std::string, int> State;
+    for (const auto &X : CidCache::Folder(Pkg, Cache, &CErr, true)) State[X.Cid] = std::max(State[X.Cid], X.State);
+    if (!CErr.empty()) return false;
+    for (const auto &[Path, V] : nlohmann::ordered_json::parse(Read(Node))["FILES"].items())
+        if (V.is_array() && V.size() > 1 && V[1].is_string() && !(State.count(V[1].get<std::string>()) && State[V[1].get<std::string>()] == 1))
+            return false;
+    return true;
+}
+}
+
+// Teeth: a format with a side input decoded without it (refused), its side found in the wrong folder or case, a coded or
+// open line that does not name the side (the engine cannot make or list it), or the side itself made by nothing.
+TEST(a_container_reads_its_side_input_and_its_line_names_it)
+{
+    const std::string R = Root("sides");
+    std::string Bhd, Bdt, Pck, Tab;
+    MakeBxf({ { "chr\\c1000.flver", Noise(5000, 1) }, { "chr\\c1000.tpf", Noise(70000, 2) }, { "chr\\c1000.hkx", "x" } }, &Bhd, &Bdt);
+    MakePck(180, &Pck, &Tab);
+    Put(R + "/src/chr/c1000.tpfbdt", Bdt);
+    Put(R + "/src/chr/c1000.tpfbhd", Bhd);
+    Put(R + "/src/units/XCOM.PCK", Pck);                    // (its index named in capitals: found by the rule's .TAB)
+    Put(R + "/src/units/XCOM.TAB", Tab);
+    Put(R + "/src/other/c2000.tpfbdt", Bdt + "extra");      // (its header is not in its folder: kept whole, said why)
+    CHECK(Pck.size() >= Build::DecodeMin());
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Sided", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty());
+    CHECK(Res.Decoded == 1 && Res.Opened == 1);
+    CHECK(Res.SideMissing == 1 && !Res.RefusedExamples.empty() && Res.RefusedExamples[0].find("other/c2000.tpfbdt: BXF: side input 1 not found") == 0);
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    const Build::Hashed HBhd = Build::HashBytes(reinterpret_cast<const unsigned char *>(Bhd.data()), Bhd.size(), 1);
+    const Build::Hashed HTab = Build::HashBytes(reinterpret_cast<const unsigned char *>(Tab.data()), Tab.size(), 1);
+    const Build::Hashed HPck = Build::HashBytes(reinterpret_cast<const unsigned char *>(Pck.data()), Pck.size(), 1);
+    const size_t Coded = Tree.find("\ncoded\tchr/c1000.tpfbdt\t");
+    CHECK(Coded != std::string::npos && Tree.substr(Coded, Tree.find('\n', Coded + 1) - Coded).ends_with("," + HBhd.Cid));
+    CHECK(Tree.find("\nopen\t" + HPck.Cid + "," + HTab.Cid + "\tXCOMPCK\n") != std::string::npos);
+    CHECK(Tree.find("\nopen\t") < std::min(Tree.find("\ncoded\t"), Tree.find("\nnew\t")));   // (declarations first)
+    CHECK(Tree.find("\nnew\tchr/c1000.tpfbdt#BXF:") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: a dictionary inside a container decoded after the file that needs it (TotK's ZsDic.pack.zs: zstd, then SARC)
+// not waited for (the file kept whole or read without it); the provider waiting for itself; in a later build, where
+// the package made the provider already, its members not looked at again (the changed file kept whole).
+TEST(a_side_inside_a_container_decoded_later_is_waited_for)
+{
+    const std::string R = Root("sidelater");
+    std::string Dict;
+    for (int I = 0; I < 200; ++I) Dict += "actor_" + std::to_string(I * 7919 % 1000) + "_bfres_model_texture_shader ";
+    std::string Text;
+    for (int I = 0; I < 400; ++I) Text += "actor_" + std::to_string(I * 104729 % 1000) + "_bfres_model_texture_shader " + std::to_string(I) + "\n";
+    Text += Noise(6000, 9);                                 // (a frame over decode_min)
+    const std::string Sarc = MakeSarc({ { "bcett.byml.zsdic", Noise(3000, 4) }, { "zs.zsdic", Dict } });
+    Put(R + "/b1/Pack/ZsDic.pack.zs", Zstd(Sarc));
+    Put(R + "/b1/Model/a.bfres.zs", Zstd(Text, Dict));
+    CHECK(Zstd(Text, Dict).size() < Zstd(Text).size());     // (the dictionary is used)
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/b1", R + "/pkg", "One", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty());
+    CHECK(Res.Decoded == 3 && Res.SideMissing == 0);       // ZsDic.pack.zs (ZSTD), its SARC, a.bfres.zs (ZSTDDICT)
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    const Build::Hashed HDict = Build::HashBytes(reinterpret_cast<const unsigned char *>(Dict.data()), Dict.size(), 1);
+    const size_t C1 = Tree.find("\ncoded\tModel/a.bfres.zs\t");
+    CHECK(C1 != std::string::npos && Tree.find("\tZSTDDICT\t", C1) < Tree.find('\n', C1 + 1) && Tree.substr(C1, Tree.find('\n', C1 + 1) - C1).ends_with("," + HDict.Cid));
+    const size_t C0 = Tree.find("\ncoded\tPack/ZsDic.pack.zs\t");
+    CHECK(C0 != std::string::npos && Tree.find("\tZSTD\t", C0) < Tree.find('\n', C0 + 1));
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    // the next build: the dictionary's container unchanged (made already), the file that needs it changed
+    Put(R + "/b2/Pack/ZsDic.pack.zs", Zstd(Sarc));
+    Put(R + "/b2/Model/a.bfres.zs", Zstd(Text + "one more line\n", Dict));
+    Build::CommitResult Res2;
+    Build::CommitOptions O2 = O; O2.Parent = Res.Node;
+    CHECK(Build::CommitFolder(R + "/b2", R + "/pkg", "Two", Store.get(), &Res2, &Err, O2));
+    CHECK(Err.empty());
+    CHECK(Res2.Decoded == 1 && Res2.Probed == 2 && Res2.SideMissing == 0);
+    const auto Ms2 = Members(Read(Res2.Unit));
+    const std::string Tree2 = Ms2.empty() ? std::string() : Ms2[0].Data;
+    const size_t C2 = Tree2.find("\ncoded\tModel/a.bfres.zs\t");
+    CHECK(C2 != std::string::npos && Tree2.substr(C2, Tree2.find('\n', C2 + 1) - C2).ends_with("," + HDict.Cid));
+    CHECK(Tree2.find("ZsDic.pack.zs") == std::string::npos);   // (nothing of the provider made twice)
+    CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg", R + "/cache3"));
+    fs::remove_all(R);
+}
+
+namespace {
+// A Chromium resource pack, version 4: its header, (id, offset) entries and a sentinel, then the resources
+std::string MakeChromePak(const std::vector<std::string> &Res)
+{
+    std::string B;
+    W(B, 4, 4, false); W(B, Res.size(), 4, false); B += '\x01';
+    size_t At = 9 + (Res.size() + 1) * 6;
+    for (size_t I = 0; I < Res.size(); ++I) { W(B, 100 + I, 2, false); W(B, At, 4, false); At += Res[I].size(); }
+    W(B, 0, 2, false); W(B, At, 4, false);
+    for (const std::string &X : Res) B += X;
+    return B;
+}
+}
+
+// Teeth: a rebuild trusted without its CID compared; a format named by its extension claiming another file; a file whose
+// magic says it is plain (an ELF with a zip glued on) decoded; containers nested past decode_depth decoded.
+TEST(decoding_keeps_to_its_rules_and_its_proof)
+{
+    const std::string R = Root("rules");
+    auto U8 = [](const std::string &X) { return reinterpret_cast<const unsigned char *>(X.data()); };
+    // a Chrome pak is CHROMEPAK's only by its extension
+    const std::string Pak = MakeChromePak({ Noise(3000, 1), Noise(4000, 2) });
+    const auto Named = Build::Detect(U8(Pak), Pak.size(), "res/chrome_100_percent.pak");
+    CHECK(Named.K == Build::Detection::Container && std::any_of(Named.Ok.begin(), Named.Ok.end(), [](const Build::Candidate &C) { return C.Enc == "CHROMEPAK"; }));
+    const auto Other = Build::Detect(U8(Pak), Pak.size(), "res/chrome_100_percent.bin");
+    CHECK(std::none_of(Other.Ok.begin(), Other.Ok.end(), [](const Build::Candidate &C) { return C.Enc == "CHROMEPAK"; }));
+    // an ELF is plain by its magic, whatever a plugin would make of the zip after it
+    std::map<std::string, std::string> Files{ { "a.txt", Noise(6000, 3) } };
+    MakeZip(R + "/z.zip", Files);
+    const std::string Zip = Read(R + "/z.zip");
+    CHECK(Build::Detect(U8(Zip), Zip.size(), "z.zip").K == Build::Detection::Container);
+    const std::string Elf = std::string("\x7f" "ELF\x02\x01\x01", 7) + std::string(57, '\0') + Zip;
+    CHECK(Build::Detect(U8(Elf), Elf.size(), "setup.bin").K == Build::Detection::Plain);
+    // the proof: a rebuild must hash to the container's CID
+    const auto D = Build::Detect(U8(Zip), Zip.size(), "z.zip");
+    Build::Decoded Out;
+    std::string E;
+    const std::string ZipCid = Build::HashBytes(U8(Zip), Zip.size(), 1).Cid;
+    CHECK(!D.Ok.empty() && Build::DecodeProven(D.Ok[0], U8(Zip), Zip.size(), ZipCid, R, &Out, &E));
+    std::string Other2 = Zip; Other2[Other2.size() / 2] ^= 1;
+    const std::string WrongCid = Build::HashBytes(U8(Other2), Other2.size(), 1).Cid;
+    CHECK(!D.Ok.empty() && !Build::DecodeProven(D.Ok[0], U8(Zip), Zip.size(), WrongCid, R, &Out, &E) && E.find("made other bytes") != std::string::npos);
+    // nested past the depth limit: the innermost containers are kept whole
+    CHECK(Build::DecodeDepth() == 8);
+    std::string Inner = Noise(6000, 5);
+    for (int I = 0; I < 9; ++I) { MakeZip(R + "/n.zip", { { "level" + std::to_string(I) + ".bin", Inner } }); Inner = Read(R + "/n.zip"); }
+    Put(R + "/src/nested.zip", Inner);
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Nested", Store.get(), &Res, &E, O));
+    CHECK(Res.Decoded == 8);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }

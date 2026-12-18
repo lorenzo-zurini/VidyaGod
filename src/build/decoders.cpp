@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <regex>
 #include <set>
 
 #include <fcntl.h>
@@ -27,7 +28,10 @@ struct Rules
     std::map<std::string, std::vector<std::string>> EncExt;
     std::vector<std::string> PlainMagic, PlainExt, UndecodedExt;
     std::vector<std::pair<std::string, std::string>> UndecodedMagic, Unreadable;
-    std::set<std::string> ImageEncs, SideRuled;
+    std::set<std::string> ImageEncs, SideAbsentNone;
+    struct SideRule { std::regex Pattern; std::vector<std::vector<std::string>> Slots; };
+    std::map<std::string, SideRule> Sides;                   // encoding -> where its side inputs are
+    std::vector<std::regex> SideProviders;
     Rules()
     {
         const nlohmann::json J = nlohmann::json::parse(DecodersJson);
@@ -42,7 +46,12 @@ struct Rules
         for (const auto &M : J["undecoded_magic"]) UndecodedMagic.emplace_back(Unhex(M["hex"].get<std::string>()), M["type"].get<std::string>());
         for (const auto &U : J["unreadable"]) Unreadable.emplace_back(U["enc"].get<std::string>(), U["message"].get<std::string>());
         for (const auto &E : J["image_encs"]) ImageEncs.insert(E.get<std::string>());
-        for (auto It = J["side_rules"].begin(); It != J["side_rules"].end(); ++It) SideRuled.insert(It.key());
+        // (Python's re syntax as the migration proved it; these patterns read alike as ECMAScript)
+        for (auto It = J["side_rules"].begin(); It != J["side_rules"].end(); ++It)
+            Sides[It.key()] = { std::regex(It.value()["pattern"].get<std::string>(), std::regex::icase),
+                                It.value()["candidates"].get<std::vector<std::vector<std::string>>>() };
+        for (const auto &X : J["side_providers"]) SideProviders.emplace_back(X.get<std::string>(), std::regex::icase);
+        for (const auto &X : J["side_absent_none"]) SideAbsentNone.insert(X.get<std::string>());
     }
 };
 const Rules &R() { static const Rules X; return X; }
@@ -85,6 +94,41 @@ bool CutShort(const std::string &Enc, const unsigned char *B, uint64_t Size)
     return false;
 }
 
+// posixpath.normpath of a relative path ("." when nothing is left)
+std::string NormPath(const std::string &P)
+{
+    std::vector<std::string> Out;
+    size_t I = 0;
+    while (I <= P.size())
+    {
+        size_t J = P.find('/', I);
+        if (J == std::string::npos) J = P.size();
+        const std::string Part = P.substr(I, J - I);
+        if (Part == "..") { if (!Out.empty() && Out.back() != "..") Out.pop_back(); else Out.push_back(Part); }
+        else if (!Part.empty() && Part != ".") Out.push_back(Part);
+        I = J + 1;
+    }
+    std::string R;
+    for (const std::string &X : Out) { if (!R.empty()) R += '/'; R += X; }
+    return R.empty() ? std::string(".") : R;
+}
+
+// A rule's template with Python's \g<N> groups put in
+std::string Expand(const std::string &T, const std::smatch &M)
+{
+    std::string R;
+    for (size_t I = 0; I < T.size();)
+    {
+        if (T.compare(I, 3, "\\g<") == 0)
+        {
+            const size_t E = T.find('>', I);
+            if (E != std::string::npos) { const size_t G = std::stoul(T.substr(I + 3, E - I - 3)); if (G < M.size()) R += M[G].str(); I = E + 1; continue; }
+        }
+        R += T[I++];
+    }
+    return R;
+}
+
 struct BytesSource : ByteSource                              // a Flat as the plugins read it
 {
     const unsigned char *P; uint64_t N;
@@ -99,6 +143,18 @@ struct BytesSource : ByteSource                              // a Flat as the pl
     uint64_t size() const override { return N; }
 };
 
+struct FlatSource : BytesSource                             // a side file, its mapping kept alive
+{
+    std::shared_ptr<Flat> F;
+    explicit FlatSource(std::shared_ptr<Flat> X) : BytesSource(X->P, X->N), F(std::move(X)) {}
+};
+std::vector<std::shared_ptr<ByteSource>> SideSources(const std::vector<SideFile> &S)
+{
+    std::vector<std::shared_ptr<ByteSource>> R;
+    for (const SideFile &X : S) R.push_back(std::make_shared<FlatSource>(X.Bytes));
+    return R;
+}
+
 int ReadFrom(void *Src, uint64_t At, void *Buf, size_t N)     // vg_reader's read
 {
     return static_cast<ByteSource *>(Src)->preadAll(Buf, N, At) ? VG_OK : VG_ERR;
@@ -106,17 +162,50 @@ int ReadFrom(void *Src, uint64_t At, void *Buf, size_t N)     // vg_reader's rea
 
 } // namespace
 
+std::optional<std::vector<std::vector<std::string>>> SideCandidates(const std::string &Enc, const std::string &Path)
+{
+    const auto It = R().Sides.find(Enc);
+    if (It == R().Sides.end()) return std::nullopt;
+    const size_t Slash = Path.rfind('/');
+    const std::string Dir = Slash == std::string::npos ? std::string() : Path.substr(0, Slash);
+    const std::string Name = Slash == std::string::npos ? Path : Path.substr(Slash + 1);
+    std::smatch M;
+    if (!std::regex_search(Name, M, It->second.Pattern)) return std::nullopt;
+    std::vector<std::vector<std::string>> Out;
+    for (const auto &Slot : It->second.Slots)
+    {
+        std::vector<std::string> Qs;
+        for (const std::string &T : Slot)
+        {
+            const std::string X = Expand(T, M);
+            const size_t H = X.find('#');
+            const std::string File = X.substr(0, H), Mem = H == std::string::npos ? std::string() : X.substr(H);
+            const std::string Q = NormPath(!File.empty() && File[0] == '/' ? File.substr(1) : Dir.empty() ? File : Dir + "/" + File);
+            if (Q == "." || Q == ".." || Q.compare(0, 3, "../") == 0) continue;   // (never above the root)
+            Qs.push_back(Q + Mem);
+        }
+        Out.push_back(std::move(Qs));
+    }
+    return Out;
+}
+
+bool SideProvider(const std::string &Path)
+{
+    return std::any_of(R().SideProviders.begin(), R().SideProviders.end(), [&](const std::regex &X) { return std::regex_search(Path, X); });
+}
+
 uint64_t DecodeMin() { return R().Min; }
 unsigned DecodeDepth() { return R().Depth; }
 
-Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path)
+Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path, const SideFinder &Find, const std::string &SelfCid, bool Force)
 {
     Detection D;
-    if (Size < R().Min || PlainHead(B, static_cast<size_t>(std::min<uint64_t>(Size, 64)), Path)) return D;
+    if ((Size < R().Min && !Force) || PlainHead(B, static_cast<size_t>(std::min<uint64_t>(Size, 64)), Path)) return D;
     const std::string L = Lower(Path);
     BytesSource Bs(B, Size);
     vg_reader Rd{ &Bs, Size, &ReadFrom };
     std::vector<std::string> Errors;
+    std::string Missing;                                      // the first side input not found (a rule's encoding and slot)
     std::set<std::string> Recognised;
     for (const auto &[Enc, ListOnly] : R().Decoders)
     {
@@ -130,12 +219,52 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path)
         {
             if (P->recognise(&Rd) != 1) continue;
             Recognised.insert(Enc);
-            if (P->nsides) { Errors.push_back(Enc + " reads side inputs (not yet given by the builder)"); continue; }
-            if (!ListOnly && !P->decode) continue;
+            if (!ListOnly && !(P->nsides ? P->decode_sides != nullptr : P->decode != nullptr)) continue;
             if (CutShort(Enc, B, Size)) continue;
+            // the sets of side files to try (one empty set for a format without them), best first
+            std::vector<std::vector<SideFile>> Sets(1);
+            if (P->nsides)
+            {
+                const auto Cands = SideCandidates(Enc, Path);
+                if (!Cands) { if (!R().Sides.count(Enc)) Errors.push_back(Enc + ": reads side inputs and no rule says where"); continue; }
+                if (Cands->size() != P->nsides) { Errors.push_back(Enc + ": its rule names " + std::to_string(Cands->size()) + " side inputs, the plugin reads " + std::to_string(P->nsides)); continue; }
+                if (!Find) { Errors.push_back(Enc + ": reads side inputs and none were offered"); continue; }
+                std::vector<std::vector<SideFile>> Slots;
+                for (size_t S = 0; S < Cands->size(); ++S)
+                {
+                    std::vector<SideFile> Got;
+                    std::set<std::string> Seen{ SelfCid };
+                    for (const std::string &Q : (*Cands)[S])
+                        for (SideFile &X : Find(Q)) if (X.Bytes && Seen.insert(X.Cid).second) Got.push_back(std::move(X));
+                    if (Got.empty())
+                    {
+                        std::string Or;
+                        for (const std::string &Q : (*Cands)[S]) Or += (Or.empty() ? "" : " or ") + Q;
+                        if (Missing.empty() && !R().SideAbsentNone.count(Enc)) Missing = Enc + ": side input " + std::to_string(S + 1) + " not found (" + (Or.empty() ? "no place" : Or) + ")";
+                        Slots.clear();
+                        break;
+                    }
+                    Slots.push_back(std::move(Got));
+                }
+                if (Slots.empty()) continue;
+                // their combinations in order (the first slot's best with the second's best first), at most 8
+                Sets.clear();
+                std::vector<size_t> At(Slots.size(), 0);
+                while (Sets.size() < 8)
+                {
+                    std::vector<SideFile> Set;
+                    for (size_t S = 0; S < Slots.size(); ++S) Set.push_back(Slots[S][At[S]]);
+                    Sets.push_back(std::move(Set));
+                    size_t S = Slots.size();
+                    while (S-- > 0) { if (++At[S] < Slots[S].size()) break; At[S] = 0; }
+                    if (S == static_cast<size_t>(-1)) break;
+                }
+            }
+            for (std::vector<SideFile> &Set : Sets)
+            {
             Candidate C; C.P = P; C.Enc = Enc; C.Version = P->version; C.ListOnly = ListOnly;
             std::string Err;
-            if (!plugins::List(*P, Bs, C.Members, Err))
+            if (!plugins::List(*P, Bs, C.Members, Err, SideSources(Set)))
             {
                 bool Unread = false;
                 for (const auto &[E, M] : R().Unreadable) if (E == Enc && Err.find(M) != std::string::npos) Unread = true;
@@ -144,10 +273,15 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path)
             }
             // a listing none of whose members holds a byte is no container (tree2's 12-16 rule)
             if (std::none_of(C.Members.begin(), C.Members.end(), [](const plugins::Member &M) { return M.size > 0; })) continue;
+            C.Sides = std::move(Set);
             D.Ok.push_back(std::move(C));
+            break;                                            // (the first set of side files the plugin takes)
+            }
         }
     }
+    D.Missing = Missing;
     if (!D.Ok.empty()) { D.K = Detection::Container; return D; }
+    if (!Missing.empty()) { D.K = Detection::SideMissing; D.Why = Missing; D.Type = Missing.substr(0, Missing.find(':')); return D; }
     if (!Errors.empty()) { D.K = Detection::Refused; D.Why = Errors.front(); D.Type = D.Why.substr(0, D.Why.find(':')); return D; }
     for (const auto &[M, T] : R().UndecodedMagic)
         if (StartsWith(B, static_cast<size_t>(std::min<uint64_t>(Size, 64)), M)) { D.K = Detection::NoPlugin; D.Type = T; return D; }
@@ -173,7 +307,12 @@ bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, con
     vg_reader Rd{ &Bs, Size, &ReadFrom };
     vg_writer Wc{ &Fc, &File::W }, Wr{ &Fr, &File::W };
     char E[512] = {};
-    if (C.P->decode(&Rd, &Wc, &Wr, E, sizeof E) != VG_OK) return Fail(C.Enc + " refused it: " + E);
+    const auto Sides = SideSources(C.Sides);
+    std::vector<vg_reader> SideRd;
+    for (const auto &X : Sides) SideRd.push_back({ X.get(), X->size(), &ReadFrom });
+    if (SideRd.size() != C.P->nsides) return Fail(C.Enc + ": reads " + std::to_string(C.P->nsides) + " side input(s), " + std::to_string(SideRd.size()) + " given");
+    if ((C.P->nsides ? C.P->decode_sides(&Rd, SideRd.data(), &Wc, &Wr, E, sizeof E) : C.P->decode(&Rd, &Wc, &Wr, E, sizeof E)) != VG_OK)
+        return Fail(C.Enc + " refused it: " + E);
     auto MapFd = [](int Fd) -> std::shared_ptr<Flat> {
         const off_t N = ::lseek(Fd, 0, SEEK_END);
         if (N <= 0) { return std::make_shared<Flat>(nullptr, 0, Fd, false); }
@@ -186,7 +325,7 @@ bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, con
     if (!Content || !Record) { if (Error) *Error = "the decoded content does not map"; return false; }
     // the proof: the plugin's encoder makes the container again from content + record; its bytes must be Cid's
     std::string Err;
-    auto Src = plugins::CodedSource(*C.P, std::make_shared<BytesSource>(Content->P, Content->N), std::make_shared<BytesSource>(Record->P, Record->N), Err);
+    auto Src = plugins::CodedSource(*C.P, std::make_shared<BytesSource>(Content->P, Content->N), std::make_shared<BytesSource>(Record->P, Record->N), Err, Sides);
     if (!Src) { if (Error) *Error = C.Enc + ": the rebuild does not start: " + Err; return false; }
     if (Src->size() != Size) { if (Error) *Error = C.Enc + ": the rebuild has " + std::to_string(Src->size()) + " bytes, not " + std::to_string(Size); return false; }
     PieceHasher H;

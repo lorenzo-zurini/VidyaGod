@@ -5,7 +5,9 @@
 
 #include "pluginsource.h"
 
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,6 +24,24 @@
 namespace Build
 {
 
+// A file a container's side input may be (spec 26.4 SIDE INPUTS): Label says where it was found, Cid is what the coded
+// or open line names, Bytes are read by the plugin.
+struct SideFile
+{
+    std::string Label, Cid;
+    std::shared_ptr<Flat> Bytes;
+};
+// The files one side-input candidate names (decoders.json side_rules: a path from the container's folder, or from the
+// root after '/', maybe a wildcard, maybe "#ENC:member#ENC…" into a container decoded already), best first.
+using SideFinder = std::function<std::vector<SideFile>(const std::string &Query)>;
+
+// Where an encoding's side inputs may be for a container at Path: per side input, its candidate queries in rule order.
+// None when the encoding has no rule or Path is not one of its containers.
+std::optional<std::vector<std::vector<std::string>>> SideCandidates(const std::string &Enc, const std::string &Path);
+// Whether the file at Path holds what other containers' side inputs are made of (decoders.json side_providers): looked
+// into even when the package made it already.
+bool SideProvider(const std::string &Path);
+
 struct Candidate
 {
     const vg_plugin *P = nullptr;
@@ -29,18 +49,25 @@ struct Candidate
     uint32_t Version = 0;
     bool ListOnly = false;                 // 'list': its members are ranges of the container itself (an open line)
     std::vector<plugins::Member> Members;
+    std::vector<SideFile> Sides;           // the plugin's side inputs, in its order (none for most formats)
 };
 
 struct Detection
 {
-    enum Kind { Plain, Container, NoPlugin, Refused } K = Plain;
+    // SideMissing: a plugin recognises it but a side input is not among the files found so far (Why names the rule)
+    enum Kind { Plain, Container, NoPlugin, Refused, SideMissing } K = Plain;
     std::vector<Candidate> Ok;             // Container: who reads it, best first
     std::string Type;                      // NoPlugin: what it seems to be ("BA2", "extension .pak"); Refused: the encoding
-    std::string Why;                       // Refused: the plugin's error
+    std::string Why;                       // Refused: the plugin's error; SideMissing: the side input not found
+    std::string Missing;                   // (any kind) a format that recognised it waits for a side input not found yet:
+                                           // a Container may be read better once it is there (ZSTDDICT before ZSTD)
 };
 
-// What reads the file at Path whose bytes are B (Size bytes). Files under decode_min bytes are Plain.
-Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path);
+// What reads the file at Path whose bytes are B (Size bytes, its CID SelfCid). Files under decode_min bytes are Plain
+// (Force: not that rule, for a side provider). A format with side inputs is tried with the files Find gives (at most
+// 8 sets of them, best first; never the container itself); without Find it is refused.
+Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path, const SideFinder &Find = {},
+                 const std::string &SelfCid = std::string(), bool Force = false);
 
 // A container decoded: its content and record (flat, in scratch files), its members, and the proof.
 struct Decoded

@@ -294,14 +294,17 @@ void UnitWriter::AddEnc(const std::string &Enc, uint32_t Version)
     if (std::find(Encs.begin(), Encs.end(), L) == Encs.end()) Encs.push_back(L);
 }
 
-void UnitWriter::AddOpen(const std::string &Cid, const std::string &Enc)
+void UnitWriter::AddOpen(const std::string &Cid, const std::string &Enc, const std::vector<std::string> &Sides)
 {
-    const std::string L = "open\t" + Cid + "\t" + Enc + "\n";
+    std::string In = Cid;
+    for (const std::string &S : Sides) In += "," + S;
+    const std::string L = "open\t" + In + "\t" + Enc + "\n";
     std::lock_guard<std::mutex> G(Mu);
     if (std::find(Opens.begin(), Opens.end(), L) == Opens.end()) Opens.push_back(L);
 }
 
 namespace {
+std::string SideList(const std::vector<std::string> &Sides) { std::string R; for (const std::string &S : Sides) R += "," + S; return R; }
 bool WriteMember(const std::string &Path, const unsigned char *P, uint64_t N, uint32_t *Crc)
 {
     const int Fd = ::open(Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -314,7 +317,8 @@ bool WriteMember(const std::string &Path, const unsigned char *P, uint64_t N, ui
 }
 
 bool UnitWriter::AddCoded(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &Enc,
-                          const unsigned char *Record, uint64_t RecordSize, const std::string &ContentCid, std::string *Error)
+                          const unsigned char *Record, uint64_t RecordSize, const std::string &ContentCid,
+                          const std::vector<std::string> &Sides, std::string *Error)
 {
     {
         std::lock_guard<std::mutex> G(Mu);
@@ -329,7 +333,7 @@ bool UnitWriter::AddCoded(const std::string &Address, uint64_t Size, const std::
     if (!WriteMember(M.Path, Record, RecordSize, &M.Crc)) { if (Error) *Error = M.Path + ": cannot be written"; return false; }
     std::lock_guard<std::mutex> G(Mu);
     Members.push_back(M);
-    Table.push_back({ Address, "coded\t" + Address + "\t" + std::to_string(Size) + "\t" + Cid + "\t" + Enc + "\t" + M.Name + "\t" + ContentCid + "\n" });
+    Table.push_back({ Address, "coded\t" + Address + "\t" + std::to_string(Size) + "\t" + Cid + "\t" + Enc + "\t" + M.Name + "\t" + ContentCid + SideList(Sides) + "\n" });
     return true;
 }
 
