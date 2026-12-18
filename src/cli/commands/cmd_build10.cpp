@@ -647,4 +647,72 @@ VG_COMMANDS
                          {"missing", json(std::vector<std::string>(Need.begin(), std::next(Need.begin(), std::min<size_t>(Need.size(), 10))))},
                          {"missing_count", Need.size()}, {"files_read", Files}, {"containers_opened", Opened}, {"errors", Errors}, {"seconds", Now() - T0} };
         }, {} });
+
+    Command::Register({
+        "build10 extract", "one file from inside containers inside a file, by the plugins, to a file",
+        "Walks --path, steps between '#', each '<ENC>:<member>' (or '<ENC>' alone: a stream's one member): the file is "
+        "listed by that encoding's plugin and the member taken as a range of the container where the plugin says it "
+        "lies there, else from the decoded content (decoded, not proven: the file you get is what the plugin reads). The "
+        "addresses the builder writes ('game.pk3#ZIP:maps/e1m1.bsp') are such paths. Nothing is held in memory: the "
+        "file and every container on the way are mapped, a content written to the SSD only when a step needs it.",
+        { AsPath(Pos("file", "the outermost file")), Opt("path", "the steps, e.g. 'NCA:fs1/romfs.bin#ROMFS:Sound/a.bars.zs#ZSTD'", Type::String, true),
+          AsPath(Opt("out", "where the file found is written", Type::String, true)) },
+        { "build10 extract game.nca --path 'NCA:romfs#ROMFS:Sound/Resource/a.bars.zs#ZSTD' --out a.bars" },
+        { }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            std::string Err;
+            std::shared_ptr<Build::Flat> Cur(Build::MapFile(Command::Str(A, "file"), &Err).release());
+            if (!Cur) throw std::runtime_error(Err);
+            std::vector<std::shared_ptr<Build::Flat>> Keep{ Cur };
+            const std::string Scratch = fs::path(Command::Str(A, "out")).parent_path().string();
+            std::string Where = fs::path(Command::Str(A, "file")).filename().string();
+            std::stringstream Ps(Command::Str(A, "path"));
+            json Steps = json::array();
+            for (std::string Step; std::getline(Ps, Step, '#');)
+            {
+                const size_t Colon = Step.find(':');
+                const std::string Enc = Step.substr(0, Colon), Want = Colon == std::string::npos ? std::string() : Step.substr(Colon + 1);
+                // only the plugin the step names (its newest version) reads the file: never every plugin over a big one
+                Build::Candidate Cd;
+                for (const vg_plugin *const *Pp = vg_plugins; *Pp; ++Pp) if (Enc == (*Pp)->name && (!Cd.P || (*Pp)->version > Cd.P->version)) Cd.P = *Pp;
+                if (!Cd.P) throw std::runtime_error(Enc + ": no plugin of that name in this build");
+                Cd.Enc = Enc; Cd.Version = Cd.P->version;
+                struct Mem : ByteSource {
+                    const unsigned char *P; uint64_t N;
+                    Mem(const unsigned char *Pp, uint64_t Nn) : P(Pp), N(Nn) {}
+                    ssize_t pread(void *B, size_t K, uint64_t Off) override { if (Off >= N) return 0; const size_t C = static_cast<size_t>(std::min<uint64_t>(K, N - Off)); std::memcpy(B, P + Off, C); return static_cast<ssize_t>(C); }
+                    uint64_t size() const override { return N; }
+                } Ms(Cur->P, Cur->N);
+                if (!plugins::List(*Cd.P, Ms, Cd.Members, Err)) throw std::runtime_error(Where + ": " + Enc + " does not read it (" + Err + ")");
+                const Build::Candidate *C = &Cd;
+                const plugins::Member *M = nullptr;
+                size_t Files = 0;
+                for (const auto &X : C->Members) if (X.kind == VG_FILE) { ++Files; if (Want.empty() ? Files == 1 : X.path == Want) M = &X; }
+                if (Want.empty() && Files != 1) M = nullptr;
+                if (!M) throw std::runtime_error(Where + ": " + Enc + " lists no " + (Want.empty() ? std::string("single file") : "'" + Want + "'"));
+                std::shared_ptr<Build::Flat> Base = Cur;
+                if (M->where == VG_IN_CONTENT)
+                {   // only now is anything decoded: the member lies in what decoding makes
+                    Build::Decoded Dd;
+                    if (!Build::DecodeProven(*C, Cur->P, Cur->N, std::string(), Scratch, &Dd, &Err)) throw std::runtime_error(Where + ": " + Err);
+                    Base = Dd.Content;
+                    for (const auto &X : Dd.Members) if (X.path == M->path && X.kind == VG_FILE) { static plugins::Member Hold; Hold = X; M = &Hold; break; }
+                }
+                Keep.push_back(Base);
+                if (M->extents.size() == 1) Cur = std::make_shared<Build::Flat>(Base->P + M->extents[0].at, M->extents[0].n, -1, false);
+                else
+                {
+                    auto Buf = std::make_shared<std::string>();
+                    for (const vg_extent &X : M->extents) Buf->append(reinterpret_cast<const char *>(Base->P + X.at), static_cast<size_t>(X.n));
+                    Cur = std::shared_ptr<Build::Flat>(new Build::Flat(reinterpret_cast<const unsigned char *>(Buf->data()), Buf->size(), -1, false), [Buf](Build::Flat *F) { delete F; });
+                }
+                Keep.push_back(Cur);
+                Steps.push_back({ {"enc", Enc}, {"member", M->path}, {"size", M->size}, {"decoded", M->where == VG_IN_CONTENT} });
+                Where += "#" + Enc + ":" + M->path;
+            }
+            std::ofstream O(Command::Str(A, "out"), std::ios::binary);
+            O.write(reinterpret_cast<const char *>(Cur->P), static_cast<std::streamsize>(Cur->N));
+            if (!O) throw std::runtime_error(Command::Str(A, "out") + ": cannot be written");
+            return json{ {"out", Command::Str(A, "out")}, {"bytes", Cur->N}, {"steps", Steps} };
+        }, {} });
 }

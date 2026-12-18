@@ -88,6 +88,10 @@
    "mode": "code"
   },
   {
+   "enc": "BARS",
+   "mode": "list"
+  },
+  {
    "enc": "SARC",
    "mode": "code"
   },
