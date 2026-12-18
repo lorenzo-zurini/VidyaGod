@@ -44,6 +44,7 @@ public:
     Flat &operator=(const Flat &) = delete;
     const unsigned char *P = nullptr;
     uint64_t N = 0;
+    bool Copy = false;             // its bytes are a scratch copy the source made (keeping it holds that much disk)
 private:
     int Fd = -1;
     bool Mapped = false;

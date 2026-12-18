@@ -307,6 +307,7 @@ set(SHARED_SOURCES
     src/build/bases.cpp         # the builder: a package's bytes read back flat, the bases of its patches
     src/build/source.cpp        # the builder: what a commit is made from (a folder; adapters elsewhere)
     src/build/viewsource.cpp    # the builder: a mounted view of any node as a source (the engine's ops, VidyaGodFS in-process)
+    src/build/storedsource.cpp  # the builder: the files a gen 10 node names, made by a package's storage (a repack)
     src/build/decoders.cpp      # the builder: containers decoded and proven at commit time (rules: resources/builder/decoders.json)
     src/format/contentfile.h
     src/format/contentfile.cpp
@@ -625,6 +626,7 @@ add_executable(vg_tests
     src/build/bases.cpp
     src/build/source.cpp
     src/build/viewsource.cpp
+    src/build/storedsource.cpp
     src/build/decoders.cpp
     src/editor/pkggraph.cpp
     src/editor/pkglayout.cpp

@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <chrono>
@@ -22,8 +23,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <unordered_map>
@@ -119,6 +122,12 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     auto Clock = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double Tp = Clock();
     auto Lap = [&](double &Into) { const double N = Clock(); Into += N - Tp; Tp = N; };
+    // items in parallel, as many threads as there are items up to Threads (Parallel::For keeps small counts on one
+    // thread, which is right for small items, not for a few big files or containers)
+    auto Par = [&](size_t N, auto &&F) {
+        const unsigned T = std::max(1u, O.Threads ? static_cast<unsigned>(std::min<size_t>(N, O.Threads)) : Parallel::Threads(N));
+        Parallel::Run<Parallel::NoState>(N, T, [&](Parallel::NoState &, size_t I) { F(I); });
+    };
     // 1. the source's entries, in path order
     std::vector<SourceEntry> Listed;
     if (!Src.List(&Listed, Error)) return false;
@@ -131,7 +140,8 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     std::vector<std::string> Errs(E.size());
     std::atomic<uint64_t> Known{ 0 };
     std::atomic<size_t> Kept{ 0 };
-    Parallel::For(E.size(), [&](size_t I) {
+    std::atomic<uint64_t> CopyBytes{ 0 };
+    Par(E.size(), [&](size_t I) {
         if (E[I].S.K != StateEntry::File) return;
         // a recipe the store has seen: the same bytes as then, nothing read (a build's untouched files, every version)
         const std::string Rc = Store ? Src.Recipe(E[I].S) : std::string();
@@ -152,7 +162,9 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         if (!F) { if (Errs[I].empty()) Errs[I] = E[I].S.Path + ": its bytes do not read"; return; }
         E[I].H = HashBytes(F->P, F->N, 1, F->N >= (64u << 10) && Store ? &E[I].Fp : nullptr);
         if (!Rc.empty()) E[I].Recipe = Rc;
-        if (Kept.fetch_add(1) < 256) E[I].Bytes = std::move(F);   // (a mapping, its bytes on disk; at most 256 kept open)
+        // (kept for the steps after: at most 256 mappings, and scratch copies only up to KeepCopies bytes in all)
+        if (F->Copy) { if (CopyBytes.fetch_add(F->N) + F->N > O.KeepCopies) return; }
+        if (Kept.fetch_add(1) < 256) E[I].Bytes = std::move(F);
     });
     R.KnownByRecipe = Known.load();
     Lap(R.HashS);
@@ -216,13 +228,16 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         ByLower.emplace(Lower(Items[I].Addr), I);
         MembersOf[Of].push_back(I);
     };
+    // a side file's bytes, kept on its item once read (side files are few; the plans of a wave ask in parallel)
+    std::array<std::mutex, 64> BytesMu;
     auto BytesOf = [&](size_t I) -> std::shared_ptr<Flat> {
+        std::lock_guard<std::mutex> G(BytesMu[I % BytesMu.size()]);
         Item &X = Items[I];
         if (!X.Bytes && X.S) { std::string BErr; X.Bytes = Src.Bytes(*X.S, &BErr); }
         return X.Bytes && X.Bytes->N == X.H.Size ? X.Bytes : nullptr;
     };
     const SideFinder Find = [&](const std::string &Q) {
-        std::vector<SideFile> Out;
+        std::vector<SideFile> Found;
         const size_t H = Q.find('#');
         const std::string File = Lower(Q.substr(0, H));
         std::vector<size_t> Hits;
@@ -257,46 +272,56 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 P = N;
             }
             if (!Ok) continue;
-            if (auto B = BytesOf(Cur)) Out.push_back({ Items[Cur].Addr, Items[Cur].H.Cid, std::move(B) });
+            if (auto B = BytesOf(Cur)) Found.push_back({ Items[Cur].Addr, Items[Cur].H.Cid, std::move(B) });
         }
-        return Out;
+        return Found;
     };
-    auto CidsOf = [](const std::vector<SideFile> &S) { std::vector<std::string> R; for (const SideFile &X : S) R.push_back(X.Cid); return R; };
+    auto CidsOf = [](const std::vector<SideFile> &S) { std::vector<std::string> V; for (const SideFile &X : S) V.push_back(X.Cid); return V; };
     auto Example = [](std::vector<std::string> &V, const std::string &X) { if (V.size() < 5) V.push_back(X); };
 
-    // One item looked at: Done, Waits (a side input not among the items yet: *Why says which) or Failed (*Error set).
+    // One container looked at, in two halves. Plan: detection, decoding, the proof, its members hashed (in parallel with
+    // the rest of its wave; nothing shared is written, the items it reads do not change during a wave). Apply: its lines,
+    // counts and members, in item order, so the unit is the same whatever the threads.
+    enum class Way { Skip, Waits, Whole, Opened, Coded, Probed };
+    struct Outcome
+    {
+        Way K = Way::Skip;
+        std::string Why;                                    // Waits: the side input waited for; Whole: why it is kept whole
+        bool Undecoded = false, SideMissing = false;        // (Whole: no plugin reads it / a side input not found)
+        std::vector<std::string> Refusals;                  // candidates refused before the one taken
+        std::string Enc;
+        uint32_t Version = 0;
+        std::vector<std::string> Sides;
+        std::shared_ptr<Flat> Bytes, Content, Record;       // Opened: the container (its members are windows into it)
+        std::vector<Item> Ms;
+        Hashed Ch;
+        std::string Pieces, Gap;
+        bool OneMember = false;
+    };
     // Final: no more items will come, so what a side input was waited for is decided with the sides found (or kept whole).
-    enum { Done, Waits, Failed };
-    auto Expand = [&](size_t K, std::string *Why, bool Final) -> int {
-        Item &It = Items[K];
-        bool Probe = It.Probe;
-        if (!Probe && MadeHere(It.H.Cid)) { if (!It.Provider) return Done; Probe = true; }   // made already: nothing to do
-        const bool Force = It.Provider;                                                     // (a provider whatever its size)
-        if ((It.H.Size < DecodeMin() && !Force) || It.Depth >= DecodeDepth() || (It.InOpen && It.Depth == 0)) return Done;
-        const std::string Key = It.H.Cid + (Probe ? "?" : "");
-        if (!Looked.insert(Key).second) return Done;                                        // decided once
-        const auto B = BytesOf(K);
-        if (!B) return Done;
-        const Detection D = Detect(B->P, It.H.Size, It.Addr, Find, It.H.Cid, Force);
+    auto Plan = [&](size_t K, bool Probe, bool Final) -> Outcome {
+        Outcome Oc;
+        const Item &It = Items[K];
+        std::shared_ptr<Flat> B = It.Bytes;
+        if (!B && It.S) { std::string BErr; B = Src.Bytes(*It.S, &BErr); }   // (not kept on the item: one mapping per container in flight)
+        if (!B || B->N != It.H.Size) return Oc;
+        const Detection D = Detect(B->P, It.H.Size, It.Addr, Find, It.H.Cid, It.Provider);
         // (a provider never waits: what others wait for is inside it, and a side inside itself is no side of its own)
-        if (!Final && !It.Provider && !D.Missing.empty()) { Looked.erase(Key); *Why = D.Missing; return Waits; }
-        if (D.K == Detection::SideMissing)
-        { if (!Probe) { ++R.Refused; ++R.SideMissing; Example(R.RefusedExamples, It.Addr + ": " + D.Why); } return Done; }
-        if (Probe && D.K != Detection::Container) return Done;
-        if (D.K == Detection::NoPlugin) { ++R.Undecoded; Example(R.UndecodedExamples, It.Addr + " (" + D.Type + ")"); return Done; }
-        if (D.K == Detection::Refused) { ++R.Refused; Example(R.RefusedExamples, It.Addr + ": " + D.Why); return Done; }
-        if (D.K != Detection::Container) return Done;
-        const std::string Addr = It.Addr;                                                   // (Items grows below)
-        const unsigned Depth = It.Depth;
-        const bool Provider = It.Provider;
+        if (!Final && !It.Provider && !D.Missing.empty()) { Oc.K = Way::Waits; Oc.Why = D.Missing; return Oc; }
+        if (D.K == Detection::SideMissing) { if (!Probe) { Oc.K = Way::Whole; Oc.SideMissing = true; Oc.Why = It.Addr + ": " + D.Why; } return Oc; }
+        if (Probe && D.K != Detection::Container) return Oc;
+        if (D.K == Detection::NoPlugin) { Oc.K = Way::Whole; Oc.Undecoded = true; Oc.Why = It.Addr + " (" + D.Type + ")"; return Oc; }
+        if (D.K == Detection::Refused) { Oc.K = Way::Whole; Oc.Why = It.Addr + ": " + D.Why; return Oc; }
+        if (D.K != Detection::Container) return Oc;
         for (const Candidate &C : D.Ok)
         {
             std::vector<Item> Ms;
             auto Member = [&](const std::string &Path) {
-                Item Mi; Mi.Addr = MemberAddr(Addr, C.Enc, Path); Mi.Depth = Depth + 1; Mi.Probe = Probe;
-                Mi.Provider = Provider || SideProvider(Mi.Addr);
+                Item Mi; Mi.Addr = MemberAddr(It.Addr, C.Enc, Path); Mi.Depth = It.Depth + 1; Mi.Probe = Probe;
+                Mi.Provider = It.Provider || SideProvider(Mi.Addr);
                 return Mi;
             };
+            Oc.Enc = C.Enc; Oc.Version = C.Version; Oc.Sides = CidsOf(C.Sides);
             if (C.ListOnly)
             {   // read in place: the container stays a file, an open line lists its members
                 for (const plugins::Member &M : C.Members)
@@ -308,22 +333,12 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                     Mi.H = HashBytes(Mi.Bytes->P, Mi.Bytes->N, 1);
                     Ms.push_back(std::move(Mi));
                 }
-                if (!Probe)
-                {
-                    U.AddEnc(C.Enc, C.Version);
-                    U.AddOpen(It.H.Cid, C.Enc, CidsOf(C.Sides));
-                    for (const SideFile &X : C.Sides) SideUsed.insert(X.Cid);
-                    ++R.Opened;
-                }
-                else ++R.Probed;
-                Held.push_back(B);
-                for (Item &Mi : Ms) Push(std::move(Mi), Addr + "#" + C.Enc);
-                return Done;
+                Oc.K = Probe ? Way::Probed : Way::Opened; Oc.Bytes = B; Oc.Ms = std::move(Ms);
+                return Oc;
             }
             Decoded Dd;
             std::string DErr;
-            if (!DecodeProven(C, B->P, It.H.Size, It.H.Cid, Work, &Dd, &DErr))
-            { if (!Probe) { ++R.Refused; Example(R.RefusedExamples, Addr + ": " + DErr); } continue; }
+            if (!DecodeProven(C, B->P, It.H.Size, It.H.Cid, Work, &Dd, &DErr)) { if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + DErr); continue; }
             // the members, as windows into the content (a member in several runs is copied once, flat)
             struct Run { uint64_t At, N, MemberAt; size_t Member; };
             std::vector<Run> Runs;
@@ -353,14 +368,8 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 Mi.H = HashBytes(Mi.Bytes->P, Mi.Bytes->N, 1, Mi.Bytes->N >= (64u << 10) && Store && !Probe ? &Mi.Fp : nullptr);
                 Ms.push_back(std::move(Mi));
             }
-            if (Bad) { if (!Probe) { ++R.Refused; Example(R.RefusedExamples, Addr + ": " + C.Enc + " lists a member outside its content"); } continue; }
-            if (Probe)
-            {   // its members are looked at (side inputs are found among them); the package makes it already
-                ++R.Probed;
-                Held.push_back(Dd.Content);
-                for (Item &Mi : Ms) Push(std::move(Mi), Addr + "#" + C.Enc);
-                return Done;
-            }
+            if (Bad) { if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + C.Enc + " lists a member outside its content"); continue; }
+            if (Probe) { Oc.K = Way::Probed; Oc.Content = Dd.Content; Oc.Ms = std::move(Ms); return Oc; }   // (looked at; made already)
             // the content: its members' runs in order, the bytes between them as one add
             std::sort(Runs.begin(), Runs.end(), [](const Run &A, const Run &X) { return A.At < X.At; });
             std::string Pieces, Gap;
@@ -374,62 +383,116 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 if (X.N) { Sep(); Pieces += Ms[X.Member].H.Cid + " " + std::to_string(X.MemberAt) + ".." + std::to_string(X.MemberAt + X.N); }
                 At = X.At + X.N;
             }
-            if (Bad) { ++R.Refused; Example(R.RefusedExamples, Addr + ": " + C.Enc + " lists overlapping members"); continue; }
+            if (Bad) { Oc.Refusals.push_back(It.Addr + ": " + C.Enc + " lists overlapping members"); continue; }
             if (At < Dd.Content->N) { Sep(); Pieces += "new " + std::to_string(Dd.Content->N - At); Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(Dd.Content->N - At)); }
-            const Hashed Ch = HashBytes(Dd.Content->P, Dd.Content->N, 1);
-            std::string LErr;
-            U.AddEnc(C.Enc, C.Version);
+            Oc.Ch = HashBytes(Dd.Content->P, Dd.Content->N, 1);
             // (a content that is one of its members, a stream's: that member's own line makes it, no pieces line over itself)
-            const bool OneMember = std::any_of(Ms.begin(), Ms.end(), [&](const Item &Mi) { return Mi.H.Cid == Ch.Cid; });
-            if (!U.AddCoded(Addr, It.H.Size, It.H.Cid, C.Enc, Dd.Record->P, Dd.Record->N, Ch.Cid, CidsOf(C.Sides), &LErr) ||
-                (!OneMember && !MadeHere(Ch.Cid) && !U.AddPieces(Addr + "#" + C.Enc, Ch.Size, Ch.Cid, reinterpret_cast<const unsigned char *>(Gap.data()), Gap.size(), Pieces.empty() ? std::string("new 0") : Pieces, &LErr)))
-            { if (Error) *Error = LErr; return Failed; }
-            for (const SideFile &X : C.Sides) SideUsed.insert(X.Cid);
-            It.Coded = true;
-            ++R.Decoded; R.Members += Ms.size();
-            Held.push_back(Dd.Content);
-            CodedCids.push_back(It.H.Cid); CodedCids.push_back(Ch.Cid);
-            for (Item &Mi : Ms) Push(std::move(Mi), Addr + "#" + C.Enc);
-            return Done;
+            Oc.OneMember = std::any_of(Ms.begin(), Ms.end(), [&](const Item &Mi) { return Mi.H.Cid == Oc.Ch.Cid; });
+            Oc.K = Way::Coded; Oc.Content = Dd.Content; Oc.Record = Dd.Record; Oc.Ms = std::move(Ms);
+            Oc.Pieces = Pieces.empty() ? std::string("new 0") : std::move(Pieces); Oc.Gap = std::move(Gap);
+            return Oc;
         }
-        return Done;
+        return Oc;
     };
-    // Every item in order, members after their containers. A container waiting for a side input not among the items
-    // yet is tried again whenever items were added since (its side may be a member of a container decoded later: TotK's
-    // dictionaries); when nothing more comes for any, they are decided with what was found, and whatever that adds goes on.
+    auto Apply = [&](size_t K, Outcome &Oc) -> bool {
+        for (const std::string &X : Oc.Refusals) { ++R.Refused; Example(R.RefusedExamples, X); }
+        auto Members = [&] { const std::string Of = Items[K].Addr + "#" + Oc.Enc; for (Item &Mi : Oc.Ms) Push(std::move(Mi), Of); };
+        switch (Oc.K)
+        {
+        case Way::Whole:
+            if (Oc.Undecoded) { ++R.Undecoded; Example(R.UndecodedExamples, Oc.Why); }
+            else { ++R.Refused; if (Oc.SideMissing) ++R.SideMissing; Example(R.RefusedExamples, Oc.Why); }
+            return true;
+        case Way::Opened:
+            U.AddEnc(Oc.Enc, Oc.Version);
+            U.AddOpen(Items[K].H.Cid, Oc.Enc, Oc.Sides);
+            for (const std::string &X : Oc.Sides) SideUsed.insert(X);
+            ++R.Opened;
+            Held.push_back(Oc.Bytes);
+            Members();
+            return true;
+        case Way::Probed:
+            ++R.Probed;
+            Held.push_back(Oc.Content ? Oc.Content : Oc.Bytes);
+            Members();
+            return true;
+        case Way::Coded:
+        {
+            std::string LErr;
+            U.AddEnc(Oc.Enc, Oc.Version);
+            if (!U.AddCoded(Items[K].Addr, Items[K].H.Size, Items[K].H.Cid, Oc.Enc, Oc.Record->P, Oc.Record->N, Oc.Ch.Cid, Oc.Sides, &LErr) ||
+                (!Oc.OneMember && !MadeHere(Oc.Ch.Cid) &&
+                 !U.AddPieces(Items[K].Addr + "#" + Oc.Enc, Oc.Ch.Size, Oc.Ch.Cid, reinterpret_cast<const unsigned char *>(Oc.Gap.data()), Oc.Gap.size(), Oc.Pieces, &LErr)))
+            { if (Error) *Error = LErr; return false; }
+            for (const std::string &X : Oc.Sides) SideUsed.insert(X);
+            Items[K].Coded = true;
+            ++R.Decoded; R.Members += Oc.Ms.size();
+            Held.push_back(Oc.Content);
+            CodedCids.push_back(Items[K].H.Cid); CodedCids.push_back(Oc.Ch.Cid);
+            Members();
+            return true;
+        }
+        default: return true;
+        }
+    };
+    // A wave: the items named (each container decided once by CID: a copy follows its first), planned in parallel, applied
+    // in order. A plan that waits for a side input goes to Waiting, its copies with it, stamped with how many items it saw.
     struct Wait { size_t I; size_t Stamp; };
     std::vector<Wait> Waiting;
+    auto Wave = [&](const std::vector<size_t> &Idx, bool Final) -> bool {
+        const size_t Seen = Items.size();
+        std::vector<size_t> Todo;
+        std::vector<char> Probe;
+        std::vector<std::string> Keys;
+        std::unordered_map<std::string, std::vector<size_t>> Copies;   // a key planned in this wave -> the items that share it
+        for (size_t K : Idx)
+        {
+            const Item &It = Items[K];
+            bool P = It.Probe;
+            if (!P && MadeHere(It.H.Cid)) { if (!It.Provider) continue; P = true; }       // made already: nothing to do
+            if ((It.H.Size < DecodeMin() && !It.Provider) || It.Depth >= DecodeDepth() || (It.InOpen && It.Depth == 0)) continue;
+            std::string Key = It.H.Cid + (P ? "?" : "");
+            if (!Looked.insert(Key).second) { if (const auto C = Copies.find(Key); C != Copies.end()) C->second.push_back(K); continue; }
+            Copies[Key];
+            Todo.push_back(K); Probe.push_back(P); Keys.push_back(std::move(Key));
+        }
+        std::vector<Outcome> Plans(Todo.size());
+        Par(Todo.size(), [&](size_t J) { Plans[J] = Plan(Todo[J], Probe[J] != 0, Final); });
+        for (size_t J = 0; J < Todo.size(); ++J)
+        {
+            if (Plans[J].K == Way::Waits)
+            {
+                Looked.erase(Keys[J]);
+                Waiting.push_back({ Todo[J], Seen });
+                for (size_t C : Copies[Keys[J]]) Waiting.push_back({ C, Seen });
+            }
+            else if (!Apply(Todo[J], Plans[J])) return false;
+            Plans[J] = Outcome{};                                                          // (its members are items now)
+        }
+        return true;
+    };
+    // Every item, wave by wave, members after their containers. A container waiting for a side input not among the items
+    // yet is planned again once items were added since (its side may be a member of a container decoded later: TotK's
+    // dictionaries); when nothing more comes for any, they are decided with what was found, and whatever that adds goes on.
     for (size_t K = 0;;)
     {
-        for (; K < Items.size(); ++K)
+        while (K < Items.size())
         {
-            std::string Why;
-            const int X = Expand(K, &Why, false);
-            if (X == Failed) { fs::remove_all(Work, Ec); return false; }
-            if (X == Waits) Waiting.push_back({ K, Items.size() });
+            std::vector<size_t> Idx;
+            for (; K < Items.size(); ++K) Idx.push_back(K);
+            if (!Wave(Idx, false)) { fs::remove_all(Work, Ec); return false; }
         }
         if (Waiting.empty()) break;
-        bool Any = false;
         std::vector<Wait> Again;
         Again.swap(Waiting);
-        for (const Wait &W : Again)
-        {
-            if (W.Stamp >= Items.size()) { Waiting.push_back(W); continue; }
-            Any = true;
-            std::string Why;
-            const int X = Expand(W.I, &Why, false);
-            if (X == Failed) { fs::remove_all(Work, Ec); return false; }
-            if (X == Waits) Waiting.push_back({ W.I, Items.size() });
-        }
-        if (Any) continue;
-        std::vector<Wait> Last;
-        Last.swap(Waiting);
-        for (const Wait &W : Last)
-        {
-            std::string Why;
-            if (Expand(W.I, &Why, true) == Failed) { fs::remove_all(Work, Ec); return false; }
-        }
+        std::vector<size_t> Idx;
+        bool Final = false;
+        for (const Wait &W : Again) { if (W.Stamp < Items.size()) Idx.push_back(W.I); else Waiting.push_back(W); }
+        if (Idx.empty()) { Final = true; for (const Wait &W : Waiting) Idx.push_back(W.I); Waiting.clear(); }
+        if (!Wave(Idx, Final)) { fs::remove_all(Work, Ec); return false; }
     }
+
+    Lap(R.DecodeS);
 
     // 3b. what needs storage: every item no line makes yet (not decoded, not read in place), first address each
     std::vector<Item *> New;
@@ -526,7 +589,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     };
     // Small items in parallel, one thread each; big ones one at a time, each by every thread (its frames in parallel).
     constexpr uint64_t Big = 8u << 20;
-    Parallel::For(New.size(), [&](size_t I) { if (New[I]->H.Size < Big) Add(I, 1); });
+    Par(New.size(), [&](size_t I) { if (New[I]->H.Size < Big) Add(I, 1); });
     {   // big items patched over a base: a patch frame runs on one thread, so up to four of them at once (each holds
         // its base and target mapped and zstd's tables, a few hundred MB: four stay well inside the memory budget)
         std::vector<size_t> Patch;
@@ -547,68 +610,102 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     std::vector<std::string> NewCids = CodedCids;           // what this unit makes (the store learns only these)
     for (const Item *X : New) NewCids.push_back(X->H.Cid);
 
-    // 4. the node's state (every entry by its gen 10 address), and what the node lists: all of it, or the diff
-    std::vector<std::pair<std::string, nlohmann::ordered_json>> Files;
-    for (const Entry &X : E)
+    // 4. the node: given whole (a repack: every CID it names must be made), or built from the source: its state (every
+    //    entry by its gen 10 address), what it lists (all of it, or the diff from its parent) and its facts
+    std::string Bytes;
+    if (!O.NodeBytes.empty())
     {
-        nlohmann::ordered_json V;
-        if (X.S.K == StateEntry::Folder) V = nlohmann::ordered_json::object();
-        else if (X.S.K == StateEntry::Link) V = nlohmann::ordered_json{ { "LINK", X.S.Target } };
-        else { V = nlohmann::ordered_json::array({ X.H.Size, X.H.Cid }); if (X.S.Exec) V.push_back("755"); }
-        Files.emplace_back(EncName(X.S.Path), std::move(V));
+        const nlohmann::ordered_json Given = nlohmann::ordered_json::parse(O.NodeBytes, nullptr, false);
+        if (Given.is_discarded() || !Node10::Is(Given)) { fs::remove_all(Work, Ec); if (Error) *Error = Label + ": the node given is not a gen 10 node"; return false; }
+        std::unordered_set<std::string> Made;
+        for (const Item &It : Items) if (!It.Probe || SideUsed.count(It.H.Cid)) Made.insert(It.H.Cid);
+        std::string Unmade;
+        std::function<void(const nlohmann::ordered_json &)> Walk = [&](const nlohmann::ordered_json &J) {
+            if (J.is_array()) { for (const auto &X : J) Walk(X); return; }
+            if (!J.is_object() || !Unmade.empty()) return;
+            for (auto It = J.begin(); It != J.end(); ++It)
+            {
+                if (It.key() == "FILES" && It.value().is_object())
+                {
+                    for (auto F = It.value().begin(); F != It.value().end() && Unmade.empty(); ++F)
+                        if (F.value().is_array() && F.value().size() >= 2 && F.value()[1].is_string())
+                        {
+                            const std::string C = F.value()[1].get<std::string>();
+                            if (!Made.count(C) && !MadeHere(C)) Unmade = F.key() + " (" + C + ")";
+                        }
+                }
+                else if (It.value().is_object() || It.value().is_array()) Walk(It.value());
+            }
+        };
+        Walk(Given);
+        if (!Unmade.empty()) { fs::remove_all(Work, Ec); if (Error) *Error = Label + ": the node names " + Unmade + ", which no storage makes"; return false; }
+        Bytes = O.NodeBytes;
     }
-    StateRoot Mine{};
-    std::string ParentCid;
-    if (Store)
+    else
     {
-        std::vector<std::pair<std::string, nlohmann::ordered_json>> ByAddr = Files;
-        std::sort(ByAddr.begin(), ByAddr.end(), [](const auto &A, const auto &B) { return A.first < B.first; });
-        StateBuilder SB(*Store);
-        for (const auto &[K, V] : ByAddr) { StateEntry Se; EntryOfValue(K, V, &Se); SB.Add(Se); }
-        Mine = SB.Finish();
-        R.State = StateId(Mine);
+        std::vector<std::pair<std::string, nlohmann::ordered_json>> Files;
+        for (const Entry &X : E)
+        {
+            nlohmann::ordered_json V;
+            if (X.S.K == StateEntry::Folder) V = nlohmann::ordered_json::object();
+            else if (X.S.K == StateEntry::Link) V = nlohmann::ordered_json{ { "LINK", X.S.Target } };
+            else { V = nlohmann::ordered_json::array({ X.H.Size, X.H.Cid }); if (X.S.Exec) V.push_back("755"); }
+            Files.emplace_back(EncName(X.S.Path), std::move(V));
+        }
+        StateRoot Mine{};
+        std::string ParentCid;
+        if (Store)
+        {
+            std::vector<std::pair<std::string, nlohmann::ordered_json>> ByAddr = Files;
+            std::sort(ByAddr.begin(), ByAddr.end(), [](const auto &A, const auto &B) { return A.first < B.first; });
+            StateBuilder SB(*Store);
+            for (const auto &[K, V] : ByAddr) { StateEntry Se; EntryOfValue(K, V, &Se); SB.Add(Se); }
+            Mine = SB.Finish();
+            R.State = StateId(Mine);
+        }
+        if (!Parent.empty())
+        {
+            StateRoot Base{};
+            std::string PErr;
+            if (!NodeState(*Store, Parent, &Base, &PErr)) { fs::remove_all(Work, Ec); if (Error) *Error = "the parent: " + PErr; return false; }
+            std::ifstream Pi(Parent, std::ios::binary);
+            const std::string PBytes((std::istreambuf_iterator<char>(Pi)), {});
+            size_t Pa = 0;
+            ParentCid = Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, PBytes.size() - Pa); std::memcpy(B, PBytes.data() + Pa, K); Pa += K; return K; });
+            const nlohmann::ordered_json D = FilesDiff(*Store, Base, Mine);
+            // proof before anything is written: the parent with this diff is exactly the folder
+            std::string AErr;
+            const StateRoot Again = ApplyFiles(*Store, &Base, D, &AErr);
+            if (!AErr.empty() || !(Again == Mine)) { fs::remove_all(Work, Ec); if (Error) *Error = "the diff from the parent does not give the folder back" + (AErr.empty() ? std::string() : ": " + AErr); return false; }
+            Files.clear();
+            for (auto It = D.begin(); It != D.end(); ++It) Files.emplace_back(It.key(), It.value());
+        }
+        nlohmann::ordered_json Node;
+        Node["LABEL"] = Label;
+        if (!ParentCid.empty()) Node["TAKE"] = nlohmann::ordered_json{ { ParentCid, true } };
+        std::stable_sort(Files.begin(), Files.end(), [](const auto &A, const auto &B) {   // convert10's order: by address, case folded
+            std::string La = A.first, Lb = B.first;
+            std::transform(La.begin(), La.end(), La.begin(), [](unsigned char C) { return std::tolower(C); });
+            std::transform(Lb.begin(), Lb.end(), Lb.begin(), [](unsigned char C) { return std::tolower(C); });
+            return La < Lb;
+        });
+        R.Listed = Files.size();
+        if (!Files.empty())
+        {
+            nlohmann::ordered_json F = nlohmann::ordered_json::object();
+            for (auto &[K, V] : Files) F[K] = std::move(V);
+            Node["FILES"] = std::move(F);
+        }
+        // the facts the source carries (REG, VARS, ENV, DLL, KEEP, EXEC, WHEN), after FILES in the format's field order
+        const nlohmann::ordered_json Facts = Src.Facts();
+        for (const char *K : { "REG", "VARS", "ENV", "DLL", "KEEP", "EXEC", "WHEN", "NOTES" })
+            if (Facts.contains(K)) Node[K] = Facts[K];
+        for (const char *K : { "VARIANT", "COMMENT", "SECTION" })                  // (these sit before FILES: rebuilt in order)
+            if (Facts.contains(K)) { nlohmann::ordered_json N2; N2["LABEL"] = Node["LABEL"]; N2[K] = Facts[K]; for (auto It = Node.begin(); It != Node.end(); ++It) if (It.key() != "LABEL") N2[It.key()] = It.value(); Node = std::move(N2); }
+        if (const std::string Why = Node10::Check(Node); !Why.empty()) { fs::remove_all(Work, Ec); if (Error) *Error = "the node is not valid gen 10: " + Why; return false; }
+        Bytes = Node10::Canonical(Node);
+
     }
-    if (!Parent.empty())
-    {
-        StateRoot Base{};
-        std::string PErr;
-        if (!NodeState(*Store, Parent, &Base, &PErr)) { fs::remove_all(Work, Ec); if (Error) *Error = "the parent: " + PErr; return false; }
-        std::ifstream Pi(Parent, std::ios::binary);
-        const std::string PBytes((std::istreambuf_iterator<char>(Pi)), {});
-        size_t Pa = 0;
-        ParentCid = Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, PBytes.size() - Pa); std::memcpy(B, PBytes.data() + Pa, K); Pa += K; return K; });
-        const nlohmann::ordered_json D = FilesDiff(*Store, Base, Mine);
-        // proof before anything is written: the parent with this diff is exactly the folder
-        std::string AErr;
-        const StateRoot Again = ApplyFiles(*Store, &Base, D, &AErr);
-        if (!AErr.empty() || !(Again == Mine)) { fs::remove_all(Work, Ec); if (Error) *Error = "the diff from the parent does not give the folder back" + (AErr.empty() ? std::string() : ": " + AErr); return false; }
-        Files.clear();
-        for (auto It = D.begin(); It != D.end(); ++It) Files.emplace_back(It.key(), It.value());
-    }
-    nlohmann::ordered_json Node;
-    Node["LABEL"] = Label;
-    if (!ParentCid.empty()) Node["TAKE"] = nlohmann::ordered_json{ { ParentCid, true } };
-    std::stable_sort(Files.begin(), Files.end(), [](const auto &A, const auto &B) {   // convert10's order: by address, case folded
-        std::string La = A.first, Lb = B.first;
-        std::transform(La.begin(), La.end(), La.begin(), [](unsigned char C) { return std::tolower(C); });
-        std::transform(Lb.begin(), Lb.end(), Lb.begin(), [](unsigned char C) { return std::tolower(C); });
-        return La < Lb;
-    });
-    R.Listed = Files.size();
-    if (!Files.empty())
-    {
-        nlohmann::ordered_json F = nlohmann::ordered_json::object();
-        for (auto &[K, V] : Files) F[K] = std::move(V);
-        Node["FILES"] = std::move(F);
-    }
-    // the facts the source carries (REG, VARS, ENV, DLL, KEEP, EXEC, WHEN), after FILES in the format's field order
-    const nlohmann::ordered_json Facts = Src.Facts();
-    for (const char *K : { "REG", "VARS", "ENV", "DLL", "KEEP", "EXEC", "WHEN", "NOTES" })
-        if (Facts.contains(K)) Node[K] = Facts[K];
-    for (const char *K : { "VARIANT", "COMMENT", "SECTION" })                  // (these sit before FILES: rebuilt in order)
-        if (Facts.contains(K)) { nlohmann::ordered_json N2; N2["LABEL"] = Node["LABEL"]; N2[K] = Facts[K]; for (auto It = Node.begin(); It != Node.end(); ++It) if (It.key() != "LABEL") N2[It.key()] = It.value(); Node = std::move(N2); }
-    if (const std::string Why = Node10::Check(Node); !Why.empty()) { fs::remove_all(Work, Ec); if (Error) *Error = "the node is not valid gen 10: " + Why; return false; }
-    const std::string Bytes = Node10::Canonical(Node);
 
     // 5. write: the unit, then the node (a node never names a CID nothing makes), then the store
     std::string UErr;
@@ -649,7 +746,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         for (const Entry &X : E)                                               // recipe: its CID, for the next view
             if (!X.Recipe.empty()) Store->Put(KeyOf(KindAnswer, "recipe:" + X.Recipe), X.H.Cid);
         Store->Put(KeyOf(KindNode, "node:" + R.NodeCid), fs::absolute(R.Node).string());
-        Store->Put(KeyOf(KindNode, "nodestate:" + R.NodeCid), R.State);
+        if (!R.State.empty()) Store->Put(KeyOf(KindNode, "nodestate:" + R.NodeCid), R.State);
         if (!Store->Flush(Error)) return false;
     }
     if (!O.FlatCache.empty())                               // the flat cache stays under its size: oldest used go first

@@ -34,7 +34,7 @@ struct CommitResult
     uint64_t SideMissing = 0;                           // containers kept whole: a side input no file of the build is (counted in Refused)
     uint64_t Probed = 0;                                // side providers the package made already, opened again for their members
     std::vector<std::string> RefusedExamples, UndecodedExamples;
-    double ListS = 0, HashS = 0, BasesS = 0, StoreS = 0, WriteS = 0;   // where the time went, by phase
+    double ListS = 0, HashS = 0, DecodeS = 0, BasesS = 0, StoreS = 0, WriteS = 0;   // where the time went, by phase
     std::string State;             // the node's resolved state (StateId), when there is a store
 };
 
@@ -50,6 +50,11 @@ struct CommitOptions
     unsigned MaxDepth = 8;         // a zpatch over a base this many patches deep is not made: the file is stored whole
     std::string FlatCache;         // an SSD folder keeping the new files a commit made, flat, by CID: the next build's
     uint64_t FlatCacheBytes = 16ull << 30;   // bases are read from it, not made again (oldest dropped past this)
+    unsigned Threads = 0;          // at most this many threads (0: the machine's, at most 16)
+    uint64_t KeepCopies = 4ull << 30;   // scratch copies a source made, kept from hashing to storing, at most (the rest made again)
+    // A node given whole (its file's bytes, written as they are): the commit makes its storage only. Every CID the node
+    // names must then be made (by the package already, or by this unit); the source lists what it names. A repack.
+    std::string NodeBytes;
     uint64_t MinFree = 0;          // refuse to start when the package's disk would have less free than this after the
                                    // commit's own bytes (the CLI sets 100 GB: the root SSD must never fill again)
 };

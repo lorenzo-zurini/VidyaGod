@@ -150,7 +150,9 @@ std::unique_ptr<Flat> ViewSource::Bytes(const SourceEntry &E, std::string *Error
     if (!Ok) { ::close(W); if (Error) *Error = Label + ": " + E.Path + ": its bytes do not read"; return nullptr; }
     void *M = ::mmap(nullptr, E.Size, PROT_READ, MAP_PRIVATE, W, 0);
     if (M == MAP_FAILED) { ::close(W); if (Error) *Error = T + ": cannot be mapped"; return nullptr; }
-    return std::make_unique<Flat>(static_cast<const unsigned char *>(M), E.Size, W, true);
+    auto F = std::make_unique<Flat>(static_cast<const unsigned char *>(M), E.Size, W, true);
+    F->Copy = true;
+    return F;
 }
 
 } // namespace Build

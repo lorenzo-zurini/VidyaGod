@@ -296,6 +296,7 @@ TEST(a_container_is_decoded_proven_and_its_members_stored_as_files)
 }
 
 #include "decoders.h"
+#include "storedsource.h"
 #include <zstd.h>
 
 // Where side inputs are looked for (decoders.json side_rules, as the migration proved them): from the container's folder,
@@ -557,5 +558,151 @@ TEST(decoding_keeps_to_its_rules_and_its_proof)
     CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Nested", Store.get(), &Res, &E, O));
     CHECK(Res.Decoded == 8);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+namespace {
+// An Infinity Engine BIF (file entries only) and a KEY naming its resources (the BIFF plugin's test fixture)
+std::string MakeBif(const std::vector<std::string> &Res)
+{
+    std::string B = "BIFFV1  ";
+    W(B, Res.size(), 4, false); W(B, 0, 4, false); W(B, 20, 4, false);
+    size_t At = 20 + 16 * Res.size();
+    for (size_t I = 0; I < Res.size(); ++I) { W(B, I, 4, false); W(B, At, 4, false); W(B, Res[I].size(), 4, false); W(B, 0x3F4, 2, false); W(B, 0xABCD, 2, false); At += Res[I].size(); }
+    for (const std::string &X : Res) B += X;
+    return B;
+}
+std::string MakeKey(uint32_t BifSize, size_t N)
+{
+    std::string B = "KEY V1  ";
+    const uint32_t Bo = 24, Names = Bo + 12, Ro = Names + 16;
+    W(B, 1, 4, false); W(B, N, 4, false); W(B, Bo, 4, false); W(B, Ro, 4, false);
+    W(B, BifSize, 4, false); W(B, Names, 4, false); W(B, 16, 2, false); W(B, 1, 2, false);
+    std::string Nm = "data\\AREA.BIF"; Nm.resize(16, '\0'); B += Nm;
+    for (size_t I = 0; I < N; ++I) { std::string R = "RES" + std::to_string(I); R.resize(8, '\0'); B += R; W(B, 0x3F4, 2, false); W(B, I, 4, false); }
+    return B;
+}
+}
+
+// Teeth: the container itself offered as its own side input; only the first set of side files tried (a bad header
+// first, the right one second); a wildcard matching across folders.
+TEST(side_files_are_tried_in_order_never_the_container_and_wildcards_stay_in_their_folder)
+{
+    auto U8 = [](const std::string &X) { return reinterpret_cast<const unsigned char *>(X.data()); };
+    auto CidOf = [&](const std::string &X) { return Build::HashBytes(U8(X), X.size(), 1).Cid; };
+    auto Side = [&](const std::string &Label, const std::string &X) { return Build::SideFile{ Label, CidOf(X), std::make_shared<Build::Flat>(U8(X), X.size(), -1, false) }; };
+    std::string Bhd, Bdt;
+    MakeBxf({ { "chr\\c1000.flver", Noise(5000, 1) }, { "chr\\c1000.tpf", Noise(70000, 2) } }, &Bhd, &Bdt);
+    // the container offered as its own header: no side, never tried
+    const Build::SideFinder Self = [&](const std::string &) { return std::vector<Build::SideFile>{ Side("chr/c1000.tpfbdt", Bdt) }; };
+    CHECK(Build::Detect(U8(Bdt), Bdt.size(), "chr/c1000.tpfbdt", Self, CidOf(Bdt)).K == Build::Detection::SideMissing);
+    // a header that does not read this data first, then the right one: the second set is taken
+    std::string Bad = Bhd;
+    for (size_t E = 0x20; E + 12 <= Bad.size() && E < 0x20 + 48; E += 24) P(Bad, E + 8, 0x7FFFFFF0, 4, true);   // (offsets past the data)
+    const Build::SideFinder Two = [&](const std::string &) { return std::vector<Build::SideFile>{ Side("a/bad.tpfbhd", Bad), Side("chr/c1000.tpfbhd", Bhd) }; };
+    const auto D = Build::Detect(U8(Bdt), Bdt.size(), "chr/c1000.tpfbdt", Two, CidOf(Bdt));
+    CHECK(D.K == Build::Detection::Container && !D.Ok.empty() && D.Ok[0].Enc == "BXF" && !D.Ok[0].Sides.empty() && D.Ok[0].Sides[0].Cid == CidOf(Bhd));
+    // "data/*.key" is a key in data/, not one in data/old/: the BIF is read without one
+    const std::string R = Root("wild");
+    std::vector<std::string> Res;
+    for (int I = 0; I < 6; ++I) Res.push_back(Noise(1000, 20 + I));
+    const std::string Bif = MakeBif(Res);
+    Put(R + "/src/data/AREA.BIF", Bif);
+    Put(R + "/src/data/old/chitin.key", MakeKey(static_cast<uint32_t>(Bif.size()), Res.size()));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res1;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Wild", Store.get(), &Res1, &Err, O));
+    const auto Ms = Members(Read(Res1.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    CHECK(Res1.Opened == 1 && Tree.find("\tBIFFKEY\n") == std::string::npos && Tree.find("\nopen\t" + CidOf(Bif) + "\tBIFF\n") != std::string::npos);
+    // the same key in data/ is the BIF's side input
+    Put(R + "/src2/data/AREA.BIF", Bif);
+    Put(R + "/src2/data/chitin.key", MakeKey(static_cast<uint32_t>(Bif.size()), Res.size()));
+    Build::CommitResult Res2;
+    CHECK(Build::CommitFolder(R + "/src2", R + "/pkg2", "Wild", Store.get(), &Res2, &Err, O));
+    const auto Ms2 = Members(Read(Res2.Unit));
+    const std::string Tree2 = Ms2.empty() ? std::string() : Ms2[0].Data;
+    CHECK(Tree2.find("\nopen\t" + CidOf(Bif) + ",") != std::string::npos && Tree2.find("\tBIFFKEY\n") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg2", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: a probed provider's member used as a side input but never stored (nothing would make it).
+TEST(a_probed_member_named_as_a_side_input_is_stored)
+{
+    const std::string R = Root("probeside");
+    std::string Dict;
+    for (int I = 0; I < 200; ++I) Dict += "actor_" + std::to_string(I * 7919 % 1000) + "_bfres_model_texture_shader ";
+    std::string Text;
+    for (int I = 0; I < 400; ++I) Text += "actor_" + std::to_string(I * 104729 % 1000) + "_bfres_model_texture_shader " + std::to_string(I) + "\n";
+    Text += Noise(6000, 9);
+    const std::string Packed = Zstd(MakeSarc({ { "zs.zsdic", Dict } }));
+    CHECK(Packed.size() < Build::DecodeMin());               // (stored whole in build one: small, and no provider there)
+    Put(R + "/b1/Pack/ZsDic.pack.bin", Packed);
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/b1", R + "/pkg", "One", Store.get(), &Res, &Err, O));
+    Put(R + "/b2/Pack/ZsDic.pack.zs", Packed);              // (made already: probed for its dictionary)
+    Put(R + "/b2/Model/a.bfres.zs", Zstd(Text, Dict));
+    Build::CommitResult Res2;
+    CHECK(Build::CommitFolder(R + "/b2", R + "/pkg", "Two", Store.get(), &Res2, &Err, O));
+    CHECK(Err.empty() && Res2.Decoded == 1 && Res2.Probed >= 1);
+    const auto Ms = Members(Read(Res2.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    const std::string DictCid = Build::HashBytes(reinterpret_cast<const unsigned char *>(Dict.data()), Dict.size(), 1).Cid;
+    CHECK(Tree.find("\nnew\tPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\t" + std::to_string(Dict.size()) + "\t" + DictCid) != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// A repack: a package whose storage keeps a zip whole (a plain file) becomes one whose zip is decoded, the node byte
+// for byte the same. Teeth: a node rewritten; a file it names left unmade; the zip kept whole; a WHEN subtree's file
+// at the same address as another missed.
+TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
+{
+    const std::string R = Root("repack");
+    std::map<std::string, std::string> Files;
+    for (int I = 0; I < 4; ++I) Files["maps/m" + std::to_string(I) + ".bsp"] = Noise(9000, 40 + I);
+    fs::create_directories(R + "/old");
+    MakeZip(R + "/old/game.pk3", Files);
+    const std::string Zip = Read(R + "/old/game.pk3");
+    const std::string Cfg = "fov 90\n", Cfg2 = "fov 110\n";
+    Put(R + "/old/a.cfg", Cfg);
+    Put(R + "/old/b.cfg", Cfg2);
+    auto CidOf = [](const std::string &X) { return Build::HashBytes(reinterpret_cast<const unsigned char *>(X.data()), X.size(), 1).Cid; };
+    nlohmann::ordered_json N;
+    N["LABEL"] = "Game 1.0";
+    N["FILES"] = { { "%GameDir%/game.pk3", { Zip.size(), CidOf(Zip) } }, { "%GameDir%/game.cfg", { Cfg.size(), CidOf(Cfg) } } };
+    N["WHEN"] = { { "wide", { { "FILES", { { "%GameDir%/game.cfg", { Cfg2.size(), CidOf(Cfg2) } } } } } } };
+    const std::string NodeBytes = N.dump();
+    Put(R + "/old/Game 1.0.json", NodeBytes);
+    std::string OErr;
+    auto Src = Build::StoredSource::Open(N, { R + "/old" }, R + "/cache", R + "/scratch", "Game 1.0", &OErr);
+    CHECK(Src != nullptr && OErr.empty() && Zip.size() > 4096);
+    if (!Src) { fs::remove_all(R); return; }
+    std::vector<Build::SourceEntry> L;
+    CHECK(Src->List(&L, nullptr) && L.size() == 3);
+    CHECK(std::any_of(L.begin(), L.end(), [](const Build::SourceEntry &E) { return E.Path == "%WHEN1%/%GameDir%/game.cfg"; }));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache"; O.NodeBytes = NodeBytes;
+    CHECK(Build::Commit(*Src, R + "/new", "Game 1.0", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty() && Res.Decoded == 1 && Res.Members == Files.size());
+    CHECK(Read(R + "/new/Game 1.0.json") == NodeBytes);
+    CHECK(EngineMakesEveryFile(R + "/new/Game 1.0.json", R + "/new", R + "/cache2"));
+    std::string WhenCfg;
+    { std::string CErr; for (const auto &X : CidCache::Folder(R + "/new", R + "/cache2", &CErr, true)) if (X.Cid == CidOf(Cfg2) && X.State == 1) WhenCfg = X.Cid; }
+    CHECK(!WhenCfg.empty());
+    // a node naming a file its storage does not make is refused before anything is written
+    nlohmann::ordered_json N2 = N;
+    N2["FILES"]["%GameDir%/lost.bin"] = { 5, CidOf("lost!") };
+    std::string E2;
+    auto Lost = Build::StoredSource::Open(N2, { R + "/old" }, R + "/cache", R + "/scratch2", "Game 1.1", &E2);
+    CHECK(Lost == nullptr && E2.find("lost.bin") != std::string::npos);
     fs::remove_all(R);
 }

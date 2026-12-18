@@ -11,6 +11,10 @@
 #include "manifestmodel.h"
 #include "nodelower.h"
 #include "viewsource.h"
+#include "storedsource.h"
+#include "cidcache.h"
+#include "commonutils.h"
+#include "node10.h"
 #include "resolve.h"
 #include "state.h"
 #include "hasher.h"
@@ -22,6 +26,10 @@
 #include <unistd.h>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -121,6 +129,7 @@ VG_COMMANDS
           Flag("no-store", "do not use or update the content store"),
           AsPath(Opt("parent", "a node file of the package this build follows: the node TAKEs it and lists only what changed")),
           Opt("max-depth", "a changed file is not patched over a base this many patches deep (default 8)", Type::Int),
+          Opt("threads", "at most this many threads (default: the machine's, up to 16)", Type::Int),
           Opt("min-free-gb", "refuse to start unless this much stays free on the package's disk after the commit (default 100)", Type::Int) },
         { "build10 commit ~/Games/Quake --package ~/stage/VidyaGod/[777]\\ Quake --label 'Quake 1.09'",
           "build10 commit ./1.1 --package ./pkg --label 'Game 1.1' --parent './pkg/Game 1.0.json'",
@@ -147,6 +156,7 @@ VG_COMMANDS
             O.CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
             O.MinFree = static_cast<uint64_t>(A.value("min-free-gb", 100)) << 30;
             if (A.contains("max-depth")) O.MaxDepth = static_cast<unsigned>(A.value("max-depth", 8));
+            O.Threads = static_cast<unsigned>(A.value("threads", 0));
             if (!Build::CommitFolder(Command::Str(A, "folder"), Command::Str(A, "package"), Command::Str(A, "label"), Store.get(), &R, &Err, O))
                 throw std::runtime_error(Err);
             const double S = Now() - T0;
@@ -276,7 +286,10 @@ VG_COMMANDS
         "files where smaller. Facts (REG, ENV, EXEC, …) are not raised yet: `plan_facts` says what the node has.",
         { Pos("node", "the node to commit (CID, LABEL, handle or file)"), AsPath(Opt("package", "the package folder to write into", Type::String, true)),
           Opt("label", "the new node's label", Type::String, true), AsPath(Opt("parent", "a node file of the package this one follows")),
-          Opt("level", "zstd level for new bytes (default 3)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int) },
+          Opt("level", "zstd level for new bytes (default 3)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int),
+          Opt("threads", "at most this many threads (default: the machine's, up to 16)", Type::Int),
+          AsPath(Opt("store", "a content store other than the app's (<data root>/CACHE/store): a run apart from it")),
+          AsPath(Opt("flat-cache", "a flat cache other than the app's (<data root>/CACHE/flat)")) },
         { "build10 view-commit 'Quake - 2021-09-02 (Depot 2311, Manifest 947628010037664027)' --package ~/gen10/Quake --label 'Quake 2021-09-02'" },
         { "Build::ViewSource::Open", "Build::ViewSource::List", "Build::ViewSource::Bytes", "Build::ViewSource::Recipe", "Build::ViewSource::Facts",
           "Build::ViewSource::Name", "Build::ViewSource::Unread", "Build::AddressOfViewPath", "Build::Source::Recipe",
@@ -291,7 +304,7 @@ VG_COMMANDS
             const json Ops = NodeLower::LowerPlan(P);
             const double TResolve = Now() - T0;
             std::string Err;
-            auto Store = Build::Table::Open(StoreDir(), &Err);
+            auto Store = Build::Table::Open(A.contains("store") ? Command::Str(A, "store") : StoreDir(), &Err);
             if (!Store) throw std::runtime_error(Err);
             const std::string Package = Command::Str(A, "package");
             auto V = Build::ViewSource::Open(Ops, json::object(), Package + "/.vgbuild-view-" + std::to_string(::getpid()), N.NodeId.empty() ? N.Key() : N.NodeId, &Err);
@@ -301,7 +314,8 @@ VG_COMMANDS
             if (A.contains("parent")) O.Parent = Command::Str(A, "parent");
             O.CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
             O.MinFree = static_cast<uint64_t>(A.value("min-free-gb", 100)) << 30;
-            O.FlatCache = (AppPaths::DataRoot() / "CACHE" / "flat").string();
+            O.FlatCache = A.contains("flat-cache") ? Command::Str(A, "flat-cache") : (AppPaths::DataRoot() / "CACHE" / "flat").string();
+            O.Threads = static_cast<unsigned>(A.value("threads", 0));
             fs::create_directories(O.FlatCache);
             Build::CommitResult R;
             const bool Ok = Build::Commit(*V, Package, Command::Str(A, "label"), Store.get(), &R, &Err, O);
@@ -316,7 +330,139 @@ VG_COMMANDS
                          {"unread_ops", json(V->Unread())}, {"plan_facts", Facts}, {"resolve_seconds", TResolve}, {"seconds", S},
                          {"decoded", R.Decoded}, {"opened", R.Opened}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing}, {"probed", R.Probed}, {"undecoded", R.Undecoded},
                          {"refused_examples", R.RefusedExamples}, {"undecoded_examples", R.UndecodedExamples},
-                         {"phases", { {"list", R.ListS}, {"hash", R.HashS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"write", R.WriteS} }},
+                         {"phases", { {"list", R.ListS}, {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"write", R.WriteS} }},
                          {"mb_per_s", S > 0 ? R.Bytes / S / 1e6 : 0.0} };
+        }, {} });
+
+    Command::Register({
+        "build10 repack", "a gen 10 package's storage made again by the builder, its nodes kept byte for byte",
+        "Every node of the package, in the order its nodes take each other (then by name), is committed from the files it "
+        "names, their bytes made by the old folder's storage through the engine's own recipes (no old storage format is "
+        "read as such): every container decoded and proven where a plugin reads it, changed files patched over what the "
+        "same address held in the node before, each node's unit beside its file in --into. The node files are copied as "
+        "they are, so every plan is the same by construction. Then the proof: the engine's CID cache, over --into alone, "
+        "makes and hashes every file every node names. A progress line per node goes to the log.",
+        { AsPath(Pos("package", "the package folder to repack")), AsPath(Opt("into", "the new package folder (must not exist yet, or be empty)", Type::String, true)),
+          Opt("level", "zstd level for new bytes (default 3)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int),
+          Opt("threads", "at most this many threads (default: the machine's, up to 16)", Type::Int),
+          AsPath(Opt("store", "a content store other than the app's (<data root>/CACHE/store)")),
+          AsPath(Opt("flat-cache", "a flat cache other than the app's (<data root>/CACHE/flat)")),
+          Flag("no-proof", "skip the engine's check of the new folder") },
+        { "build10 repack ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/repack/[777]\\ Quake" },
+        { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
+          "Build::StoredSource::Cids", "Build::StoredSource::Name" }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const double T0 = Now();
+            const fs::path Old = Command::Str(A, "package"), Into = Command::Str(A, "into");
+            std::error_code Ec;
+            if (!fs::is_directory(Old, Ec)) throw Command::BadArgs(Old.string() + ": not a folder");
+            if (fs::exists(Into, Ec) && !fs::is_empty(Into, Ec)) throw Command::BadArgs(Into.string() + ": not empty");
+            fs::create_directories(Into, Ec);
+            // the nodes: every gen 10 node file (hidden files are tools' own, never nodes)
+            struct N { std::string File, Stem, Bytes, Cid; json J; std::set<std::string> Takes; };
+            std::vector<N> Ns;
+            uint64_t OldBytes = 0;
+            std::vector<fs::path> Files;
+            for (const auto &X : fs::directory_iterator(Old, Ec)) Files.push_back(X.path());
+            std::sort(Files.begin(), Files.end());
+            for (const fs::path &P : Files)
+            {
+                const std::string F = P.filename().string();
+                if (F.empty() || F[0] == '.' || !fs::is_regular_file(P, Ec)) continue;
+                if (P.extension() != ".json") { OldBytes += fs::file_size(P, Ec); continue; }
+                std::ifstream In(P, std::ios::binary);
+                N X; X.File = F; X.Stem = P.stem().string();
+                X.Bytes.assign(std::istreambuf_iterator<char>(In), {});
+                X.J = json::parse(X.Bytes, nullptr, false);
+                if (X.J.is_discarded() || !Node10::Is(X.J)) continue;
+                size_t At = 0;
+                X.Cid = Cid::OfContent([&](char *B, size_t K) { const size_t Y = std::min(K, X.Bytes.size() - At); std::memcpy(B, X.Bytes.data() + At, Y); At += Y; return Y; });
+                Ns.push_back(std::move(X));
+            }
+            if (Ns.empty()) throw Command::BadArgs(Old.string() + ": no gen 10 node");
+            // what each node takes of the others (any key naming one of them, its WHEN subtrees' TAKEs too)
+            std::map<std::string, size_t> ByCid;
+            for (size_t I = 0; I < Ns.size(); ++I) ByCid[Ns[I].Cid] = I;
+            for (N &X : Ns)
+            {
+                std::function<void(const json &)> Walk = [&](const json &J) {
+                    if (J.is_array()) { for (const auto &V : J) Walk(V); return; }
+                    if (!J.is_object()) return;
+                    for (auto It = J.begin(); It != J.end(); ++It) { if (ByCid.count(It.key()) && It.key() != X.Cid) X.Takes.insert(It.key()); Walk(It.value()); }
+                };
+                Walk(X.J);
+            }
+            // in order: a node after what it takes, then by name
+            std::vector<size_t> Order;
+            std::set<size_t> Done;
+            while (Order.size() < Ns.size())
+            {
+                bool Any = false;
+                for (size_t I = 0; I < Ns.size(); ++I)
+                {
+                    if (Done.count(I)) continue;
+                    if (std::any_of(Ns[I].Takes.begin(), Ns[I].Takes.end(), [&](const std::string &C) { return !Done.count(ByCid[C]); })) continue;
+                    Order.push_back(I); Done.insert(I); Any = true;
+                    break;
+                }
+                if (!Any) throw std::runtime_error(Old.string() + ": its nodes take each other in a ring");
+            }
+            std::string Err;
+            auto Store = Build::Table::Open(A.contains("store") ? Command::Str(A, "store") : StoreDir(), &Err);
+            if (!Store) throw std::runtime_error(Err);
+            Build::CommitOptions O;
+            O.Level = A.value("level", 3);
+            O.CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
+            O.MinFree = static_cast<uint64_t>(A.value("min-free-gb", 100)) << 30;
+            O.FlatCache = A.contains("flat-cache") ? Command::Str(A, "flat-cache") : (AppPaths::DataRoot() / "CACHE" / "flat").string();
+            O.Threads = static_cast<unsigned>(A.value("threads", 0));
+            fs::create_directories(O.FlatCache, Ec);
+            json Rows = json::array();
+            uint64_t Bytes = 0, Units = 0, Decoded = 0, Opened = 0, Members = 0, Refused = 0, SideMissing = 0, Undecoded = 0, Patched = 0;
+            std::vector<std::string> RefusedEx, UndecodedEx;
+            std::set<std::string> Named;
+            for (size_t K = 0; K < Order.size(); ++K)
+            {
+                const N &X = Ns[Order[K]];
+                const double T1 = Now();
+                const std::string Scratch = Into.string() + "/.vgbuild-repack-" + std::to_string(::getpid());
+                auto Src = Build::StoredSource::Open(X.J, { Old.string() }, O.CacheDir, Scratch, X.Stem, &Err);
+                if (!Src) throw std::runtime_error(Err);
+                for (const std::string &C : Src->Cids()) Named.insert(C);
+                O.NodeBytes = X.Bytes;
+                Build::CommitResult R;
+                const bool Ok = Build::Commit(*Src, Into.string(), X.Stem, Store.get(), &R, &Err, O);
+                Src.reset();
+                if (!Ok) throw std::runtime_error(X.Stem + ": " + Err);
+                const double S = Now() - T1;
+                Bytes += R.Bytes; Units += R.UnitBytes; Decoded += R.Decoded; Opened += R.Opened; Members += R.Members;
+                Refused += R.Refused; SideMissing += R.SideMissing; Undecoded += R.Undecoded; Patched += R.Patched;
+                for (const auto &E : R.RefusedExamples) if (RefusedEx.size() < 10) RefusedEx.push_back(E);
+                for (const auto &E : R.UndecodedExamples) if (UndecodedEx.size() < 10) UndecodedEx.push_back(E);
+                Rows.push_back({ {"node", X.Stem}, {"seconds", S}, {"files", R.Files}, {"bytes", R.Bytes}, {"known_by_recipe", R.KnownByRecipe},
+                                 {"new_files", R.NewFiles}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"decoded", R.Decoded},
+                                 {"opened", R.Opened}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing},
+                                 {"undecoded", R.Undecoded},
+                                 {"phases", { {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"write", R.WriteS} }} });
+                LogOut("build10 repack", std::to_string(K + 1) + "/" + std::to_string(Order.size()) + " " + X.Stem + ": " + std::to_string(static_cast<int>(S)) +
+                       " s, " + std::to_string(R.Bytes >> 20) + " MB, unit " + std::to_string(R.UnitBytes >> 20) + " MB, " + std::to_string(R.Decoded) + " decoded");
+            }
+            const double Built = Now() - T0;
+            // the proof: the engine, over the new folder alone, makes and hashes every file the nodes name
+            json Proof;
+            if (!Command::Bool(A, "no-proof", false))
+            {
+                std::string PErr;
+                std::map<std::string, int> State;
+                for (const auto &P : CidCache::Folder(Into, O.CacheDir, &PErr, true)) State[P.Cid] = std::max(State[P.Cid], P.State);
+                std::vector<std::string> Not;
+                for (const std::string &C : Named) if (!(State.count(C) && State[C] == 1)) Not.push_back(C);
+                Proof = { {"named", Named.size()}, {"made_and_checked", Named.size() - Not.size()}, {"not", json(std::vector<std::string>(Not.begin(), Not.begin() + std::min<size_t>(Not.size(), 10)))},
+                          {"error", PErr.empty() ? json() : json(PErr)}, {"seconds", Now() - T0 - Built} };
+            }
+            return json{ {"package", Old.string()}, {"into", Into.string()}, {"nodes", Ns.size()}, {"seconds", Now() - T0}, {"build_seconds", Built},
+                         {"bytes", Bytes}, {"old_storage_bytes", OldBytes}, {"unit_bytes", Units}, {"decoded", Decoded}, {"opened", Opened},
+                         {"members", Members}, {"patched", Patched}, {"refused", Refused}, {"side_missing", SideMissing}, {"undecoded", Undecoded},
+                         {"refused_examples", RefusedEx}, {"undecoded_examples", UndecodedEx}, {"proof", Proof}, {"by_node", Rows} };
         }, {} });
 }
