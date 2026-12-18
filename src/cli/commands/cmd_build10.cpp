@@ -155,7 +155,8 @@ VG_COMMANDS
         { Opt("cid", "a content CID to look up"), Opt("forget", "a content CID to forget"), Flag("compact", "merge every run into one"),
           Opt("list", "list this many records", Type::Int) },
         { "build10 store", "build10 store --cid QmQbrjKN5vMPn5r6FPZ8x2mgzLJd15PHRGV5m2H6cHDx7P", "build10 store --compact" },
-        { "Build::Table::Compact", "Build::Table::RunCount", "Build::Table::ForEach", "Build::Table::Erase", "Build::CidOfKey" },
+        { "Build::Table::Compact", "Build::Table::RunCount", "Build::Table::ForEach", "Build::Table::Erase", "Build::CidOfKey",
+          "Build::Table::RunReads" },
         Command::Needs::Config, false,
         [](Command::Context &, const json &A) {
             std::string Err;
@@ -195,6 +196,7 @@ VG_COMMANDS
             }
             if (!T->Flush(&Err)) throw std::runtime_error(Err);
             Out["runs"] = T->RunCount();
+            Out["run_reads"] = T->RunReads();                    // what this call's lookups cost
             uint64_t Bytes = 0;
             std::error_code Ec;
             for (const auto &E : fs::directory_iterator(StoreDir(), Ec)) if (E.is_regular_file(Ec)) Bytes += E.file_size(Ec);
