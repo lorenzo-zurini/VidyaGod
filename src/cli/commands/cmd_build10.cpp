@@ -11,6 +11,8 @@
 #include "manifestmodel.h"
 #include "nodelower.h"
 #include "viewsource.h"
+#include "decoders.h"
+#include "parallel.h"
 #include "storedsource.h"
 #include "cidcache.h"
 #include "commonutils.h"
@@ -29,7 +31,9 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <set>
+#include <unordered_set>
 #include <sstream>
 #include <vector>
 
@@ -473,5 +477,113 @@ VG_COMMANDS
                          {"bytes", Bytes}, {"old_storage_bytes", OldBytes}, {"unit_bytes", Units}, {"decoded", Decoded}, {"opened", Opened},
                          {"members", Members}, {"patched", Patched}, {"refused", Refused}, {"side_missing", SideMissing}, {"undecoded", Undecoded},
                          {"refused_examples", RefusedEx}, {"undecoded_examples", UndecodedEx}, {"proof", Proof}, {"by_node", Rows} };
+        }, {} });
+
+    Command::Register({
+        "build10 harvest", "find files by CID inside what a package's nodes show, containers opened, and keep each once",
+        "For a package whose files some storage no longer makes as such (a gen 9 package's jars are deltas over each other, "
+        "its gen 10 nodes name what is inside them): every node of the package is resolved and mounted as a launch would "
+        "(the view view-commit reads), every file hashed, every container opened by its plugin (members, members of "
+        "members, down to decode_depth) and every file whose CID --need names kept once: each view's finds become one "
+        "unit in --into (a VGTREE 2 of new lines, never a file per CID: millions of small files fill a disk's metadata). "
+        "That folder is then storage like any other (build10 repack --from). Containers are decoded without the proof: "
+        "each file kept is checked by its own CID. Stops when every CID is found.",
+        { AsPath(Pos("package", "the package folder whose nodes are read")), AsPath(Opt("need", "a file of CIDs, one per line", Type::String, true)),
+          AsPath(Opt("into", "the folder the files found go to (named by CID)", Type::String, true)) },
+        { "build10 harvest ~/.VidyaGod/LIBRARY/VidyaGod/[320]\\ Minecraft --need need.txt --into ~/harvest/minecraft" },
+        { }, Command::Needs::Config, false,
+        [](Command::Context &C, const json &A) {
+            const double T0 = Now();
+            const fs::path Pkg = fs::path(Command::Str(A, "package")).lexically_normal();
+            const std::string Into = Command::Str(A, "into");
+            std::error_code Ec;
+            fs::create_directories(Into, Ec);
+            std::set<std::string> Need;
+            { std::ifstream In(Command::Str(A, "need")); for (std::string L; std::getline(In, L);) { while (!L.empty() && std::isspace(static_cast<unsigned char>(L.back()))) L.pop_back(); if (!L.empty()) Need.insert(L); } }
+            const size_t Wanted = Need.size();
+            const auto I = Index(C);
+            std::vector<const Node *> Ns;
+            const fs::path Want = fs::weakly_canonical(Pkg, Ec);  // (the library may be reached through a link)
+            for (const auto &[K, N] : I->Nodes) { std::error_code E2; if (fs::weakly_canonical(N.BundleDir, E2) == Want) Ns.push_back(&N); }
+            std::sort(Ns.begin(), Ns.end(), [](const Node *X, const Node *Y) { return X->NodeId < Y->NodeId; });
+            std::mutex Mu;
+            std::set<std::string> Seen;                          // containers opened already (by CID)
+            std::unordered_set<std::string> Recipes;             // files read already (by how a view makes them)
+            uint64_t Found = 0, Files = 0, Opened = 0, Views = 0;
+            std::vector<std::string> Errors;
+            const std::string Scratch = Into + "/.vgbuild-harvest-" + std::to_string(::getpid());
+            std::unique_ptr<Build::UnitWriter> U;                // the current view's finds
+            std::string UErr;
+            // a file: kept when needed; opened when it is a container nobody opened yet
+            std::function<void(const unsigned char *, uint64_t, const std::string &, unsigned)> Visit = [&](const unsigned char *P, uint64_t N, const std::string &Path, unsigned Depth) {
+                const Build::Hashed H = Build::HashBytes(P, N, 1);
+                bool Keep = false, Open = false;
+                {
+                    std::lock_guard<std::mutex> G(Mu);
+                    ++Files;
+                    if (Need.erase(H.Cid)) { Keep = true; ++Found; }
+                    Open = N >= Build::DecodeMin() && Depth < Build::DecodeDepth() && !Need.empty() && Seen.insert(H.Cid).second;
+                }
+                if (Keep)
+                {
+                    std::string E;
+                    if (!U->AddNew(Path, H, P, &E, 1)) { std::lock_guard<std::mutex> G(Mu); if (Errors.size() < 10) Errors.push_back(Path + ": " + E); }
+                }
+                if (!Open) return;
+                const Build::Detection D = Build::Detect(P, N, Path);
+                if (D.K != Build::Detection::Container) return;
+                for (const Build::Candidate &Cd : D.Ok)
+                {
+                    Build::Decoded Dd;
+                    std::string E;
+                    if (!Cd.ListOnly && !Build::DecodeProven(Cd, P, N, std::string(), Scratch, &Dd, &E)) continue;
+                    { std::lock_guard<std::mutex> G(Mu); ++Opened; }
+                    for (const plugins::Member &M : Cd.ListOnly ? Cd.Members : Dd.Members)
+                    {
+                        if (M.kind != VG_FILE) continue;
+                        const unsigned char *Base = M.where == VG_IN_CONTENT && Dd.Content ? Dd.Content->P : P;
+                        const uint64_t Lim = M.where == VG_IN_CONTENT && Dd.Content ? Dd.Content->N : N;
+                        const std::string Mp = Path + "#" + Cd.Enc + ":" + M.path;
+                        if (M.extents.size() == 1) { if (M.extents[0].at + M.extents[0].n <= Lim) Visit(Base + M.extents[0].at, M.extents[0].n, Mp, Depth + 1); continue; }
+                        std::string Bytes;                       // (a member in several runs: joined once)
+                        bool Ok = true;
+                        for (const vg_extent &X : M.extents) { if (X.at + X.n > Lim) { Ok = false; break; } Bytes.append(reinterpret_cast<const char *>(Base + X.at), static_cast<size_t>(X.n)); }
+                        if (Ok) Visit(reinterpret_cast<const unsigned char *>(Bytes.data()), Bytes.size(), Mp, Depth + 1);
+                    }
+                    break;
+                }
+            };
+            for (const Node *Nd : Ns)
+            {
+                { std::lock_guard<std::mutex> G(Mu); if (Need.empty()) break; }
+                const Fold::Plan P = Fold::Resolve(ManifestModel::LibraryOf(*I), Nd->Key(), {}, {}, {});
+                if (!P.Error.empty()) { if (Errors.size() < 10) Errors.push_back(Nd->NodeId + ": " + P.Error); continue; }
+                std::string Err;
+                auto V = Build::ViewSource::Open(NodeLower::LowerPlan(P), json::object(), Scratch + "/view", Nd->NodeId, &Err);
+                if (!V) { if (Errors.size() < 10) Errors.push_back(Nd->NodeId + ": " + Err); continue; }
+                std::vector<Build::SourceEntry> L;
+                if (!V->List(&L, &Err)) { if (Errors.size() < 10) Errors.push_back(Nd->NodeId + ": " + Err); continue; }
+                ++Views;
+                U = std::make_unique<Build::UnitWriter>(Scratch + "/unit", 3);
+                Parallel::Run<Parallel::NoState>(L.size(), std::max(1u, Parallel::Threads(L.size())), [&](Parallel::NoState &, size_t K) {
+                    if (L[K].K != Build::StateEntry::File) return;
+                    // (a file another view made the same way was read there: the versions share most of their files)
+                    const std::string Rc = V->Recipe(L[K]);
+                    if (!Rc.empty()) { std::lock_guard<std::mutex> G(Mu); if (!Recipes.insert(Rc).second) return; }
+                    std::string BE;
+                    auto F = V->Bytes(L[K], &BE);
+                    if (F) Visit(F->P, F->N, L[K].Path, 0);
+                });
+                LogOut("build10 harvest", std::to_string(Views) + "/" + std::to_string(Ns.size()) + " " + Nd->NodeId + ": " +
+                       std::to_string(Found) + " of " + std::to_string(Wanted) + " found, " + std::to_string(Files) + " files read");
+                // the view's finds, one unit named by the view's order (a resumed harvest adds units, never rewrites one)
+                const std::string Out = Into + "/harvest-" + std::to_string(::getpid()) + "-" + std::to_string(Views) + ".vgtz";
+                if (!U->Finish(Out, &UErr) && !UErr.empty() && Errors.size() < 10) Errors.push_back(Nd->NodeId + ": " + UErr);
+                U.reset();
+            }
+            fs::remove_all(Scratch, Ec);
+            return json{ {"package", Pkg.string()}, {"index_nodes", I->Nodes.size()}, {"nodes", Ns.size()}, {"views", Views}, {"wanted", Wanted}, {"found", Found},
+                         {"missing", json(std::vector<std::string>(Need.begin(), std::next(Need.begin(), std::min<size_t>(Need.size(), 10))))},
+                         {"missing_count", Need.size()}, {"files_read", Files}, {"containers_opened", Opened}, {"errors", Errors}, {"seconds", Now() - T0} };
         }, {} });
 }

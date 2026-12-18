@@ -239,6 +239,7 @@ TEST(a_commit_takes_any_source_and_its_facts)
 }
 
 #include <zip.h>
+#include <zlib.h>
 
 namespace {
 // A deflated zip (what a depot or an installer holds): members compressed, so storing it whole stores them compressed.
@@ -801,5 +802,58 @@ TEST(a_zip_with_stored_members_is_decoded_and_they_are_ranges_of_it)
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     { std::string CErr; std::map<std::string, int> St; for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) St[X.Cid] = std::max(St[X.Cid], X.State);
       CHECK(St[CidOf(Png)] == 1 && St[CidOf(Dup)] == 1 && St[CidOf(Cls)] == 1); }
+    fs::remove_all(R);
+}
+
+namespace {
+// A PNG of a w x h RGB image whose pixels are the bytes Rows (filter byte + scanline), compressed by zlib at level 9
+// and split into libpng's 8 KiB IDAT chunks
+std::string MakePng(unsigned Wd, unsigned Ht, const std::string &Rows)
+{
+    auto Chunk = [](std::string &B, const char *Type, const std::string &D) {
+        W(B, D.size(), 4, true);
+        const size_t At = B.size();
+        B += std::string(Type, 4) + D;
+        W(B, crc32(0, reinterpret_cast<const Bytef *>(B.data() + At), static_cast<uInt>(D.size() + 4)), 4, true);
+    };
+    std::string B("\x89PNG\r\n\x1a\n", 8), H;
+    W(H, Wd, 4, true); W(H, Ht, 4, true); H += std::string("\x08\x02\x00\x00\x00", 5);
+    Chunk(B, "IHDR", H);
+    uLongf N = compressBound(static_cast<uLong>(Rows.size()));
+    std::string Z(N, '\0');
+    compress2(reinterpret_cast<Bytef *>(Z.data()), &N, reinterpret_cast<const Bytef *>(Rows.data()), static_cast<uLong>(Rows.size()), 9);
+    Z.resize(N);
+    for (size_t At = 0; At < Z.size(); At += 8192) Chunk(B, "IDAT", Z.substr(At, 8192));
+    Chunk(B, "IEND", std::string());
+    return B;
+}
+std::string Rows(unsigned Wd, unsigned Ht, unsigned Seed)
+{
+    std::string R;
+    for (unsigned Y = 0; Y < Ht; ++Y) { R += static_cast<char>(Y % 5); for (unsigned X = 0; X < 3 * Wd; ++X) R += static_cast<char>((X / 3 * Seed + Y * 7 + (X % 3) * 40) ^ ((X * Y) >> 6)); }
+    return R;
+}
+}
+
+// Teeth: PNGs kept plain (their pixels compressed, nothing shared between two textures with the same pixels); a PNG
+// record the engine cannot make back.
+TEST(a_png_is_decoded_to_its_pixels_and_made_again_by_the_engine)
+{
+    const std::string R = Root("png");
+    const std::string Px = Rows(128, 96, 7);
+    Put(R + "/src/textures/block/stone.png", MakePng(128, 96, Px));
+    Put(R + "/src/textures/item/stone.png", MakePng(128, 96, Px));     // (the same pixels: one member stored)
+    Put(R + "/src/textures/gui/title.png", MakePng(200, 120, Rows(200, 120, 3)));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Textures", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty() && Res.Decoded == 2 && Res.Refused == 0);
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    CHECK(Tree.find("\nenc\tPNG\tPNG\t1\n") != std::string::npos);
+    CHECK(Tree.find("\nnew\ttextures/block/stone.png#PNG:pixels\t" + std::to_string(Px.size()) + "\t") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }

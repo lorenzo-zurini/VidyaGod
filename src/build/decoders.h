@@ -80,7 +80,8 @@ struct Decoded
 
 // Decodes the container (its bytes B, its CID Cid) with C into Scratch, and proves it: the plugin's encoder makes the
 // container again from content + record, and those bytes must hash to Cid. False (*Error: the plugin's refusal, or
-// what the rebuild made instead) leaves the container whole.
+// what the rebuild made instead) leaves the container whole. Cid empty: decoded without the proof, to read what is inside
+// (each file found is checked by its own CID by whoever keeps it), never to store the container by.
 bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, const std::string &Cid, const std::string &Scratch,
                   Decoded *Out, std::string *Error);
 

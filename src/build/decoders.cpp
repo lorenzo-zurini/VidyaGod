@@ -324,6 +324,8 @@ bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, con
     Fc.Fd = Fr.Fd = -1;
     if (!Content || !Record) { if (Error) *Error = "the decoded content does not map"; return false; }
     // the proof: the plugin's encoder makes the container again from content + record; its bytes must be Cid's
+    // (Cid empty: decoded only, for reading what is inside; nothing made from it is stored as the container)
+    if (Cid.empty()) { Out->Enc = C.Enc; Out->Version = C.Version; Out->Content = std::move(Content); Out->Record = std::move(Record); Out->Members = C.Members; return true; }
     std::string Err;
     auto Src = plugins::CodedSource(*C.P, std::make_shared<BytesSource>(Content->P, Content->N), std::make_shared<BytesSource>(Record->P, Record->N), Err, Sides);
     if (!Src) { if (Error) *Error = C.Enc + ": the rebuild does not start: " + Err; return false; }

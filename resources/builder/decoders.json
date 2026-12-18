@@ -156,6 +156,10 @@
    "mode": "code"
   },
   {
+   "enc": "PNG",
+   "mode": "code"
+  },
+  {
    "enc": "BZIP2",
    "mode": "code"
   },
@@ -489,7 +493,6 @@
  },
  "plain_magic_hex": [
   "4f676753",
-  "89504e47",
   "ffd8ff",
   "44445320",
   "7f454c46",
@@ -517,7 +520,6 @@
   ".ogg",
   ".mp3",
   ".wav",
-  ".png",
   ".jpg",
   ".dds",
   ".bik",
