@@ -298,6 +298,7 @@ set(SHARED_SOURCES
     src/build/resolve.cpp       # the builder: a node's resolved state, and diffs between states
     src/build/bases.cpp         # the builder: a package's bytes read back flat, the bases of its patches
     src/build/source.cpp        # the builder: what a commit is made from (a folder; adapters elsewhere)
+    src/build/viewsource.cpp    # the builder: a mounted view of any node as a source (the engine's ops, VidyaGodFS in-process)
     src/format/contentfile.h
     src/format/contentfile.cpp
     src/format/nodefiles.h
@@ -614,6 +615,7 @@ add_executable(vg_tests
     src/build/resolve.cpp
     src/build/bases.cpp
     src/build/source.cpp
+    src/build/viewsource.cpp
     src/editor/pkggraph.cpp
     src/editor/pkglayout.cpp
     src/library/pkgdoc.cpp

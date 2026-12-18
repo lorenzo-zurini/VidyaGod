@@ -7,6 +7,10 @@
 #include "apppaths.h"
 #include "cid.h"
 #include "commit.h"
+#include "fold.h"
+#include "manifestmodel.h"
+#include "nodelower.h"
+#include "viewsource.h"
 #include "resolve.h"
 #include "state.h"
 #include "hasher.h"
@@ -15,12 +19,14 @@
 #include "unit.h"
 
 #include <chrono>
+#include <unistd.h>
 #include <cstring>
 #include <filesystem>
 #include <vector>
 
 namespace fs = std::filesystem;
 using json = nlohmann::ordered_json;
+using namespace CmdUtil;
 
 namespace
 {
@@ -259,5 +265,54 @@ VG_COMMANDS
             if (Command::Bool(A, "leaves", false)) Out["leaves"] = R.Leaves().size();
             if (!T->Flush(&Err)) throw std::runtime_error(Err);
             return Out;
+        }, {} });
+
+    Command::Register({
+        "build10 view-commit", "commit what any node shows (a gen 9 node, a gen 10 one) as one gen 10 node and its unit",
+        "The migration path with no migration code (spec 29, section 16): the node is resolved as a launch resolves it "
+        "(Fold::Resolve), lowered into the engine's ops (NodeLower::LowerPlan), and its content ops mounted in-process at "
+        "their targets as written (VidyaGodFS, no FUSE), so the view's paths are the node's own addresses. That view is "
+        "committed like a folder: hashed once (a recipe the store has seen is not read at all), patched over --parent's "
+        "files where smaller. Facts (REG, ENV, EXEC, …) are not raised yet: `plan_facts` says what the node has.",
+        { Pos("node", "the node to commit (CID, LABEL, handle or file)"), AsPath(Opt("package", "the package folder to write into", Type::String, true)),
+          Opt("label", "the new node's label", Type::String, true), AsPath(Opt("parent", "a node file of the package this one follows")),
+          Opt("level", "zstd level for new bytes (default 3)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int) },
+        { "build10 view-commit 'Quake - 2021-09-02 (Depot 2311, Manifest 947628010037664027)' --package ~/gen10/Quake --label 'Quake 2021-09-02'" },
+        { "Build::ViewSource::Open", "Build::ViewSource::List", "Build::ViewSource::Bytes", "Build::ViewSource::Recipe", "Build::ViewSource::Facts",
+          "Build::ViewSource::Name", "Build::ViewSource::Unread", "Build::AddressOfViewPath", "Build::Source::Recipe" }, Command::Needs::Config, false,
+        [](Command::Context &C, const json &A) {
+            const double T0 = Now();
+            const auto I = Index(C);
+            const Node &N = *NodeOf(*I, Command::Str(A, "node"));
+            const Fold::Plan P = Fold::Resolve(ManifestModel::LibraryOf(*I), N.Key(), {}, {}, {});
+            if (!P.Error.empty()) throw std::runtime_error("the node does not resolve: " + P.Error);
+            const json Ops = NodeLower::LowerPlan(P);
+            const double TResolve = Now() - T0;
+            std::string Err;
+            auto Store = Build::Table::Open(StoreDir(), &Err);
+            if (!Store) throw std::runtime_error(Err);
+            const std::string Package = Command::Str(A, "package");
+            auto V = Build::ViewSource::Open(Ops, json::object(), Package + "/.vgbuild-view-" + std::to_string(::getpid()), N.NodeId.empty() ? N.Key() : N.NodeId, &Err);
+            if (!V) throw std::runtime_error(Err);
+            Build::CommitOptions O;
+            O.Level = A.value("level", 3);
+            if (A.contains("parent")) O.Parent = Command::Str(A, "parent");
+            O.CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
+            O.MinFree = static_cast<uint64_t>(A.value("min-free-gb", 100)) << 30;
+            O.FlatCache = (AppPaths::DataRoot() / "CACHE" / "flat").string();
+            fs::create_directories(O.FlatCache);
+            Build::CommitResult R;
+            const bool Ok = Build::Commit(*V, Package, Command::Str(A, "label"), Store.get(), &R, &Err, O);
+            std::error_code Ec;
+            fs::remove_all(Package + "/.vgbuild-view-" + std::to_string(::getpid()), Ec);
+            if (!Ok) throw std::runtime_error(Err);
+            const double S = Now() - T0;
+            json Facts = { {"reg", P.Reg.size()}, {"dll", P.Dll.size()}, {"env", P.Env.size()}, {"exec", P.Exec.size()}, {"keep", P.Keep.size()} };
+            return json{ {"node", R.Node}, {"node_cid", R.NodeCid}, {"unit", R.Unit.empty() ? json() : json(R.Unit)}, {"source", V->Name()},
+                         {"files", R.Files}, {"bytes", R.Bytes}, {"known_by_recipe", R.KnownByRecipe}, {"new_files", R.NewFiles},
+                         {"new_bytes", R.NewBytes}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"listed", R.Listed},
+                         {"unread_ops", json(V->Unread())}, {"plan_facts", Facts}, {"resolve_seconds", TResolve}, {"seconds", S},
+                         {"phases", { {"list", R.ListS}, {"hash", R.HashS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"write", R.WriteS} }},
+                         {"mb_per_s", S > 0 ? R.Bytes / S / 1e6 : 0.0} };
         }, {} });
 }

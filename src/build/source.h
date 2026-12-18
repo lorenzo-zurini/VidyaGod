@@ -37,6 +37,8 @@ class Flat
 public:
     Flat() = default;
     Flat(const unsigned char *Data, uint64_t Size, int Fd, bool Owned);
+    // A window of a larger mapping: [Data, Data + Size) inside the mapping at MapBase of MapLen bytes, which it unmaps.
+    Flat(const unsigned char *Data, uint64_t Size, void *MapBase, uint64_t MapLen);
     ~Flat();
     Flat(const Flat &) = delete;
     Flat &operator=(const Flat &) = delete;
@@ -45,6 +47,8 @@ public:
 private:
     int Fd = -1;
     bool Mapped = false;
+    void *Base = nullptr;          // a window's mapping
+    uint64_t BaseLen = 0;
 };
 
 // A file on disk, mapped read-only (a zero-length file gives an empty Flat); nullptr (with *Error) when it cannot be.
@@ -62,6 +66,9 @@ public:
     virtual std::unique_ptr<Flat> Bytes(const SourceEntry &E, std::string *Error) = 0;
     // What the node carries beyond its files, as gen 10 fields (an object; empty for a folder).
     virtual nlohmann::ordered_json Facts() const { return nlohmann::ordered_json::object(); }
+    // How a file's bytes are made, when the source can say (a mounted view's recipe; "" otherwise): two entries with
+    // one recipe are the same bytes, so a commit that knows a recipe's CID does not read the file again.
+    virtual std::string Recipe(const SourceEntry &) { return std::string(); }
 };
 
 // A folder on disk: its files, empty folders and links (never followed), executables marked.

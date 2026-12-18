@@ -20,7 +20,8 @@ class Bases
 {
 public:
     // Scratch: a folder on the SSD for the flat copies (removed with the object). CacheDir: the app's CID cache.
-    Bases(std::string Scratch, std::string CacheDir);
+    // FlatCache (optional): a folder of flat files named by CID, which a base is taken from first, as it is.
+    Bases(std::string Scratch, std::string CacheDir, std::string FlatCache = std::string());
     ~Bases();
     Bases(const Bases &) = delete;
     Bases &operator=(const Bases &) = delete;

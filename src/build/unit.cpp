@@ -255,13 +255,19 @@ bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const unsi
     Member Plain, Z;
     Plain.Name = "add/" + H.Cid + ".zst";      Plain.Path = Work + "/" + H.Cid + ".zst";
     Z.Name = "patch/" + H.Cid + ".zpatch";     Z.Path = Work + "/" + H.Cid + ".zpatch";
-    int Fd = ::open(Plain.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    bool Ok = Fd >= 0 && SeekableTo(TP, TN, Level, T ? T : Threads, Fd, &Plain.Crc, &Plain.Size, Error);
-    if (Fd >= 0) ::close(Fd);
-    Fd = Ok ? ::open(Z.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
-    bool ZOk = Fd >= 0 && BN <= (2ull << 30) && ZPatchTo(TP, TN, BP, BN, Level, Fd, &Z.Crc, &Z.Size, nullptr);
+    // the patch first: when it is under an eighth of the file, the whole file is not compressed as well
+    int Fd = ::open(Z.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const bool ZOk = Fd >= 0 && BN <= (2ull << 30) && ZPatchTo(TP, TN, BP, BN, Level, Fd, &Z.Crc, &Z.Size, nullptr);
     if (Fd >= 0) ::close(Fd);
     ::munmap(BP, BN);
+    bool Ok = true;
+    if (!ZOk || Z.Size * 8 >= TN)
+    {
+        Fd = ::open(Plain.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        Ok = Fd >= 0 && SeekableTo(TP, TN, Level, T ? T : Threads, Fd, &Plain.Crc, &Plain.Size, Error);
+        if (Fd >= 0) ::close(Fd);
+    }
+    else Plain.Size = UINT64_MAX;                                                  // (not made: the patch wins)
     if (!Ok) { std::error_code Ec; fs::remove(Plain.Path, Ec); fs::remove(Z.Path, Ec); return false; }
     std::error_code Ec;
     std::lock_guard<std::mutex> G(Mu);

@@ -27,6 +27,8 @@ struct CommitResult
     uint64_t NewFiles = 0, NewBytes = 0, UnitBytes = 0;   // what the unit had to make, and its size on disk
     uint64_t Listed = 0;           // FILES entries the node lists (all of them, or the diff from its parent)
     uint64_t Patched = 0;          // new files stored as a zpatch over their parent's version
+    uint64_t KnownByRecipe = 0;    // files not read at all: the store knew their source recipe's CID
+    double ListS = 0, HashS = 0, BasesS = 0, StoreS = 0, WriteS = 0;   // where the time went, by phase
     std::string State;             // the node's resolved state (StateId), when there is a store
 };
 
@@ -40,6 +42,8 @@ struct CommitOptions
     std::string Parent;            // a node file of the package this build follows (needs the store)
     std::string CacheDir;          // the app's CID cache (<data root>/CACHE/cids): how a parent's bytes are read back
     unsigned MaxDepth = 8;         // a zpatch over a base this many patches deep is not made: the file is stored whole
+    std::string FlatCache;         // an SSD folder keeping the new files a commit made, flat, by CID: the next build's
+    uint64_t FlatCacheBytes = 16ull << 30;   // bases are read from it, not made again (oldest dropped past this)
     uint64_t MinFree = 0;          // refuse to start when the package's disk would have less free than this after the
                                    // commit's own bytes (the CLI sets 100 GB: the root SSD must never fill again)
 };

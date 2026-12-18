@@ -17,8 +17,11 @@ namespace fs = std::filesystem;
 
 Flat::Flat(const unsigned char *Data, uint64_t Size, int F, bool Owned) : P(Data), N(Size), Fd(F), Mapped(Owned) {}
 
+Flat::Flat(const unsigned char *Data, uint64_t Size, void *MapBase, uint64_t MapLen) : P(Data), N(Size), Base(MapBase), BaseLen(MapLen) {}
+
 Flat::~Flat()
 {
+    if (Base) ::munmap(Base, BaseLen);
     if (Mapped && P && N) ::munmap(const_cast<unsigned char *>(P), N);
     if (Fd >= 0) { ::posix_fadvise(Fd, 0, 0, POSIX_FADV_DONTNEED); ::close(Fd); }   // its pages are not kept around
 }
