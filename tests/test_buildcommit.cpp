@@ -646,6 +646,18 @@ TEST(a_probed_member_named_as_a_side_input_is_stored)
     std::string Err;
     Build::CommitOptions O; O.CacheDir = R + "/cache";
     CHECK(Build::CommitFolder(R + "/b1", R + "/pkg", "One", Store.get(), &Res, &Err, O));
+    const std::string DictCid0 = Build::HashBytes(reinterpret_cast<const unsigned char *>(Dict.data()), Dict.size(), 1).Cid;
+    // a probed member no line names as a side is not made: a node naming it is refused
+    Put(R + "/b3/Pack/ZsDic.pack.zs", Packed);
+    Build::FolderSource S3(R + "/b3");
+    nlohmann::ordered_json N3;
+    N3["LABEL"] = "Three";
+    N3["FILES"] = { { "Pack/ZsDic.pack.zs", { Packed.size(), Build::HashBytes(reinterpret_cast<const unsigned char *>(Packed.data()), Packed.size(), 1).Cid } },
+                    { "zs.zsdic", { Dict.size(), DictCid0 } } };
+    Build::CommitOptions O3 = O; O3.NodeBytes = N3.dump();
+    Build::CommitResult Res3;
+    std::string E3;
+    CHECK(!Build::Commit(S3, R + "/pkg", "Three", Store.get(), &Res3, &E3, O3) && E3.find("which no storage makes") != std::string::npos);
     Put(R + "/b2/Pack/ZsDic.pack.zs", Packed);              // (made already: probed for its dictionary)
     Put(R + "/b2/Model/a.bfres.zs", Zstd(Text, Dict));
     Build::CommitResult Res2;
@@ -678,7 +690,7 @@ TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
     N["LABEL"] = "Game 1.0";
     N["FILES"] = { { "%GameDir%/game.pk3", { Zip.size(), CidOf(Zip) } }, { "%GameDir%/game.cfg", { Cfg.size(), CidOf(Cfg) } } };
     N["WHEN"] = { { "wide", { { "FILES", { { "%GameDir%/game.cfg", { Cfg2.size(), CidOf(Cfg2) } } } } } } };
-    const std::string NodeBytes = N.dump();
+    const std::string NodeBytes = N.dump(1);                // (indented: not what the canonical dump would write)
     Put(R + "/old/Game 1.0.json", NodeBytes);
     std::string OErr;
     auto Src = Build::StoredSource::Open(N, { R + "/old" }, R + "/cache", R + "/scratch", "Game 1.0", &OErr);
@@ -698,6 +710,33 @@ TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
     std::string WhenCfg;
     { std::string CErr; for (const auto &X : CidCache::Folder(R + "/new", R + "/cache2", &CErr, true)) if (X.Cid == CidOf(Cfg2) && X.State == 1) WhenCfg = X.Cid; }
     CHECK(!WhenCfg.empty());
+    // the same files again into another package: every one known by its recipe, nothing read
+    {
+        auto Again = Build::StoredSource::Open(N, { R + "/old" }, R + "/cache", R + "/scratch3", "Game 1.0", nullptr);
+        Build::CommitResult Res3;
+        CHECK(Again && Build::Commit(*Again, R + "/new2", "Game 1.0", Store.get(), &Res3, &Err, O) && Res3.KnownByRecipe == 3);
+    }
+    // a node whose size for a file is not what its storage makes: no bytes
+    {
+        nlohmann::ordered_json N3 = N;
+        N3["FILES"]["%GameDir%/game.cfg"] = { Cfg.size() - 1, CidOf(Cfg) };
+        auto Wrong = Build::StoredSource::Open(N3, { R + "/old" }, R + "/cache", R + "/scratch4", "Game 1.0", nullptr);
+        std::vector<Build::SourceEntry> L3;
+        std::string BE;
+        CHECK(Wrong && Wrong->List(&L3, nullptr));
+        for (const auto &E : L3) if (E.Path == "%GameDir%/game.cfg") CHECK(!Wrong->Bytes(E, &BE) && BE.find("its storage makes") != std::string::npos);
+    }
+    // a given node naming a file no storage makes: refused, nothing written
+    {
+        nlohmann::ordered_json N4 = N;
+        N4["FILES"]["%GameDir%/lost.bin"] = { 5, CidOf("lost!") };
+        auto Src4 = Build::StoredSource::Open(N, { R + "/old" }, R + "/cache", R + "/scratch5", "Game 1.2", nullptr);
+        Build::CommitOptions O4 = O; O4.NodeBytes = N4.dump();
+        Build::CommitResult Res4;
+        std::string E4;
+        CHECK(Src4 && !Build::Commit(*Src4, R + "/new3", "Game 1.2", Store.get(), &Res4, &E4, O4) && E4.find("which no storage makes") != std::string::npos);
+        CHECK(!fs::exists(R + "/new3/Game 1.2.json"));
+    }
     // a node naming a file its storage does not make is refused before anything is written
     nlohmann::ordered_json N2 = N;
     N2["FILES"]["%GameDir%/lost.bin"] = { 5, CidOf("lost!") };
