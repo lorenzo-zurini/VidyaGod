@@ -712,6 +712,7 @@ TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
         Build::CommitResult Rd;
         std::string Ed;
         CHECK(Dot && Build::Commit(*Dot, R + "/newdot", ".Game", Store.get(), &Rd, &Ed, O) && fs::exists(R + "/newdot/.Game.json"));
+        CHECK(fs::exists(R + "/newdot/Game.vgtz") && EngineMakesEveryFile(R + "/newdot/.Game.json", R + "/newdot", R + "/cachedot"));   // (a unit the engine's cache sees)
     }
     CHECK(EngineMakesEveryFile(R + "/new/Game 1.0.json", R + "/new", R + "/cache2"));
     std::string WhenCfg;

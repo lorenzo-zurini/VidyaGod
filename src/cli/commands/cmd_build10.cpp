@@ -483,7 +483,9 @@ VG_COMMANDS
                 if (Resume)
                 {   // a node written as it is was committed whole (the unit is written before the node); a unit with no
                     // node is what a run cut short left, made again
-                    const fs::path Nf = Into / (X.Stem + ".json"), Uf = Into / (X.Stem + ".vgtz");
+                    std::string Us = X.Stem;
+                    while (!Us.empty() && Us.front() == '.') Us.erase(0, 1);   // (the unit's name, as Commit gives it)
+                    const fs::path Nf = Into / (X.Stem + ".json"), Uf = Into / ((Us.empty() ? std::string("unit") : Us) + ".vgtz");
                     std::ifstream In(Nf, std::ios::binary);
                     if (In && std::string(std::istreambuf_iterator<char>(In), {}) == XBytes)
                     {

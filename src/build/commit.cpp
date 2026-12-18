@@ -118,7 +118,11 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     { if (Error) *Error = "a label that cannot name a file: " + Label; return false; }
     std::error_code Ec;
     R.Node = Package + "/" + Label + ".json";
-    const std::string UnitPath = Package + "/" + Label + ".vgtz";
+    // (the unit is joined to the node by CIDs, never by name: a label with a leading dot, ".NET Runtime 10.0.14", names
+    // a unit without it, since the engine's cache, like every listing of a folder, leaves hidden files out)
+    std::string UnitName = Label;
+    while (!UnitName.empty() && UnitName.front() == '.') UnitName.erase(0, 1);
+    const std::string UnitPath = Package + "/" + (UnitName.empty() ? std::string("unit") : UnitName) + ".vgtz";
     if (fs::exists(R.Node, Ec) || fs::exists(UnitPath, Ec)) { if (Error) *Error = Label + ": the package has a node or unit of that name"; return false; }
 
     auto Clock = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
