@@ -345,7 +345,7 @@ VG_COMMANDS
         "names, their bytes made by the old folder's storage through the engine's own recipes (no old storage format is "
         "read as such): every container decoded and proven where a plugin reads it, changed files patched over what the "
         "same address held in the node before, each node's unit beside its file in --into. The node files are copied as "
-        "they are, so every plan is the same by construction. Then the proof: the engine's CID cache, over --into alone, "
+        "they are, so every plan is the same by construction. The proof, right after each node: the engine's CID cache, over --into alone, "
         "makes and hashes every file every node names. A progress line per node goes to the log.",
         { AsPath(Pos("package", "the package folder to repack")), AsPath(Opt("into", "the new package folder (must not exist yet, or be empty)", Type::String, true)),
           Opt("level", "zstd level for new bytes (default 3)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int),
@@ -371,24 +371,31 @@ VG_COMMANDS
             fs::create_directories(Into, Ec);
             // the nodes: every gen 10 node file (a name may begin with a dot: ".NET Runtime 10.0.14.json"; a tool's own
             // JSON beside them, .decoders.json, is no gen 10 node and is left out by that test alone)
-            struct N { std::string File, Stem, Bytes, Cid; json J; std::set<std::string> Takes; };
+            // (only names and CIDs are kept: a node is read and parsed again when its turn comes, never held, since a
+            // package of a thousand big nodes would hold gigabytes of parsed JSON)
+            struct N { std::string File, Stem, Cid; std::set<std::string> Takes; };
             std::vector<N> Ns;
             uint64_t OldBytes = 0;
             std::vector<fs::path> Files;
             for (const auto &X : fs::directory_iterator(Old, Ec)) Files.push_back(X.path());
             std::sort(Files.begin(), Files.end());
+            auto ReadNode = [&](const std::string &F, std::string *Bytes, json *J) {
+                std::ifstream In(Old / F, std::ios::binary);
+                Bytes->assign(std::istreambuf_iterator<char>(In), {});
+                *J = json::parse(*Bytes, nullptr, false);
+                return !J->is_discarded() && Node10::Is(*J);
+            };
             for (const fs::path &P : Files)
             {
                 const std::string F = P.filename().string();
                 if (F.empty() || !fs::is_regular_file(P, Ec) || F.rfind(".vgbuild-", 0) == 0) continue;
                 if (P.extension() != ".json") { OldBytes += fs::file_size(P, Ec); continue; }
-                std::ifstream In(P, std::ios::binary);
+                std::string Bytes;
+                json J;
+                if (!ReadNode(F, &Bytes, &J)) continue;
                 N X; X.File = F; X.Stem = P.stem().string();
-                X.Bytes.assign(std::istreambuf_iterator<char>(In), {});
-                X.J = json::parse(X.Bytes, nullptr, false);
-                if (X.J.is_discarded() || !Node10::Is(X.J)) continue;
                 size_t At = 0;
-                X.Cid = Cid::OfContent([&](char *B, size_t K) { const size_t Y = std::min(K, X.Bytes.size() - At); std::memcpy(B, X.Bytes.data() + At, Y); At += Y; return Y; });
+                X.Cid = Cid::OfContent([&](char *B, size_t K) { const size_t Y = std::min(K, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, Y); At += Y; return Y; });
                 Ns.push_back(std::move(X));
             }
             if (Ns.empty()) throw Command::BadArgs(Old.string() + ": no gen 10 node");
@@ -397,12 +404,15 @@ VG_COMMANDS
             for (size_t I = 0; I < Ns.size(); ++I) ByCid[Ns[I].Cid] = I;
             for (N &X : Ns)
             {
-                std::function<void(const json &)> Walk = [&](const json &J) {
-                    if (J.is_array()) { for (const auto &V : J) Walk(V); return; }
-                    if (!J.is_object()) return;
-                    for (auto It = J.begin(); It != J.end(); ++It) { if (ByCid.count(It.key()) && It.key() != X.Cid) X.Takes.insert(It.key()); Walk(It.value()); }
+                std::string Bytes;
+                json J;
+                if (!ReadNode(X.File, &Bytes, &J)) continue;
+                std::function<void(const json &)> Walk = [&](const json &V) {
+                    if (V.is_array()) { for (const auto &E : V) Walk(E); return; }
+                    if (!V.is_object()) return;
+                    for (auto It = V.begin(); It != V.end(); ++It) { if (ByCid.count(It.key()) && It.key() != X.Cid) X.Takes.insert(It.key()); Walk(It.value()); }
                 };
-                Walk(X.J);
+                Walk(J);
             }
             // in order: a node after what it takes, then by name
             std::vector<size_t> Order;
@@ -432,30 +442,52 @@ VG_COMMANDS
             json Rows = json::array();
             uint64_t Bytes = 0, Units = 0, Decoded = 0, Opened = 0, Members = 0, Refused = 0, SideMissing = 0, Undecoded = 0, Patched = 0;
             std::vector<std::string> RefusedEx, UndecodedEx;
-            std::set<std::string> Named;
+            // the proof, node by node, right after each is made: the engine's cache over the new folder alone makes and
+            // hashes every file the node names (what nothing there makes, or makes wrong, is missing). Nothing is
+            // gathered across nodes: a repack's memory is one node's, whatever the package's size.
+            const bool Prove = !Command::Bool(A, "no-proof", false);
+            uint64_t Named = 0, Proven = 0;
+            double ProofS = 0;
+            std::vector<std::string> NotMade;
+            std::string ProofErr;
+            auto ProveNode = [&](const json &J) {
+                std::set<std::string> Need;
+                std::function<void(const json &)> Walk = [&](const json &V) {
+                    if (V.is_array()) { for (const auto &E : V) Walk(E); return; }
+                    if (!V.is_object()) return;
+                    for (auto It = V.begin(); It != V.end(); ++It)
+                    {
+                        if (It.key() == "FILES" && It.value().is_object())
+                        { for (const auto &[P, E] : It.value().items()) if (E.is_array() && E.size() >= 2 && E[1].is_string()) Need.insert(E[1].get<std::string>()); }
+                        else Walk(It.value());
+                    }
+                };
+                Walk(J);
+                Named += Need.size();
+                if (!Prove || Need.empty()) { Proven += Prove ? Need.size() : 0; return; }
+                const double T2 = Now();
+                std::set<std::string> Missing;
+                CidCache::Recipes({ Into }, Need, O.CacheDir, Missing, false);
+                Proven += Need.size() - Missing.size();
+                for (const std::string &C : Missing) if (NotMade.size() < 10) NotMade.push_back(C);
+                ProofS += Now() - T2;
+            };
             size_t Resumed = 0;
             for (size_t K = 0; K < Order.size(); ++K)
             {
                 const N &X = Ns[Order[K]];
                 const double T1 = Now();
+                std::string XBytes;
+                json XJ;
+                if (!ReadNode(X.File, &XBytes, &XJ)) throw std::runtime_error(X.File + ": no longer reads as a gen 10 node");
                 if (Resume)
                 {   // a node written as it is was committed whole (the unit is written before the node); a unit with no
                     // node is what a run cut short left, made again
                     const fs::path Nf = Into / (X.Stem + ".json"), Uf = Into / (X.Stem + ".vgtz");
                     std::ifstream In(Nf, std::ios::binary);
-                    if (In && std::string(std::istreambuf_iterator<char>(In), {}) == X.Bytes)
+                    if (In && std::string(std::istreambuf_iterator<char>(In), {}) == XBytes)
                     {
-                        std::function<void(const json &)> Walk = [&](const json &J) {
-                            if (J.is_array()) { for (const auto &V : J) Walk(V); return; }
-                            if (!J.is_object()) return;
-                            for (auto It = J.begin(); It != J.end(); ++It)
-                            {
-                                if (It.key() == "FILES" && It.value().is_object())
-                                { for (const auto &[P, V] : It.value().items()) if (V.is_array() && V.size() >= 2 && V[1].is_string()) Named.insert(V[1].get<std::string>()); }
-                                else Walk(It.value());
-                            }
-                        };
-                        Walk(X.J);
+                        ProveNode(XJ);
                         ++Resumed;
                         continue;
                     }
@@ -468,15 +500,16 @@ VG_COMMANDS
                     std::stringstream Fs(Command::Str(A, "from"));
                     for (std::string F; std::getline(Fs, F, ':');) if (!F.empty()) From.push_back(F);
                 }
-                auto Src = Build::StoredSource::Open(X.J, From, O.CacheDir, Scratch, X.Stem, &Err);
+                auto Src = Build::StoredSource::Open(XJ, From, O.CacheDir, Scratch, X.Stem, &Err);
                 if (!Src) throw std::runtime_error(Err);
-                for (const std::string &C : Src->Cids()) Named.insert(C);
-                O.NodeBytes = X.Bytes;
+                O.NodeBytes = XBytes;
                 Build::CommitResult R;
                 const bool Ok = Build::Commit(*Src, Into.string(), X.Stem, Store.get(), &R, &Err, O);
                 Src.reset();
                 if (!Ok) throw std::runtime_error(X.Stem + ": " + Err);
                 const double S = Now() - T1;
+                const uint64_t NotBefore = Named - Proven;
+                ProveNode(XJ);
                 Bytes += R.Bytes; Units += R.UnitBytes; Decoded += R.Decoded; Opened += R.Opened; Members += R.Members;
                 Refused += R.Refused; SideMissing += R.SideMissing; Undecoded += R.Undecoded; Patched += R.Patched;
                 for (const auto &E : R.RefusedExamples) if (RefusedEx.size() < 10) RefusedEx.push_back(E);
@@ -486,22 +519,19 @@ VG_COMMANDS
                                  {"opened", R.Opened}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing},
                                  {"undecoded", R.Undecoded},
                                  {"phases", { {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"write", R.WriteS} }} });
+                {   // (progress on stderr, with the memory the process holds: a repack must stay small)
+                    long Rss = 0;
+                    { std::ifstream St("/proc/self/statm"); long Vm = 0; St >> Vm >> Rss; }
+                    std::fprintf(stderr, "repack %zu/%zu %s: %.1f s, %llu files, unit %llu MB, %s, memory %ld MB\n", K + 1, Order.size(), X.Stem.c_str(), S,
+                                 static_cast<unsigned long long>(R.Files), static_cast<unsigned long long>(R.UnitBytes >> 20),
+                                 !Prove ? "not proven" : Named - Proven == NotBefore ? "proven" : "NOT PROVEN", Rss * (::sysconf(_SC_PAGESIZE) / 1024) / 1024);
+                }
                 LogOut("build10 repack", std::to_string(K + 1) + "/" + std::to_string(Order.size()) + " " + X.Stem + ": " + std::to_string(static_cast<int>(S)) +
                        " s, " + std::to_string(R.Bytes >> 20) + " MB, unit " + std::to_string(R.UnitBytes >> 20) + " MB, " + std::to_string(R.Decoded) + " decoded");
             }
             const double Built = Now() - T0;
-            // the proof: the engine, over the new folder alone, makes and hashes every file the nodes name
             json Proof;
-            if (!Command::Bool(A, "no-proof", false))
-            {
-                std::string PErr;
-                std::map<std::string, int> State;
-                for (const auto &P : CidCache::Folder(Into, O.CacheDir, &PErr, true)) State[P.Cid] = std::max(State[P.Cid], P.State);
-                std::vector<std::string> Not;
-                for (const std::string &C : Named) if (!(State.count(C) && State[C] == 1)) Not.push_back(C);
-                Proof = { {"named", Named.size()}, {"made_and_checked", Named.size() - Not.size()}, {"not", json(std::vector<std::string>(Not.begin(), Not.begin() + std::min<size_t>(Not.size(), 10)))},
-                          {"error", PErr.empty() ? json() : json(PErr)}, {"seconds", Now() - T0 - Built} };
-            }
+            if (Prove) Proof = { {"named", Named}, {"made_and_checked", Proven}, {"not", NotMade}, {"error", ProofErr.empty() ? json() : json(ProofErr)}, {"seconds", ProofS} };
             return json{ {"package", Old.string()}, {"into", Into.string()}, {"nodes", Ns.size()}, {"resumed", Resumed}, {"seconds", Now() - T0}, {"build_seconds", Built},
                          {"bytes", Bytes}, {"old_storage_bytes", OldBytes}, {"unit_bytes", Units}, {"decoded", Decoded}, {"opened", Opened},
                          {"members", Members}, {"patched", Patched}, {"refused", Refused}, {"side_missing", SideMissing}, {"undecoded", Undecoded},
