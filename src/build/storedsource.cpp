@@ -68,9 +68,18 @@ std::unique_ptr<StoredSource> StoredSource::Open(const json &Node, const std::ve
     std::set<std::string> Need;
     for (const auto &[A, C] : X->CidOf) Need.insert(C);
     if (Need.empty()) return X;
+    // the first folder first (its own storage); what it does not make is looked for in all of them (an older copy of
+    // the package, its original files), so a folder that is not needed is never indexed
     std::set<std::string> Missing;
-    std::vector<fs::path> Fo(Folders.begin(), Folders.end());
-    const nlohmann::json R = CidCache::Recipes(Fo, Need, CacheDir, Missing, true);
+    nlohmann::json R = CidCache::Recipes({ fs::path(Folders.empty() ? std::string() : Folders.front()) }, Need, CacheDir, Missing, true);
+    if (!Missing.empty() && Folders.size() > 1)
+    {
+        std::vector<fs::path> Fo(Folders.begin(), Folders.end());
+        std::set<std::string> Still;
+        const nlohmann::json More = CidCache::Recipes(Fo, Missing, CacheDir, Still, true);
+        for (auto It = More.begin(); It != More.end(); ++It) if (!R.contains(It.key())) R[It.key()] = It.value();
+        Missing = std::move(Still);
+    }
     if (!Missing.empty())
     {
         std::string Where;

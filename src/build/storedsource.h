@@ -26,7 +26,8 @@ namespace Build
 class StoredSource : public Source
 {
 public:
-    // Node: the node's JSON. Folders: the package folders whose storage makes its files. CacheDir: the app's CID cache.
+    // Node: the node's JSON. Folders: the folders whose storage makes its files, the package's own first (the others are
+    // read only for what it does not make). CacheDir: the app's CID cache.
     // Scratch: an SSD folder (made; removed with the object). Null (*Error) when a file the node names is made by nothing
     // there, or the node names none.
     static std::unique_ptr<StoredSource> Open(const nlohmann::ordered_json &Node, const std::vector<std::string> &Folders,

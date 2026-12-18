@@ -30,6 +30,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <sstream>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -347,6 +348,7 @@ VG_COMMANDS
           Opt("threads", "at most this many threads (default: the machine's, up to 16)", Type::Int),
           AsPath(Opt("store", "a content store other than the app's (<data root>/CACHE/store)")),
           AsPath(Opt("flat-cache", "a flat cache other than the app's (<data root>/CACHE/flat)")),
+          AsPath(Opt("from", "another folder whose storage may make the files the package's own does not (its original files; several between ':', as in PATH)")),
           Flag("no-proof", "skip the engine's check of the new folder") },
         { "build10 repack ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/repack/[777]\\ Quake" },
         { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
@@ -426,7 +428,13 @@ VG_COMMANDS
                 const N &X = Ns[Order[K]];
                 const double T1 = Now();
                 const std::string Scratch = Into.string() + "/.vgbuild-repack-" + std::to_string(::getpid());
-                auto Src = Build::StoredSource::Open(X.J, { Old.string() }, O.CacheDir, Scratch, X.Stem, &Err);
+                std::vector<std::string> From{ Old.string() };
+                if (A.contains("from"))
+                {
+                    std::stringstream Fs(Command::Str(A, "from"));
+                    for (std::string F; std::getline(Fs, F, ':');) if (!F.empty()) From.push_back(F);
+                }
+                auto Src = Build::StoredSource::Open(X.J, From, O.CacheDir, Scratch, X.Stem, &Err);
                 if (!Src) throw std::runtime_error(Err);
                 for (const std::string &C : Src->Cids()) Named.insert(C);
                 O.NodeBytes = X.Bytes;
