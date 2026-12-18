@@ -200,6 +200,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         bool Coded = false, InOpen = false;   // made by a coded line / by an open line's container
         bool Provider = false;                // holds side inputs (decoders.json side_providers), or is inside one
         bool Probe = false;                   // inside a provider the package made already: looked at, no line written
+        std::string MadeBy;                   // a member that is a range of its coded container: the pieces over it
     };
     std::deque<Item> Items;
     for (Entry &X : E)
@@ -348,6 +349,33 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             for (const plugins::Member &M : Dd.Members)
             {
                 if (M.kind != VG_FILE) continue;
+                if (M.where == VG_IN_CONTAINER)
+                {   // a range of the container as it is (a zip's stored member): its bytes are in the content's in-between
+                    // bytes already, so a pieces line over the container's own CID makes it, nothing stored twice
+                    Item Mi = Member(M.path);
+                    std::string By;
+                    uint64_t Len = 0;
+                    for (const vg_extent &X : M.extents)
+                    {
+                        if (X.at + X.n > It.H.Size) { Bad = true; break; }
+                        if (!X.n) continue;
+                        By += (By.empty() ? "" : ", ") + It.H.Cid + " " + std::to_string(X.at) + ".." + std::to_string(X.at + X.n);
+                        Len += X.n;
+                    }
+                    if (Bad) break;
+                    if (M.extents.size() == 1) Mi.Bytes = std::make_shared<Flat>(B->P + M.extents[0].at, M.extents[0].n, -1, false);
+                    else
+                    {
+                        auto Buf = std::make_shared<std::string>();
+                        Buf->reserve(static_cast<size_t>(Len));
+                        for (const vg_extent &X : M.extents) Buf->append(reinterpret_cast<const char *>(B->P + X.at), static_cast<size_t>(X.n));
+                        Mi.Bytes = std::shared_ptr<Flat>(new Flat(reinterpret_cast<const unsigned char *>(Buf->data()), Buf->size(), -1, false), [Buf](Flat *F) { delete F; });
+                    }
+                    Mi.H = HashBytes(Mi.Bytes->P, Mi.Bytes->N, 1, Mi.Bytes->N >= (64u << 10) && Store && !Probe ? &Mi.Fp : nullptr);
+                    if (Len) Mi.MadeBy = std::move(By);
+                    Ms.push_back(std::move(Mi));
+                    continue;
+                }
                 if (M.where != VG_IN_CONTENT) { Bad = true; break; }
                 Item Mi = Member(M.path);
                 uint64_t Off = 0;
@@ -371,7 +399,13 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 Ms.push_back(std::move(Mi));
             }
             if (Bad) { if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + C.Enc + " lists a member outside its content"); continue; }
-            if (Probe) { Oc.K = Way::Probed; Oc.Content = Dd.Content; Oc.Ms = std::move(Ms); return Oc; }   // (looked at; made already)
+            {   // (a range member with the same bytes as a member of the content is made by that one's line: a range line
+                // would make a CID the content is assembled from, out of the container made from that content)
+                std::unordered_set<std::string> InContent;
+                for (const Run &X : Runs) InContent.insert(Ms[X.Member].H.Cid);
+                for (Item &Mi : Ms) if (!Mi.MadeBy.empty() && InContent.count(Mi.H.Cid)) Mi.MadeBy.clear();
+            }
+            if (Probe) { Oc.K = Way::Probed; Oc.Content = Dd.Content; Oc.Bytes = B; Oc.Ms = std::move(Ms); return Oc; }   // (looked at; made already)
             // the content: its members' runs in order, the bytes between them as one add
             std::sort(Runs.begin(), Runs.end(), [](const Run &A, const Run &X) { return A.At < X.At; });
             std::string Pieces, Gap;
@@ -379,18 +413,20 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             uint64_t At = 0;
             auto Sep = [&] { if (NPieces++) Pieces += ", "; };
             for (const Run &X : Runs)
-            {
-                if (X.At < At) { Bad = true; break; }                              // (overlapping runs: kept whole)
-                if (X.At > At) { Sep(); Pieces += "new " + std::to_string(X.At - At); Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(X.At - At)); }
-                if (X.N) { Sep(); Pieces += Ms[X.Member].H.Cid + " " + std::to_string(X.MemberAt) + ".." + std::to_string(X.MemberAt + X.N); }
-                At = X.At + X.N;
+            {   // (members sharing bytes, a cabinet's duplicates: a run covered already adds only the part that is not)
+                uint64_t S0 = X.At, Mo = X.MemberAt, N0 = X.N;
+                if (S0 + N0 <= At) continue;
+                if (S0 < At) { Mo += At - S0; N0 -= At - S0; S0 = At; }
+                if (S0 > At) { Sep(); Pieces += "new " + std::to_string(S0 - At); Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(S0 - At)); }
+                if (N0) { Sep(); Pieces += Ms[X.Member].H.Cid + " " + std::to_string(Mo) + ".." + std::to_string(Mo + N0); }
+                At = S0 + N0;
             }
-            if (Bad) { Oc.Refusals.push_back(It.Addr + ": " + C.Enc + " lists overlapping members"); continue; }
             if (At < Dd.Content->N) { Sep(); Pieces += "new " + std::to_string(Dd.Content->N - At); Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(Dd.Content->N - At)); }
             Oc.Ch = HashBytes(Dd.Content->P, Dd.Content->N, 1);
             // (a content that is one of its members, a stream's: that member's own line makes it, no pieces line over itself)
             Oc.OneMember = std::any_of(Ms.begin(), Ms.end(), [&](const Item &Mi) { return Mi.H.Cid == Oc.Ch.Cid; });
             Oc.K = Way::Coded; Oc.Content = Dd.Content; Oc.Record = Dd.Record; Oc.Ms = std::move(Ms);
+            if (std::any_of(Oc.Ms.begin(), Oc.Ms.end(), [](const Item &Mi) { return !Mi.MadeBy.empty(); })) Oc.Bytes = B;   // (their windows)
             Oc.Pieces = Pieces.empty() ? std::string("new 0") : std::move(Pieces); Oc.Gap = std::move(Gap);
             return Oc;
         }
@@ -415,7 +451,8 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             return true;
         case Way::Probed:
             ++R.Probed;
-            Held.push_back(Oc.Content ? Oc.Content : Oc.Bytes);
+            if (Oc.Content) Held.push_back(Oc.Content);
+            if (Oc.Bytes) Held.push_back(Oc.Bytes);
             Members();
             return true;
         case Way::Coded:
@@ -431,9 +468,17 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                  !U.AddPieces(Items[K].Addr + "#" + Oc.Enc, Oc.Ch.Size, Oc.Ch.Cid, reinterpret_cast<const unsigned char *>(Oc.Gap.data()), Oc.Gap.size(), Oc.Pieces, &LErr)))
             { if (Error) *Error = LErr; return false; }
             for (const std::string &X : Oc.Sides) SideUsed.insert(X);
+            for (Item &Mi : Oc.Ms)                                        // members that are ranges of the container
+                if (!Mi.MadeBy.empty())
+                {
+                    if (!MadeHere(Mi.H.Cid) && !U.Makes(Mi.H.Cid) &&
+                        !U.AddPieces(Mi.Addr, Mi.H.Size, Mi.H.Cid, nullptr, 0, Mi.MadeBy, &LErr)) { if (Error) *Error = LErr; return false; }
+                    Mi.Coded = true;
+                }
             Items[K].Coded = true;
             ++R.Decoded; R.Members += Oc.Ms.size();
             Held.push_back(Oc.Content);
+            if (Oc.Bytes) Held.push_back(Oc.Bytes);
             CodedCids.push_back(Items[K].H.Cid); CodedCids.push_back(Oc.Ch.Cid);
             Members();
             return true;

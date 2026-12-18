@@ -24,6 +24,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -749,5 +750,56 @@ TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
     std::string E2;
     auto Lost = Build::StoredSource::Open(N2, { R + "/old" }, R + "/cache", R + "/scratch2", "Game 1.1", &E2);
     CHECK(Lost == nullptr && E2.find("lost.bin") != std::string::npos);
+    fs::remove_all(R);
+}
+
+namespace {
+// A zip with each member stored or deflated as asked (a jar: images and some classes stored, the rest deflated)
+void MakeMixedZip(const std::string &Path, const std::vector<std::tuple<std::string, std::string, bool>> &Files)
+{
+    int Err = 0;
+    zip_t *Z = zip_open(Path.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &Err);
+    if (!Z) return;
+    for (const auto &[N, B, Stored] : Files)
+    {
+        zip_source_t *S = zip_source_buffer(Z, B.data(), B.size(), 0);
+        const zip_int64_t I = zip_file_add(Z, N.c_str(), S, ZIP_FL_OVERWRITE);
+        zip_set_file_compression(Z, static_cast<zip_uint64_t>(I), Stored ? ZIP_CM_STORE : ZIP_CM_DEFLATE, 9);
+    }
+    zip_close(Z);
+}
+}
+
+// Teeth: a zip with stored members kept whole (its stored members are ranges of the archive, not of its content); a
+// stored member stored twice (in the content's in-between bytes and again as a file); a stored member with the same
+// bytes as a deflated one made by a range line the content is assembled from (a ring the engine cannot follow).
+TEST(a_zip_with_stored_members_is_decoded_and_they_are_ranges_of_it)
+{
+    const std::string R = Root("stored");
+    const std::string Png = Noise(20000, 61), Cls = std::string(9000, 'c') + Noise(3000, 62), Dup = std::string(8000, 'd') + Noise(2000, 63);
+    fs::create_directories(R + "/src");
+    std::vector<std::tuple<std::string, std::string, bool>> Files = {
+        { "META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n", false }, { "art/logo.png", Png, true }, { "a/B.class", Cls, false },
+        { "x/dup.bin", Dup, true }, { "y/dup.bin", Dup, false } };
+    MakeMixedZip(R + "/src/lib.jar", Files);
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Jar", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty() && Res.Decoded == 1 && Res.Refused == 0 && Res.Members == Files.size());
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    auto CidOf = [](const std::string &X) { return Build::HashBytes(reinterpret_cast<const unsigned char *>(X.data()), X.size(), 1).Cid; };
+    const std::string Jar = Read(R + "/src/lib.jar");
+    // the stored image: a range of the jar, no bytes of its own
+    CHECK(Tree.find("\npieces\tlib.jar#ZIP:art/logo.png\t" + std::to_string(Png.size()) + "\t" + CidOf(Png) + "\t-\t" + CidOf(Jar) + " ") != std::string::npos);
+    CHECK(Tree.find("\nnew\tlib.jar#ZIP:art/logo.png\t") == std::string::npos);
+    // the duplicate: stored once as a file (its deflated copy's), no range line
+    CHECK(Tree.find("\tlib.jar#ZIP:x/dup.bin\t") == std::string::npos || Tree.find("\npieces\tlib.jar#ZIP:x/dup.bin\t") == std::string::npos);
+    CHECK(Tree.find("\nnew\tlib.jar#ZIP:y/dup.bin\t") != std::string::npos || Tree.find("\nnew\tlib.jar#ZIP:x/dup.bin\t") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    { std::string CErr; std::map<std::string, int> St; for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) St[X.Cid] = std::max(St[X.Cid], X.State);
+      CHECK(St[CidOf(Png)] == 1 && St[CidOf(Dup)] == 1 && St[CidOf(Cls)] == 1); }
     fs::remove_all(R);
 }
