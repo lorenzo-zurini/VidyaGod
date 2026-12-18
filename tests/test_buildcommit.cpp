@@ -8,6 +8,7 @@
 #include "commit.h"
 #include "node10.h"
 #include "store.h"
+#include "source.h"
 #include "unit.h"
 
 #include <nlohmann/json.hpp>
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <filesystem>
 #include <fstream>
@@ -180,5 +182,57 @@ TEST(commit_folder_refuses_a_label_that_cannot_be_a_file)
     std::string Err;
     for (const char *L : { "", "a/b", ".hidden", "x:y" }) CHECK(!Build::CommitFolder(F, R + "/pkg", L, nullptr, nullptr, &Err));
     CHECK(!fs::exists(R + "/pkg") || fs::is_empty(R + "/pkg"));
+    fs::remove_all(R);
+}
+
+namespace {
+// A source from memory, carrying facts: what an adapter (a mounted view, an archive) gives a commit.
+struct MemSource : Build::Source
+{
+    std::map<std::string, std::string> Files;
+    nlohmann::ordered_json F;
+    std::string Name() const override { return "memory"; }
+    bool List(std::vector<Build::SourceEntry> *Out, std::string *) override
+    {
+        for (const auto &[P, B] : Files) { Build::SourceEntry E; E.Path = P; E.Size = B.size(); Out->push_back(E); }
+        return true;
+    }
+    std::unique_ptr<Build::Flat> Bytes(const Build::SourceEntry &E, std::string *) override
+    {
+        const std::string &B = Files.at(E.Path);
+        return std::make_unique<Build::Flat>(reinterpret_cast<const unsigned char *>(B.data()), B.size(), -1, false);
+    }
+    nlohmann::ordered_json Facts() const override { return F; }
+};
+}
+
+// Teeth: a commit that only works from a folder, drops a source's facts, or puts them out of the format's field order
+// (the node would not be well-formed gen 10, or not canonical), fails here; so does a floor on free space ignored.
+TEST(a_commit_takes_any_source_and_its_facts)
+{
+    const std::string R = Root("source");
+    MemSource S;
+    S.Files["game.exe"] = std::string(300000, 'e');
+    S.Files["data/a.txt"] = "a\n";
+    S.F = { { "EXEC", { { "Play", { { "PATH", "%GameDir%/game.exe" } } } } }, { "REG", { { "32", { { "HKEY_CURRENT_USER\\Software\\X", { { "Lang", "en" } } } } } } },
+            { "VARIANT", "Steam" } };
+    Build::CommitResult Res;
+    std::string Err;
+    CHECK(Build::Commit(S, R + "/pkg", "From memory", nullptr, &Res, &Err));
+    CHECK(Err.empty());
+    const std::string Bytes = Read(Res.Node);
+    const auto Node = nlohmann::ordered_json::parse(Bytes);
+    CHECK(Node10::Check(Node).empty());
+    CHECK(Node10::Canonical(Node) == Bytes);
+    std::vector<std::string> Keys;
+    for (auto It = Node.begin(); It != Node.end(); ++It) Keys.push_back(It.key());
+    CHECK((Keys == std::vector<std::string>{ "LABEL", "VARIANT", "FILES", "REG", "EXEC" }));
+    const std::string &Exe = S.Files["game.exe"];
+    size_t At = 0;
+    CHECK(Node["FILES"]["game.exe"][1] == Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, Exe.size() - At); std::memcpy(B, Exe.data() + At, K); At += K; return K; }));
+    Build::CommitOptions O;
+    O.MinFree = uint64_t(1) << 62;                                            // more than any disk has
+    CHECK(!Build::Commit(S, R + "/pkg2", "Too big", nullptr, &Res, &Err, O));
+    CHECK(Err.find("not enough room") != std::string::npos);
     fs::remove_all(R);
 }

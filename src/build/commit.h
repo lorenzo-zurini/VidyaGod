@@ -17,6 +17,7 @@ namespace Build
 {
 
 class Table;
+class Source;
 
 struct CommitResult
 {
@@ -39,6 +40,8 @@ struct CommitOptions
     std::string Parent;            // a node file of the package this build follows (needs the store)
     std::string CacheDir;          // the app's CID cache (<data root>/CACHE/cids): how a parent's bytes are read back
     unsigned MaxDepth = 8;         // a zpatch over a base this many patches deep is not made: the file is stored whole
+    uint64_t MinFree = 0;          // refuse to start when the package's disk would have less free than this after the
+                                   // commit's own bytes (the CLI sets 100 GB: the root SSD must never fill again)
 };
 
 // Folder's files as the node Label in the package folder Package: <Label>.json and <Label>.vgtz. Store (may be
@@ -49,6 +52,11 @@ struct CommitOptions
 // (with *Error) and nothing written when anything fails.
 bool CommitFolder(const std::string &Folder, const std::string &Package, const std::string &Label, Table *Store,
                   CommitResult *Out, std::string *Error = nullptr, const CommitOptions &O = CommitOptions());
+
+// The same commit from any source (spec 29, section 16): a folder, an archive, a mounted view of an old package. The
+// node gets the source's facts after its FILES; everything else is as CommitFolder.
+bool Commit(Source &Src, const std::string &Package, const std::string &Label, Table *Store,
+            CommitResult *Out, std::string *Error = nullptr, const CommitOptions &O = CommitOptions());
 
 } // namespace Build
 

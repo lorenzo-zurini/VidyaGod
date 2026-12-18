@@ -32,15 +32,15 @@ public:
     UnitWriter(const UnitWriter &) = delete;
     UnitWriter &operator=(const UnitWriter &) = delete;
 
-    // A `new` line: the file at Source (already hashed as H) is made from its own bytes, at Address. A CID the unit
-    // already makes is not made twice (the first address given stays). False (with *Error) when the bytes cannot be
-    // read. Thread-safe: many files may be added at once, each compressed by Threads threads (0: the writer's).
-    bool AddNew(const std::string &Address, const Hashed &H, const std::string &Source, std::string *Error = nullptr, unsigned Threads = 0);
+    // A `new` line: the file whose H.Size bytes are at P (already hashed as H) is made from its own bytes, at Address.
+    // A CID the unit already makes is not made twice (the first address given stays). Thread-safe: many files may be
+    // added at once, each compressed by Threads threads (0: the writer's).
+    bool AddNew(const std::string &Address, const Hashed &H, const unsigned char *P, std::string *Error = nullptr, unsigned Threads = 0);
 
     // The smaller of a `new` line and a `zpatch` line over BaseCid (its bytes flat in BaseFile: one zstd frame with the
     // base as its prefix, what `zstd --patch-from` writes and VidyaGodFS reads): both are made, the bigger dropped.
     // *Patched: whether the zpatch won. Thread-safe like AddNew; the zpatch frame runs on one thread.
-    bool AddBest(const std::string &Address, const Hashed &H, const std::string &Source, const std::string &BaseCid,
+    bool AddBest(const std::string &Address, const Hashed &H, const unsigned char *P, const std::string &BaseCid,
                  const std::string &BaseFile, bool *Patched, std::string *Error = nullptr, unsigned Threads = 0);
 
     // How many lines, and how many bytes of members, so far.

@@ -54,6 +54,10 @@ private:
 // eight kept (SampleFingerprints), in file order: what the match index finds a moved or renamed file's base by.
 Hashed HashFile(const std::string &Path, unsigned Threads = 0, std::string *Error = nullptr, std::vector<uint64_t> *Fingerprints = nullptr);
 
+// Bytes already in memory (a source's Flat), hashed as HashFile hashes a file. DropMappedPages: the bytes are a file's
+// mapping, whose pages are dropped behind each batch (never for anything else: it would zero anonymous memory).
+Hashed HashBytes(const unsigned char *P, uint64_t N, unsigned Threads = 0, std::vector<uint64_t> *Fingerprints = nullptr, bool DropMappedPages = false);
+
 // The sampled chunk fingerprints of N bytes at P (one piece or less: chunks restart at every piece), appended to Out.
 void SampleFingerprints(const unsigned char *P, size_t N, std::vector<uint64_t> &Out);
 

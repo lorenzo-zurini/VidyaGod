@@ -170,7 +170,7 @@ uint64_t UnitWriter::MemberBytes() const
     return N;
 }
 
-bool UnitWriter::AddNew(const std::string &Address, const Hashed &H, const std::string &Source, std::string *Error, unsigned T)
+bool UnitWriter::AddNew(const std::string &Address, const Hashed &H, const unsigned char *P, std::string *Error, unsigned T)
 {
     if (Address.empty() || Address.size() > 4096 || Address.find_first_of(std::string("\t\n\r\0", 4)) != std::string::npos)
     { if (Error) *Error = "an address the table cannot hold: " + Address.substr(0, 200); return false; }
@@ -180,20 +180,12 @@ bool UnitWriter::AddNew(const std::string &Address, const Hashed &H, const std::
     }
     std::string Text = "new\t" + Address + "\t" + std::to_string(H.Size) + "\t" + H.Cid + "\t";
     if (H.Size == 0) { std::lock_guard<std::mutex> G(Mu); Table.push_back({ Address, Text + "-\n" }); return true; }
-
-    const int In = ::open(Source.c_str(), O_RDONLY | O_CLOEXEC);
-    if (In < 0) { if (Error) *Error = Source + ": " + std::strerror(errno); return false; }
-    void *Map = ::mmap(nullptr, H.Size, PROT_READ, MAP_PRIVATE, In, 0);
-    ::close(In);
-    if (Map == MAP_FAILED) { if (Error) *Error = Source + ": " + std::strerror(errno); return false; }
-    ::madvise(Map, H.Size, MADV_SEQUENTIAL);
     Member M;
     M.Name = "add/" + H.Cid + ".zst";
     M.Path = Work + "/" + H.Cid + ".zst";
     const int Out = ::open(M.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    bool Ok = Out >= 0 && SeekableTo(static_cast<const unsigned char *>(Map), H.Size, Level, T ? T : Threads, Out, &M.Crc, &M.Size, Error);
+    const bool Ok = Out >= 0 && SeekableTo(P, H.Size, Level, T ? T : Threads, Out, &M.Crc, &M.Size, Error);
     if (Out >= 0) ::close(Out);
-    ::munmap(Map, H.Size);
     if (!Ok) { if (Error && Error->empty()) *Error = M.Path + ": cannot be written"; return false; }
     std::lock_guard<std::mutex> G(Mu);
     Members.push_back(M);
@@ -237,7 +229,7 @@ bool ZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, uint64
 
 } // namespace
 
-bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const std::string &Source, const std::string &BaseCid,
+bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const unsigned char *TP, const std::string &BaseCid,
                          const std::string &BaseFile, bool *Patched, std::string *Error, unsigned T)
 {
     *Patched = false;
@@ -256,16 +248,10 @@ bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const std:
         ::close(Fd);
         return M == MAP_FAILED ? nullptr : static_cast<unsigned char *>(M);
     };
-    uint64_t TN = 0, BN = 0;
-    unsigned char *TP = Map(Source, &TN), *BP = Map(BaseFile, &BN);
-    if (!TP || !BP || TN != H.Size)
-    {
-        if (TP) ::munmap(TP, TN);
-        if (BP) ::munmap(BP, BN);
-        if (Error) *Error = (TP ? BaseFile : Source) + ": cannot be read";
-        return false;
-    }
-    ::madvise(TP, TN, MADV_SEQUENTIAL);
+    const uint64_t TN = H.Size;
+    uint64_t BN = 0;
+    unsigned char *BP = Map(BaseFile, &BN);
+    if (!BP) { if (Error) *Error = BaseFile + ": cannot be read"; return false; }
     Member Plain, Z;
     Plain.Name = "add/" + H.Cid + ".zst";      Plain.Path = Work + "/" + H.Cid + ".zst";
     Z.Name = "patch/" + H.Cid + ".zpatch";     Z.Path = Work + "/" + H.Cid + ".zpatch";
@@ -275,7 +261,7 @@ bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const std:
     Fd = Ok ? ::open(Z.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
     bool ZOk = Fd >= 0 && BN <= (2ull << 30) && ZPatchTo(TP, TN, BP, BN, Level, Fd, &Z.Crc, &Z.Size, nullptr);
     if (Fd >= 0) ::close(Fd);
-    ::munmap(TP, TN); ::munmap(BP, BN);
+    ::munmap(BP, BN);
     if (!Ok) { std::error_code Ec; fs::remove(Plain.Path, Ec); fs::remove(Z.Path, Ec); return false; }
     std::error_code Ec;
     std::lock_guard<std::mutex> G(Mu);

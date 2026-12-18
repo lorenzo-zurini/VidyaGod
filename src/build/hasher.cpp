@@ -94,24 +94,16 @@ void SampleFingerprints(const unsigned char *P, size_t N, std::vector<uint64_t> 
     }
 }
 
-Hashed HashFile(const std::string &Path, unsigned Threads, std::string *Error, std::vector<uint64_t> *Fingerprints)
+Hashed HashBytes(const unsigned char *Base, uint64_t Size, unsigned Threads, std::vector<uint64_t> *Fingerprints, bool DropMappedPages)
 {
     Hashed R;
-    const int Fd = ::open(Path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (Fd < 0) { if (Error) *Error = Path + ": " + std::strerror(errno); return R; }
-    struct stat St {};
-    if (::fstat(Fd, &St) != 0 || !S_ISREG(St.st_mode)) { if (Error) *Error = Path + ": not a regular file"; ::close(Fd); return R; }
-    R.Size = static_cast<uint64_t>(St.st_size);
+    R.Size = Size;
     const size_t N = static_cast<size_t>((R.Size + Piece - 1) / Piece);
     R.Pieces.resize(N);
-    if (N == 0) { ::close(Fd); R.Cid = Cid::OfPieces(R.Pieces, 0); return R; }
-    void *Map = ::mmap(nullptr, R.Size, PROT_READ, MAP_PRIVATE, Fd, 0);
-    if (Map == MAP_FAILED) { if (Error) *Error = Path + ": " + std::strerror(errno); ::close(Fd); return Hashed{}; }
-    ::madvise(Map, R.Size, MADV_SEQUENTIAL);
-    const auto *Base = static_cast<const unsigned char *>(Map);
+    if (N == 0) { R.Cid = Cid::OfPieces(R.Pieces, 0); return R; }
 
-    // Work in batches of eight whole pieces, handed out in file order so the threads read close to sequentially; the
-    // last piece (short, or the only one) is hashed alone. Pages behind the slowest finished batch are dropped.
+    // Work in batches of eight whole pieces, handed out in order so the threads read close to sequentially; the last
+    // piece (short, or the only one) is hashed alone. A file's mapped pages are dropped behind each batch.
     const size_t Whole = R.Size % Piece ? N - 1 : N;
     const size_t Batches = (Whole + Lanes - 1) / Lanes;
     unsigned T = Threads ? Threads : std::max(1u, std::thread::hardware_concurrency());
@@ -127,7 +119,7 @@ Hashed HashFile(const std::string &Path, unsigned Threads, std::string *Error, s
             HashPieces(Base + First * Piece, Count, R.Pieces.data() + First);
             if (Fingerprints)
                 for (size_t I = 0; I < Count; ++I) SampleFingerprints(Base + (First + I) * Piece, Piece, PieceFp[First + I]);
-            ::madvise(const_cast<unsigned char *>(Base) + First * Piece, Count * Piece, MADV_DONTNEED);
+            if (DropMappedPages) ::madvise(const_cast<unsigned char *>(Base) + First * Piece, Count * Piece, MADV_DONTNEED);
         }
     };
     std::vector<std::thread> Pool;
@@ -140,10 +132,25 @@ Hashed HashFile(const std::string &Path, unsigned Threads, std::string *Error, s
         if (Fingerprints) SampleFingerprints(Base + Whole * Piece, static_cast<size_t>(R.Size - Whole * Piece), PieceFp[Whole]);
     }
     if (Fingerprints) for (auto &V : PieceFp) Fingerprints->insert(Fingerprints->end(), V.begin(), V.end());
-    ::munmap(Map, R.Size);
+    R.Cid = Cid::OfPieces(R.Pieces, R.Size);
+    return R;
+}
+
+Hashed HashFile(const std::string &Path, unsigned Threads, std::string *Error, std::vector<uint64_t> *Fingerprints)
+{
+    const int Fd = ::open(Path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (Fd < 0) { if (Error) *Error = Path + ": " + std::strerror(errno); return Hashed{}; }
+    struct stat St {};
+    if (::fstat(Fd, &St) != 0 || !S_ISREG(St.st_mode)) { if (Error) *Error = Path + ": not a regular file"; ::close(Fd); return Hashed{}; }
+    const uint64_t Size = static_cast<uint64_t>(St.st_size);
+    if (Size == 0) { ::close(Fd); return HashBytes(nullptr, 0, 1, Fingerprints); }
+    void *Map = ::mmap(nullptr, Size, PROT_READ, MAP_PRIVATE, Fd, 0);
+    if (Map == MAP_FAILED) { if (Error) *Error = Path + ": " + std::strerror(errno); ::close(Fd); return Hashed{}; }
+    ::madvise(Map, Size, MADV_SEQUENTIAL);
+    Hashed R = HashBytes(static_cast<const unsigned char *>(Map), Size, Threads, Fingerprints, true);
+    ::munmap(Map, Size);
     ::posix_fadvise(Fd, 0, 0, POSIX_FADV_DONTNEED);
     ::close(Fd);
-    R.Cid = Cid::OfPieces(R.Pieces, R.Size);
     return R;
 }
 

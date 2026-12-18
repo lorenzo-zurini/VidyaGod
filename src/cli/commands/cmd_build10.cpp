@@ -114,14 +114,17 @@ VG_COMMANDS
           Opt("label", "the node's label (its file name)", Type::String, true), Opt("level", "zstd level for new bytes (default 3)", Type::Int),
           Flag("no-store", "do not use or update the content store"),
           AsPath(Opt("parent", "a node file of the package this build follows: the node TAKEs it and lists only what changed")),
-          Opt("max-depth", "a changed file is not patched over a base this many patches deep (default 8)", Type::Int) },
+          Opt("max-depth", "a changed file is not patched over a base this many patches deep (default 8)", Type::Int),
+          Opt("min-free-gb", "refuse to start unless this much stays free on the package's disk after the commit (default 100)", Type::Int) },
         { "build10 commit ~/Games/Quake --package ~/stage/VidyaGod/[777]\\ Quake --label 'Quake 1.09'",
           "build10 commit ./1.1 --package ./pkg --label 'Game 1.1' --parent './pkg/Game 1.0.json'",
           "build10 commit ./build --package ./pkg --label 'Build 2026-12-18' --level 19" },
         { "Build::CommitFolder", "Build::EncName", "Build::UnitWriter::AddNew", "Build::UnitWriter::Finish", "Build::UnitWriter::Lines",
           "Build::UnitWriter::MemberBytes", "Build::Table::Open", "Build::Table::Put", "Build::Table::Get", "Build::Table::Flush",
           "Build::KeyOfCid", "Build::KeyOf", "Build::StateBuilder::Add", "Build::StateBuilder::Finish", "Build::StateId",
-          "Build::FilesDiff", "Build::ApplyFiles", "Build::EntryOfValue", "Build::UnitWriter::AddBest", "Build::Bases::Prepare", "Build::Bases::Flat" }, Command::Needs::Config, false,
+          "Build::FilesDiff", "Build::ApplyFiles", "Build::EntryOfValue", "Build::UnitWriter::AddBest", "Build::Bases::Prepare", "Build::Bases::Flat",
+          "Build::Commit", "Build::FolderSource::List", "Build::FolderSource::Bytes", "Build::FolderSource::Name", "Build::MapFile",
+          "Build::HashBytes", "Build::Source::List", "Build::Source::Bytes", "Build::Source::Facts", "Build::Source::Name" }, Command::Needs::Config, false,
         [](Command::Context &, const json &A) {
             const double T0 = Now();
             std::unique_ptr<Build::Table> Store;
@@ -136,6 +139,7 @@ VG_COMMANDS
             O.Level = A.value("level", 3);
             if (A.contains("parent")) O.Parent = Command::Str(A, "parent");
             O.CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
+            O.MinFree = static_cast<uint64_t>(A.value("min-free-gb", 100)) << 30;
             if (A.contains("max-depth")) O.MaxDepth = static_cast<unsigned>(A.value("max-depth", 8));
             if (!Build::CommitFolder(Command::Str(A, "folder"), Command::Str(A, "package"), Command::Str(A, "label"), Store.get(), &R, &Err, O))
                 throw std::runtime_error(Err);

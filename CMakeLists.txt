@@ -297,6 +297,7 @@ set(SHARED_SOURCES
     src/build/state.cpp         # the builder: a node's state, a Prolly tree in the store
     src/build/resolve.cpp       # the builder: a node's resolved state, and diffs between states
     src/build/bases.cpp         # the builder: a package's bytes read back flat, the bases of its patches
+    src/build/source.cpp        # the builder: what a commit is made from (a folder; adapters elsewhere)
     src/format/contentfile.h
     src/format/contentfile.cpp
     src/format/nodefiles.h
@@ -612,6 +613,7 @@ add_executable(vg_tests
     src/build/state.cpp
     src/build/resolve.cpp
     src/build/bases.cpp
+    src/build/source.cpp
     src/editor/pkggraph.cpp
     src/editor/pkglayout.cpp
     src/library/pkgdoc.cpp

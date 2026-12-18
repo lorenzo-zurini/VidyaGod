@@ -5,6 +5,7 @@
 #include "parallel.h"
 #include "bases.h"
 #include "resolve.h"
+#include "source.h"
 #include "state.h"
 #include "store.h"
 #include "unit.h"
@@ -54,10 +55,7 @@ namespace {
 
 struct Entry
 {
-    std::string Rel;               // path in the folder
-    enum Kind { File, Dir, Link } K = File;
-    std::string Target;            // a link's
-    bool Exec = false;
+    SourceEntry S;                 // as the source lists it
     Hashed H;
     std::vector<uint64_t> Fp;      // sampled chunk fingerprints (files of 64 KiB and more)
 };
@@ -90,44 +88,49 @@ bool WriteFileAtomic(const std::string &Path, const std::string &Bytes, std::str
 bool CommitFolder(const std::string &Folder, const std::string &Package, const std::string &Label, Table *Store,
                   CommitResult *Out, std::string *Error, const CommitOptions &O)
 {
+    std::error_code Ec;
+    if (!fs::is_directory(Folder, Ec)) { if (Error) *Error = Folder + ": not a folder"; return false; }
+    FolderSource Src(Folder);
+    return Commit(Src, Package, Label, Store, Out, Error, O);
+}
+
+bool Commit(Source &Src, const std::string &Package, const std::string &Label, Table *Store,
+            CommitResult *Out, std::string *Error, const CommitOptions &O)
+{
     const std::string &Parent = O.Parent;
     const int Level = O.Level;
     if (!Parent.empty() && !Store) { if (Error) *Error = "a commit over a parent needs the content store"; return false; }
     CommitResult R;
     if (!SafeLabel(Label)) { if (Error) *Error = "a label that cannot name a file: " + Label; return false; }
     std::error_code Ec;
-    if (!fs::is_directory(Folder, Ec)) { if (Error) *Error = Folder + ": not a folder"; return false; }
-    fs::create_directories(Package, Ec);
     R.Node = Package + "/" + Label + ".json";
     const std::string UnitPath = Package + "/" + Label + ".vgtz";
     if (fs::exists(R.Node, Ec) || fs::exists(UnitPath, Ec)) { if (Error) *Error = Label + ": the package has a node or unit of that name"; return false; }
 
-    // 1. the folder, in path order (links not followed: a link is a state of its own)
-    std::vector<Entry> E;
-    const fs::path Base = fs::absolute(Folder, Ec).lexically_normal();
-    for (auto It = fs::recursive_directory_iterator(Base, fs::directory_options::none, Ec); !Ec && It != fs::recursive_directory_iterator(); It.increment(Ec))
-    {
-        Entry X;
-        X.Rel = It->path().lexically_relative(Base).generic_string();     // (never fs::relative: it follows links)
-        const auto St = It->symlink_status(Ec);
-        if (fs::is_symlink(St)) { X.K = Entry::Link; X.Target = fs::read_symlink(It->path(), Ec).generic_string(); }
-        else if (fs::is_directory(St)) { if (!fs::is_empty(It->path(), Ec)) continue; X.K = Entry::Dir; }
-        else if (fs::is_regular_file(St)) X.Exec = (St.permissions() & fs::perms::owner_exec) != fs::perms::none;
-        else continue;
-        E.push_back(std::move(X));
-    }
-    if (Ec) { if (Error) *Error = Folder + ": " + Ec.message(); return false; }
-    std::sort(E.begin(), E.end(), [](const Entry &A, const Entry &B) { return A.Rel < B.Rel; });
+    // 1. the source's entries, in path order
+    std::vector<SourceEntry> Listed;
+    if (!Src.List(&Listed, Error)) return false;
+    fs::create_directories(Package, Ec);
+    std::vector<Entry> E(Listed.size());
+    for (size_t I = 0; I < Listed.size(); ++I) E[I].S = std::move(Listed[I]);
 
     // 2. every file hashed once (files in parallel; each read in place, pages dropped behind)
     std::vector<std::string> Errs(E.size());
     Parallel::For(E.size(), [&](size_t I) {
-        if (E[I].K != Entry::File) return;
-        struct stat St {};
-        const bool Big = ::stat((Folder + "/" + E[I].Rel).c_str(), &St) == 0 && St.st_size >= (64 << 10);
-        E[I].H = HashFile(Folder + "/" + E[I].Rel, 1, &Errs[I], Big && Store ? &E[I].Fp : nullptr);
+        if (E[I].S.K != StateEntry::File) return;
+        auto F = Src.Bytes(E[I].S, &Errs[I]);
+        if (!F) { if (Errs[I].empty()) Errs[I] = E[I].S.Path + ": its bytes do not read"; return; }
+        E[I].H = HashBytes(F->P, F->N, 1, F->N >= (64u << 10) && Store ? &E[I].Fp : nullptr);
     });
     for (const std::string &X : Errs) if (!X.empty()) { if (Error) *Error = X; return false; }
+    if (O.MinFree)
+    {   // the most this commit can write: every file's bytes once (members), plus the scratch it reads bases into
+        uint64_t Most = 0;
+        for (const Entry &X : E) Most += X.H.Size;
+        const auto Sp = fs::space(fs::absolute(Package, Ec), Ec);
+        if (!Ec && Sp.available < Most + O.MinFree)
+        { if (Error) *Error = "not enough room: " + std::to_string(Sp.available >> 30) + " GB free, this commit may write up to " + std::to_string(Most >> 30) + " GB and " + std::to_string(O.MinFree >> 30) + " GB must stay free"; return false; }
+    }
 
     // 3. the unit: a line for each CID nothing makes yet
     const std::string Work = Package + "/.vgbuild-" + std::to_string(::getpid());
@@ -137,7 +140,7 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
         std::unordered_set<std::string> Seen;
         for (const Entry &X : E)
         {
-            if (X.K != Entry::File) continue;
+            if (X.S.K != StateEntry::File) continue;
             ++R.Files; R.Bytes += X.H.Size;
             // made already, by a unit of this package (a package is whole on its own: another package's unit is not
             // there for a peer that receives only this one, until packages take each other's storage, milestone 3)
@@ -162,7 +165,7 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
         for (size_t I = 0; I < New.size(); ++I)
         {
             StateEntry Pe;
-            if (New[I]->H.Size < (64u << 10) || !PR.Get(EncName(New[I]->Rel), &Pe) || Pe.K != StateEntry::File || Pe.Cid == New[I]->H.Cid || Pe.Size < (64u << 10)) continue;
+            if (New[I]->H.Size < (64u << 10) || !PR.Get(EncName(New[I]->S.Path), &Pe) || Pe.K != StateEntry::File || Pe.Cid == New[I]->H.Cid || Pe.Size < (64u << 10)) continue;
             std::string D;
             if (Store->Get(KeyOf(KindNode, "depth:" + Pe.Cid), &D) && std::stoul(D) >= O.MaxDepth) continue;
             BaseOf[I] = Pe.Cid;
@@ -198,14 +201,16 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
     std::vector<std::string> AddErr(New.size());
     std::vector<char> WasPatched(New.size(), 0);
     auto Add = [&](size_t I, unsigned Th) {
-        const std::string Src = Folder + "/" + New[I]->Rel;
+        auto F = Src.Bytes(New[I]->S, &AddErr[I]);
+        if (!F) { if (AddErr[I].empty()) AddErr[I] = New[I]->S.Path + ": its bytes do not read"; return; }
+        if (F->N != New[I]->H.Size) { AddErr[I] = New[I]->S.Path + ": changed while it was committed"; return; }
         if (Bs && !BaseOf[I].empty())
         {
             std::string FErr;
             const std::string Flat = Bs->Flat(BaseOf[I], &FErr);
-            if (!Flat.empty()) { bool P = false; if (U.AddBest(New[I]->Rel, New[I]->H, Src, BaseOf[I], Flat, &P, &AddErr[I], Th)) WasPatched[I] = P; return; }
+            if (!Flat.empty()) { bool P = false; if (U.AddBest(New[I]->S.Path, New[I]->H, F->P, BaseOf[I], Flat, &P, &AddErr[I], Th)) WasPatched[I] = P; return; }
         }
-        U.AddNew(New[I]->Rel, New[I]->H, Src, &AddErr[I], Th);
+        U.AddNew(New[I]->S.Path, New[I]->H, F->P, &AddErr[I], Th);
     };
     // Small files in parallel, one thread each; big ones one at a time, each by every thread (its frames in parallel).
     constexpr uint64_t Big = 8u << 20;
@@ -223,10 +228,10 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
     for (const Entry &X : E)
     {
         nlohmann::ordered_json V;
-        if (X.K == Entry::Dir) V = nlohmann::ordered_json::object();
-        else if (X.K == Entry::Link) V = nlohmann::ordered_json{ { "LINK", X.Target } };
-        else { V = nlohmann::ordered_json::array({ X.H.Size, X.H.Cid }); if (X.Exec) V.push_back("755"); }
-        Files.emplace_back(EncName(X.Rel), std::move(V));
+        if (X.S.K == StateEntry::Folder) V = nlohmann::ordered_json::object();
+        else if (X.S.K == StateEntry::Link) V = nlohmann::ordered_json{ { "LINK", X.S.Target } };
+        else { V = nlohmann::ordered_json::array({ X.H.Size, X.H.Cid }); if (X.S.Exec) V.push_back("755"); }
+        Files.emplace_back(EncName(X.S.Path), std::move(V));
     }
     StateRoot Mine{};
     std::string ParentCid;
@@ -272,6 +277,12 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
         for (auto &[K, V] : Files) F[K] = std::move(V);
         Node["FILES"] = std::move(F);
     }
+    // the facts the source carries (REG, VARS, ENV, DLL, KEEP, EXEC, WHEN), after FILES in the format's field order
+    const nlohmann::ordered_json Facts = Src.Facts();
+    for (const char *K : { "REG", "VARS", "ENV", "DLL", "KEEP", "EXEC", "WHEN", "NOTES" })
+        if (Facts.contains(K)) Node[K] = Facts[K];
+    for (const char *K : { "VARIANT", "COMMENT", "SECTION" })                  // (these sit before FILES: rebuilt in order)
+        if (Facts.contains(K)) { nlohmann::ordered_json N2; N2["LABEL"] = Node["LABEL"]; N2[K] = Facts[K]; for (auto It = Node.begin(); It != Node.end(); ++It) if (It.key() != "LABEL") N2[It.key()] = It.value(); Node = std::move(N2); }
     if (const std::string Why = Node10::Check(Node); !Why.empty()) { fs::remove_all(Work, Ec); if (Error) *Error = "the node is not valid gen 10: " + Why; return false; }
     const std::string Bytes = Node10::Canonical(Node);
 
@@ -291,7 +302,7 @@ bool CommitFolder(const std::string &Folder, const std::string &Package, const s
     {
         for (const Entry &X : E)
         {
-            if (X.K != Entry::File) continue;
+            if (X.S.K != StateEntry::File) continue;
             std::string P;
             P.reserve(X.H.Pieces.size() * 32);
             for (const Digest &D : X.H.Pieces) P.append(reinterpret_cast<const char *>(D.data()), 32);
