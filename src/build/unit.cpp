@@ -329,10 +329,11 @@ bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const unsi
     Member Plain, Z;
     Plain.Name = "add/" + H.Cid + ".zst";      Plain.Path = Work + "/" + H.Cid + ".zst";
     Z.Name = "patch/" + H.Cid + ".zpatch";     Z.Path = Work + "/" + H.Cid + ".zpatch";
-    // the patch first: when it is under an eighth of the file, the whole file is not compressed as well
+    // the patch first (given up once it passes the file's own size); when it is under an eighth of the file, the whole
+    // file is not compressed as well
     int Fd = ::open(Z.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     std::string ZErr;
-    const bool ZOk = Fd >= 0 && SeekZPatchTo(TP, TN, BP, BN, Level, T ? T : Threads, Fd, &Z.Crc, &Z.Size, &ZErr, Frame, TN / 8);
+    const bool ZOk = Fd >= 0 && SeekZPatchTo(TP, TN, BP, BN, Level, T ? T : Threads, Fd, &Z.Crc, &Z.Size, &ZErr, Frame, TN);
     if (Fd >= 0) ::close(Fd);
     ::munmap(BP, BN);
     bool Ok = true;

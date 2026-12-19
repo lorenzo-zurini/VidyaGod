@@ -131,7 +131,7 @@ VG_COMMANDS
         "written first, then the node, then the store learns what they made: a reader never sees one without the "
         "other. --no-store: make every file, record nothing. --level: zstd's (any level reads the same; 3 is fast).",
         { AsPath(Pos("folder", "the folder to commit")), AsPath(Opt("package", "the package folder to write into", Type::String, true)),
-          Opt("label", "the node's label (its file name)", Type::String, true), Opt("level", "zstd level for new bytes (default 3)", Type::Int),
+          Opt("label", "the node's label (its file name)", Type::String, true), Opt("level", "zstd level for new bytes (default 19)", Type::Int),
           Flag("no-store", "do not use or update the content store"),
           AsPath(Opt("parent", "a node file of the package this build follows: the node TAKEs it and lists only what changed")),
           Opt("max-depth", "a changed file is not patched over a base this many patches deep (default 8)", Type::Int),
@@ -157,7 +157,7 @@ VG_COMMANDS
             }
             Build::CommitResult R;
             Build::CommitOptions O;
-            O.Level = A.value("level", 3);
+            O.Level = A.value("level", 19);
             if (A.contains("parent")) O.Parent = Command::Str(A, "parent");
             O.CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
             O.MinFree = static_cast<uint64_t>(A.value("min-free-gb", 100)) << 30;
@@ -292,7 +292,7 @@ VG_COMMANDS
         "files where smaller. Facts (REG, ENV, EXEC, …) are not raised yet: `plan_facts` says what the node has.",
         { Pos("node", "the node to commit (CID, LABEL, handle or file)"), AsPath(Opt("package", "the package folder to write into", Type::String, true)),
           Opt("label", "the new node's label", Type::String, true), AsPath(Opt("parent", "a node file of the package this one follows")),
-          Opt("level", "zstd level for new bytes (default 3)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int),
+          Opt("level", "zstd level for new bytes (default 19)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int),
           Opt("threads", "at most this many threads (default: the machine's, up to 16)", Type::Int),
           AsPath(Opt("store", "a content store other than the app's (<data root>/CACHE/store): a run apart from it")),
           AsPath(Opt("flat-cache", "a flat cache other than the app's (<data root>/CACHE/flat)")) },
@@ -316,7 +316,7 @@ VG_COMMANDS
             auto V = Build::ViewSource::Open(Ops, json::object(), Package + "/.vgbuild-view-" + std::to_string(::getpid()), N.NodeId.empty() ? N.Key() : N.NodeId, &Err);
             if (!V) throw std::runtime_error(Err);
             Build::CommitOptions O;
-            O.Level = A.value("level", 3);
+            O.Level = A.value("level", 19);
             if (A.contains("parent")) O.Parent = Command::Str(A, "parent");
             O.CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
             O.MinFree = static_cast<uint64_t>(A.value("min-free-gb", 100)) << 30;
@@ -349,7 +349,7 @@ VG_COMMANDS
         "they are, so every plan is the same by construction. The proof, right after each node: the engine's CID cache, over --into alone, "
         "makes and hashes every file every node names. A progress line per node goes to the log.",
         { AsPath(Pos("package", "the package folder to repack")), AsPath(Opt("into", "the new package folder (must not exist yet, or be empty)", Type::String, true)),
-          Opt("level", "zstd level for new bytes (default 3)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int),
+          Opt("level", "zstd level for new bytes (default 19)", Type::Int), Opt("min-free-gb", "free space that must remain (default 100)", Type::Int),
           Opt("threads", "at most this many threads (default: the machine's, up to 16)", Type::Int),
           AsPath(Opt("store", "a content store other than the app's (<data root>/CACHE/store)")),
           AsPath(Opt("flat-cache", "a flat cache other than the app's (<data root>/CACHE/flat)")),
@@ -434,7 +434,7 @@ VG_COMMANDS
             auto Store = Build::Table::Open(A.contains("store") ? Command::Str(A, "store") : StoreDir(), &Err);
             if (!Store) throw std::runtime_error(Err);
             Build::CommitOptions O;
-            O.Level = A.value("level", 3);
+            O.Level = A.value("level", 19);
             O.CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
             O.MinFree = static_cast<uint64_t>(A.value("min-free-gb", 100)) << 30;
             O.FlatCache = A.contains("flat-cache") ? Command::Str(A, "flat-cache") : (AppPaths::DataRoot() / "CACHE" / "flat").string();

@@ -44,7 +44,7 @@ std::string EncName(const std::string &Path);
 
 struct CommitOptions
 {
-    int Level = 3;                 // zstd's for new bytes (any level reads the same; a repack may raise it)
+    int Level = 19;                // zstd's for new bytes (USER 12-19: maximum; level 22 gains nothing at 8 MiB frames)
     std::string Parent;            // a node file of the package this build follows (needs the store)
     std::string CacheDir;          // the app's CID cache (<data root>/CACHE/cids): how a parent's bytes are read back
     unsigned MaxDepth = 8;         // a zpatch over a base this many patches deep is not made: the file is stored whole
