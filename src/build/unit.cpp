@@ -239,9 +239,10 @@ bool SeekZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, ui
             std::vector<std::pair<uint64_t, uint64_t>> Hits;       // (base offset, length) of the frame's chunks found
             Chunks(P + At, Nk, [&](uint64_t, uint64_t L, uint64_t H) { if (const auto W = Where.find(H); W != Where.end()) Hits.emplace_back(W->second, L); });
             uint64_t S = 0, E = 0;
-            // (always the stretch the frame's chunks are found in: a whole base as every frame's prefix is loaded again
-            // for each frame, ten times the time, for nothing)
-            if (Hits.empty() && BN <= Cap) { S = 0; E = BN; }
+            // (a base that fits is every frame's prefix whole: files changed a little share no chunk with their old
+            // version but most of their bytes, and a stretch by chunks leaves them out: Minecraft's small streams' patches
+            // were 4% bigger that way, up to 76% for one; 8 MiB frames reload it rarely)
+            if (BN <= Cap) { S = 0; E = BN; }
             else if (Hits.empty())
             {
                 const uint64_t C = static_cast<uint64_t>((static_cast<long double>(At) + Nk / 2) * BN / std::max<uint64_t>(N, 1));
