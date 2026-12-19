@@ -46,7 +46,8 @@ public:
     // base as its prefix, what `zstd --patch-from` writes and VidyaGodFS reads): both are made, the bigger dropped.
     // *Patched: whether the zpatch won. Thread-safe like AddNew; the zpatch frame runs on one thread.
     bool AddBest(const std::string &Address, const Hashed &H, const unsigned char *P, const std::string &BaseCid,
-                 const std::string &BaseFile, bool *Patched, std::string *Error = nullptr, unsigned Threads = 0, size_t Frame = FrameWhole);
+                 const std::string &BaseFile, bool *Patched, std::string *Error = nullptr, unsigned Threads = 0, size_t Frame = FrameWhole,
+                 uint64_t WholeBase = 32u << 20);   // a base up to this size is every frame's prefix whole
 
     // The lines a decoded container needs (spec 26.2): its encoding declared once ("enc <ENC> <plugin> <version>"); a
     // container a list-only plugin reads in place ("open <CID> <ENC>"); a coded container, made by its plugin from its

@@ -220,9 +220,9 @@ template <class Fn> void Chunks(const unsigned char *P, uint64_t N, Fn &&Each)
 // holds the most of them; none found: the base's same place in proportion) as its prefix, by up to T threads. Gives up
 // (false, no error) once the patch passes Limit bytes: storing the file whole wins then.
 bool SeekZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, uint64_t BN, int Level, unsigned T, int Fd, uint32_t *Crc,
-                  uint64_t *Written, std::string *Error, size_t Frame, uint64_t Limit)
+                  uint64_t *Written, std::string *Error, size_t Frame, uint64_t Limit, uint64_t WholeMax = 32u << 20)
 {
-    constexpr uint64_t Cap = 32u << 20, Margin = 1u << 20;
+    const uint64_t Cap = std::max<uint64_t>(WholeMax, 32u << 20), Margin = 1u << 20;
     std::unordered_map<uint64_t, uint64_t> Where;                  // a base chunk's hash -> its first offset
     Chunks(B, BN, [&](uint64_t At, uint64_t, uint64_t H) { Where.emplace(H, At); });
     const uint64_t Frames = std::max<uint64_t>(1, (N + Frame - 1) / Frame);
@@ -307,7 +307,7 @@ bool SeekZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, ui
 } // namespace
 
 bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const unsigned char *TP, const std::string &BaseCid,
-                         const std::string &BaseFile, bool *Patched, std::string *Error, unsigned T, size_t Frame)
+                         const std::string &BaseFile, bool *Patched, std::string *Error, unsigned T, size_t Frame, uint64_t WholeBase)
 {
     *Patched = false;
     if (Address.empty() || Address.size() > 4096 || Address.find_first_of(std::string("\t\n\r\0", 4)) != std::string::npos)
@@ -336,7 +336,7 @@ bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const unsi
     // file is not compressed as well
     int Fd = ::open(Z.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     std::string ZErr;
-    const bool ZOk = Fd >= 0 && SeekZPatchTo(TP, TN, BP, BN, Level, T ? T : Threads, Fd, &Z.Crc, &Z.Size, &ZErr, Frame, TN);
+    const bool ZOk = Fd >= 0 && SeekZPatchTo(TP, TN, BP, BN, Level, T ? T : Threads, Fd, &Z.Crc, &Z.Size, &ZErr, Frame, TN, WholeBase);
     if (Fd >= 0) ::close(Fd);
     ::munmap(BP, BN);
     bool Ok = true;

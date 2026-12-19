@@ -425,3 +425,39 @@ TEST(a_big_file_is_patched_frame_by_frame_each_over_its_own_stretch_of_the_base)
             if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
     fs::remove_all(R);
 }
+
+// Teeth: the solid stream patched over the last stream only (it holds only the files new in its build: the files
+// changed here were last new two builds ago, in an older stream) stores them almost whole, and this fails.
+TEST(a_solid_stream_is_patched_over_the_packages_recent_streams_joined)
+{
+    const std::string R = Root("solidjoin");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    auto Noise = [](size_t N, uint32_t X) { std::string B(N, '\0'); for (auto &C : B) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; C = static_cast<char>(X); } return B; };
+    std::map<std::string, std::string> Files;
+    for (int I = 0; I < 40; ++I) Files["a/file" + std::to_string(I) + ".dat"] = Noise(20000, 100 + I);
+    std::string Prev;
+    Build::CommitResult Rs[3];
+    for (int V = 0; V < 3; ++V)
+    {
+        if (V == 1) for (int I = 0; I < 40; ++I) Files["b/file" + std::to_string(I) + ".dat"] = Noise(20000, 900 + I);
+        if (V == 2) for (int I = 0; I < 40; ++I) Files["a/file" + std::to_string(I) + ".dat"][777] ^= 0x5A;
+        const std::string F = R + "/v" + std::to_string(V);
+        for (const auto &[K, B] : Files) Put(F + "/" + K, B);
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", "Build " + std::to_string(V), S.get(), &Rs[V], &Err, O));
+        CHECK(Err.empty());
+        Prev = Rs[V].Node;
+    }
+    // build 2's stream: 40 files of 20,000 bytes each changed by a byte, patched over builds 0 and 1's streams joined
+    CHECK(Rs[2].UnitBytes < 60000);
+    std::string CErr;
+    std::set<std::string> Made;
+    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
+    CHECK(CErr.empty());
+    for (int V = 0; V < 3; ++V)
+        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/Build " + std::to_string(V) + ".json"))["FILES"].items())
+            if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
+    fs::remove_all(R);
+}

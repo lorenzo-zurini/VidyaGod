@@ -666,6 +666,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     // (one file's bytes help the next), patched over an earlier stream of the package (version to version, wherever a
     // file moved), with no member or zip entry per file. A file of the stream is read by decoding the stream.
     constexpr uint64_t SolidMax = 256u << 10;
+    constexpr uint64_t SolidBaseMax = 128u << 20;           // the recent streams a new stream is patched over, joined
     std::vector<Item *> Solid;
     std::unique_ptr<Item> SolidItem;
     std::vector<std::pair<uint64_t, uint64_t>> SolidAt;     // each solid file's place in the stream
@@ -727,15 +728,23 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             { BaseOf[I] = Pe.Cid; Need.insert(Pe.Cid); continue; }
             std::string Prev;
             if (New[I] == SolidItem.get())
-            {   // the package's recent streams, newest first: the first still under the depth bound
+            {   // the package's recent streams joined (each stream holds only the files new in its build, so a file's
+                // last version is usually in an older one): up to 16 under the depth bound, SolidBaseMax bytes in all,
+                // the oldest first so the newest is nearest. Measured on Minecraft: 2.5 times smaller than over one.
                 std::string L;
+                std::vector<std::string> Picked;
+                uint64_t Total = 0;
                 if (Store->Get(KeyOf(KindNode, "solids:" + PkgAbs), &L))
-                    for (size_t P0 = 0, P1; P0 < L.size(); P0 = P1 + 1)
+                    for (size_t P0 = 0, P1; P0 < L.size() && Picked.size() < 16; P0 = P1 + 1)
                     {
                         P1 = L.find('\n', P0); if (P1 == std::string::npos) P1 = L.size();
                         const std::string C = L.substr(P0, P1 - P0);
-                        if (Usable(C, 1u << 20, New[I]->H.Cid)) { BaseOf[I] = C; Need.insert(C); break; }
+                        std::string Sz;
+                        const uint64_t N = Store->Get(KeyOf(KindNode, "size:" + C), &Sz) ? std::stoull(Sz) : 0;
+                        if (!Usable(C, 1u << 20, New[I]->H.Cid) || (!Picked.empty() && Total + N > SolidBaseMax)) continue;
+                        Picked.push_back(C); Total += N; Need.insert(C);
                     }
+                for (auto It = Picked.rbegin(); It != Picked.rend(); ++It) BaseOf[I] += (BaseOf[I].empty() ? "" : "+") + *It;
                 continue;
             }
             if (Store->Get(KeyOf(KindNode, "addr:" + PkgAbs + "\t" + New[I]->Addr), &Prev) && Usable(Prev, 1u << 20, New[I]->H.Cid))
@@ -763,10 +772,37 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             Bs = std::make_unique<Bases>(Work + "/bases", O.CacheDir, O.FlatCache);
             std::string BErr;
             const std::set<std::string> Missing = Bs->Prepare({ Package }, Need, &BErr);
-            for (std::string &B : BaseOf) if (Missing.count(B)) B.clear();          // not made here: stored whole
+            for (std::string &B : BaseOf)                                           // not made here: stored whole (a
+            {                                                                       // joined base: without that part)
+                std::string Kept;
+                for (size_t P0 = 0, P1; P0 < B.size(); P0 = P1 + 1)
+                { P1 = B.find('+', P0); if (P1 == std::string::npos) P1 = B.size(); const std::string C = B.substr(P0, P1 - P0); if (!Missing.count(C)) Kept += (Kept.empty() ? "" : "+") + C; }
+                B = std::move(Kept);
+            }
         }
     }
     Lap(R.BasesS);
+    // a joined base's flat: its parts' flats one after another, in the line's order (made once, in the scratch folder)
+    std::mutex JoinMu;
+    auto JoinedFlat = [&](const std::string &Joined, std::string *E) -> std::string {
+        std::lock_guard<std::mutex> G(JoinMu);
+        const std::string To = Work + "/joined-" + std::to_string(std::hash<std::string>()(Joined));
+        std::error_code E2;
+        if (fs::exists(To, E2)) return To;
+        const int W = ::open(To.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        bool Ok = W >= 0;
+        for (size_t P0 = 0, P1; Ok && P0 < Joined.size(); P0 = P1 + 1)
+        {
+            P1 = Joined.find('+', P0); if (P1 == std::string::npos) P1 = Joined.size();
+            const std::string Part = Bs->Flat(Joined.substr(P0, P1 - P0), E);
+            auto M = Part.empty() ? nullptr : MapFile(Part, E);
+            if (!M) { Ok = false; break; }
+            for (uint64_t At = 0; Ok && At < M->N;) { const ssize_t X = ::write(W, M->P + At, static_cast<size_t>(std::min<uint64_t>(M->N - At, 8u << 20))); if (X <= 0) Ok = false; else At += static_cast<uint64_t>(X); }
+        }
+        if (W >= 0) ::close(W);
+        if (!Ok) { ::unlink(To.c_str()); return std::string(); }
+        return To;
+    };
     std::vector<std::string> AddErr(New.size());
     std::vector<char> WasPatched(New.size(), 0);
     auto KeepFlat = [&](size_t I, const Flat &F) {              // the next build's base, kept flat
@@ -792,8 +828,9 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         if (Bs && !BaseOf[I].empty())
         {
             std::string FErr;
-            const std::string Flat = Bs->Flat(BaseOf[I], &FErr);
-            if (!Flat.empty()) { bool P = false; if (U.AddBest(New[I]->Addr, New[I]->H, F->P, BaseOf[I], Flat, &P, &AddErr[I], Th, FrameOf(I))) { WasPatched[I] = P; KeepFlat(I, *F); } return; }
+            std::string Flat = BaseOf[I].find('+') == std::string::npos ? Bs->Flat(BaseOf[I], &FErr) : JoinedFlat(BaseOf[I], &FErr);
+            const uint64_t Whole = New[I] == SolidItem.get() ? SolidBaseMax : (32u << 20);
+            if (!Flat.empty()) { bool P = false; if (U.AddBest(New[I]->Addr, New[I]->H, F->P, BaseOf[I], Flat, &P, &AddErr[I], Th, FrameOf(I), Whole)) { WasPatched[I] = P; KeepFlat(I, *F); } return; }
         }
         if (U.AddNew(New[I]->Addr, New[I]->H, F->P, &AddErr[I], Th, FrameOf(I))) KeepFlat(I, *F);
     };
@@ -948,12 +985,18 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         for (size_t I = 0; I < New.size(); ++I)                                 // depth: how many patches deep a read goes
             if (WasPatched[I])
             {
-                std::string D;
-                const unsigned Below = Store->Get(KeyOf(KindNode, "depth:" + BaseOf[I]), &D) ? static_cast<unsigned>(std::stoul(D)) : 0;
+                unsigned Below = 0;                                             // (a joined base: its deepest part)
+                for (size_t P0 = 0, P1; P0 < BaseOf[I].size(); P0 = P1 + 1)
+                {
+                    P1 = BaseOf[I].find('+', P0); if (P1 == std::string::npos) P1 = BaseOf[I].size();
+                    std::string D;
+                    if (Store->Get(KeyOf(KindNode, "depth:" + BaseOf[I].substr(P0, P1 - P0)), &D)) Below = std::max(Below, static_cast<unsigned>(std::stoul(D)));
+                }
                 Store->Put(KeyOf(KindNode, "depth:" + New[I]->H.Cid), std::to_string(Below + 1));
             }
         if (SolidItem)                                                          // solids: the package's streams, newest first
         {
+            Store->Put(KeyOf(KindNode, "size:" + SolidItem->H.Cid), std::to_string(SolidItem->H.Size));
             std::string L, Old;
             Store->Get(KeyOf(KindNode, "solids:" + PkgAbs), &Old);
             L = SolidItem->H.Cid;
