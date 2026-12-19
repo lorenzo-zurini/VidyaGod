@@ -205,7 +205,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         bool Provider = false;                // holds side inputs (decoders.json side_providers), or is inside one
         bool Probe = false;                   // inside a provider the package made already: looked at, no line written
         std::string MadeBy;                   // a member that is a range of its coded container: the pieces over it
-        bool Gap = false;                     // the bytes between a coded content's members: stored, never decoded
+        bool Gap = false;                     // the bytes between a coded content's members, or its record: stored, never decoded
     };
     std::deque<Item> Items;
     for (Entry &X : E)
@@ -308,6 +308,8 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         std::shared_ptr<std::string> Gap;                   // the bytes between the content's members
         Hashed GapH;                                        // ... their CID, when the pieces line names it (GapRef)
         std::vector<uint64_t> GapFp;
+        Hashed RecH;                                        // the record's CID (a file of its own)
+        std::vector<uint64_t> RecFp;
         bool OneMember = false, GapRef = false;
     };
     // Final: no more items will come, so what a side input was waited for is decided with the sides found (or kept whole).
@@ -453,6 +455,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(Dd.Content->N - At));
             }
             Oc.Ch = HashBytes(Dd.Content->P, Dd.Content->N, 1);
+            Oc.RecH = HashBytes(Dd.Record->P, Dd.Record->N, 1, Dd.Record->N >= (64u << 10) && Store ? &Oc.RecFp : nullptr);
             if (!Gap.empty())
             {
                 Oc.GapH = HashBytes(reinterpret_cast<const unsigned char *>(Gap.data()), Gap.size(), 1, Gap.size() >= (64u << 10) && Store ? &Oc.GapFp : nullptr);
@@ -510,11 +513,22 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             const bool WantPieces = !Oc.OneMember && !MadeHere(Oc.Ch.Cid);
             const bool GapIsContent = Oc.GapRef && Oc.GapH.Cid == Oc.Ch.Cid;
             const bool InlineGap = !Oc.GapRef && Oc.Gap;
-            if ((!Itself && !U.AddCoded(Items[K].Addr, Items[K].H.Size, Items[K].H.Cid, Oc.Enc, Oc.Record->P, Oc.Record->N, Oc.Ch.Cid, Oc.Sides, &LErr)) ||
+            // (the record a file of its own too: compressed, and patched over the container's last build; one that is the
+            // container or its content would make it from itself, kept in the unit as it is)
+            const bool RecFile = !Itself && Oc.RecH.Size && Oc.RecH.Cid != Items[K].H.Cid && Oc.RecH.Cid != Oc.Ch.Cid;
+            if ((!Itself && !U.AddCoded(Items[K].Addr, Items[K].H.Size, Items[K].H.Cid, Oc.Enc, Oc.Record->P, Oc.Record->N, Oc.Ch.Cid, Oc.Sides, &LErr,
+                                        RecFile ? Oc.RecH.Cid : std::string())) ||
                 (WantPieces && !GapIsContent &&
                  !U.AddPieces(Items[K].Addr + "#" + Oc.Enc, Oc.Ch.Size, Oc.Ch.Cid, InlineGap ? reinterpret_cast<const unsigned char *>(Oc.Gap->data()) : nullptr,
                               InlineGap ? Oc.Gap->size() : 0, Oc.Pieces, &LErr)))
             { if (Error) *Error = LErr; return false; }
+            if (RecFile && !U.Makes(Oc.RecH.Cid) && !MadeHere(Oc.RecH.Cid))
+            {
+                Item Ri;
+                Ri.Addr = Items[K].Addr + "#" + Oc.Enc + "#rec";
+                Ri.H = Oc.RecH; Ri.Fp = std::move(Oc.RecFp); Ri.Depth = Items[K].Depth + 1; Ri.Gap = true; Ri.Bytes = Oc.Record;
+                Items.push_back(std::move(Ri));
+            }
             if (WantPieces && Oc.GapRef)
             {
                 Item Gi;

@@ -236,7 +236,8 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
             const auto E = Encs.find(F[4]);
             if (E == Encs.end()) return Bad("an encoding not declared: " + F[4]);
             const auto Ins = Split(F[6], ",");
-            R["kind"] = "coded"; R["file"] = Name; R["member"] = F[5]; R["src"] = Ins[0];
+            R["kind"] = "coded"; R["file"] = Name; R["src"] = Ins[0];
+            if (F[5].find('/') == std::string::npos) R["rec"] = F[5]; else R["member"] = F[5];   // (a record by CID, or a member)
             R["plugin"] = E->second.Plugin; R["version"] = E->second.Version;
             if (!E->second.Desc.empty()) R["desc"] = E->second.Desc;   // (vmdesc: the member, read once per tree)
             json Sides = json::array(); for (size_t I = 1; I < Ins.size(); ++I) Sides.push_back(Ins[I]);
@@ -360,6 +361,7 @@ std::vector<std::string> Deps(const json &R)
     const std::string K = R.value("kind", std::string());
     if ((K == "zipmember" || K == "range" || K == "patch" || K == "zpatch" || K == "coded" || K == "view") && R.contains("src") && R["src"].is_string()) O.push_back(R["src"].get<std::string>());
     if ((K == "view" || K == "zpatch") && R.contains("srcs")) for (const auto &S : R["srcs"]) if (S.is_string()) O.push_back(S.get<std::string>());
+    if (K == "coded" && R.contains("rec") && R["rec"].is_string()) O.push_back(R["rec"].get<std::string>());
     if ((K == "coded" || K == "view") && R.contains("sides")) for (const auto &S : R["sides"]) if (S.is_string()) O.push_back(S.get<std::string>());
     if (K == "pieces" && R.contains("pieces"))
         for (const auto &P : R["pieces"]) if (P.is_array() && P.size() == 3 && P[0].is_string()) O.push_back(P[0].get<std::string>());

@@ -53,7 +53,7 @@ public:
     void AddOpen(const std::string &Cid, const std::string &Enc, const std::vector<std::string> &Sides = {});
     bool AddCoded(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &Enc,
                   const unsigned char *Record, uint64_t RecordSize, const std::string &ContentCid,
-                  const std::vector<std::string> &Sides = {}, std::string *Error = nullptr);
+                  const std::vector<std::string> &Sides = {}, std::string *Error = nullptr, const std::string &RecCid = std::string());
     bool AddPieces(const std::string &Address, uint64_t Size, const std::string &Cid, const unsigned char *Gap, uint64_t GapSize,
                    const std::string &Pieces, std::string *Error = nullptr);
     // A file that is bytes [A, B) of another file (spec 26.2: "range <src CID> <a>..<b>"): no member of its own.

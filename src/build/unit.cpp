@@ -318,11 +318,17 @@ bool WriteMember(const std::string &Path, const unsigned char *P, uint64_t N, ui
 
 bool UnitWriter::AddCoded(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &Enc,
                           const unsigned char *Record, uint64_t RecordSize, const std::string &ContentCid,
-                          const std::vector<std::string> &Sides, std::string *Error)
+                          const std::vector<std::string> &Sides, std::string *Error, const std::string &RecCid)
 {
     {
         std::lock_guard<std::mutex> G(Mu);
         if (!Made.insert(Cid).second) return true;
+    }
+    if (!RecCid.empty())
+    {   // (its record a file of its own, which another line makes)
+        std::lock_guard<std::mutex> G(Mu);
+        Table.push_back({ Address, "coded\t" + Address + "\t" + std::to_string(Size) + "\t" + Cid + "\t" + Enc + "\t" + RecCid + "\t" + ContentCid + SideList(Sides) + "\n" });
+        return true;
     }
     std::string Lower = Enc;
     std::transform(Lower.begin(), Lower.end(), Lower.begin(), [](unsigned char C) { return std::tolower(C); });

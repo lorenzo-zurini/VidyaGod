@@ -858,6 +858,9 @@ TEST(the_bytes_between_members_are_a_file_patched_over_the_last_build)
     size_t PatchBytes = 0, AddBytes = 0;
     for (const auto &M : Ms) { if (M.Name.rfind("patch/", 0) == 0) PatchBytes += M.Data.size(); if (M.Name.rfind("add/", 0) == 0) AddBytes += M.Data.size(); }
     CHECK(PatchBytes > 0 && PatchBytes < 20000);
+    // the zip's record a file of its own too: the coded line names it, patched over the last build's, no rec member
+    CHECK(Tree.find("\tgame.pk3#ZIP#rec\t") != std::string::npos);
+    for (const auto &M : Ms) CHECK(M.Name.rfind("rec/", 0) != 0);
     CHECK(AddBytes < 2000);
     std::set<std::string> Need;
     for (int V = 0; V < 2; ++V)
