@@ -205,6 +205,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         bool Provider = false;                // holds side inputs (decoders.json side_providers), or is inside one
         bool Probe = false;                   // inside a provider the package made already: looked at, no line written
         std::string MadeBy;                   // a member that is a range of its coded container: the pieces over it
+        bool Gap = false;                     // the bytes between a coded content's members: stored, never decoded
     };
     std::deque<Item> Items;
     for (Entry &X : E)
@@ -216,6 +217,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         }
     // 3a. containers: what a plugin reads is decoded and proven here, its members become items of their own
     std::vector<std::shared_ptr<Flat>> Held;                // contents the members' bytes are windows into
+    std::vector<std::shared_ptr<std::string>> GapHeld;      // the gap files' bytes
     std::vector<std::string> CodedCids;                     // containers and contents the unit makes by coded/pieces lines
     std::unordered_set<std::string> Looked, SideUsed;       // (SideUsed: CIDs a coded or open line names as a side input)
     auto MemberAddr = [](const std::string &A, const std::string &Enc, const std::string &P) {
@@ -302,8 +304,11 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         std::shared_ptr<Flat> Bytes, Content, Record;       // Opened: the container (its members are windows into it)
         std::vector<Item> Ms;
         Hashed Ch;
-        std::string Pieces, Gap;
-        bool OneMember = false;
+        std::string Pieces;
+        std::shared_ptr<std::string> Gap;                   // the bytes between the content's members
+        Hashed GapH;                                        // ... their CID, when the pieces line names it (GapRef)
+        std::vector<uint64_t> GapFp;
+        bool OneMember = false, GapRef = false;
     };
     // Final: no more items will come, so what a side input was waited for is decided with the sides found (or kept whole).
     auto Plan = [&](size_t K, bool Probe, bool Final) -> Outcome {
@@ -412,7 +417,10 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             if (Probe) { Oc.K = Way::Probed; Oc.Content = Dd.Content; Oc.Bytes = B; Oc.Ms = std::move(Ms); return Oc; }   // (looked at; made already)
             // the content: its members' runs in order, the bytes between them as one add
             std::sort(Runs.begin(), Runs.end(), [](const Run &A, const Run &X) { return A.At < X.At; });
-            std::string Pieces, Gap;
+            // (the bytes between members are a file of their own, its CID written as \x01 until it is known: stored or
+            // patched like any file, its previous build found by its address; Inline is the same line with them as the
+            // line's own add, for the one case the file cannot be used)
+            std::string Pieces, Inline, Gap;
             size_t NPieces = 0;
             uint64_t At = 0;
             auto Sep = [&] { if (NPieces++) Pieces += ", "; };
@@ -421,17 +429,47 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 uint64_t S0 = X.At, Mo = X.MemberAt, N0 = X.N;
                 if (S0 + N0 <= At) continue;
                 if (S0 < At) { Mo += At - S0; N0 -= At - S0; S0 = At; }
-                if (S0 > At) { Sep(); Pieces += "new " + std::to_string(S0 - At); Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(S0 - At)); }
-                if (N0) { Sep(); Pieces += Ms[X.Member].H.Cid + " " + std::to_string(Mo) + ".." + std::to_string(Mo + N0); }
+                if (S0 > At)
+                {
+                    const bool First = !NPieces; Sep();
+                    if (!First) Inline += ", ";
+                    Pieces += "\x01 " + std::to_string(Gap.size()) + ".." + std::to_string(Gap.size() + S0 - At); Inline += "new " + std::to_string(S0 - At);
+                    Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(S0 - At));
+                }
+                if (N0)
+                {
+                    const bool First = !NPieces; Sep();
+                    if (!First) Inline += ", ";
+                    const std::string Pc = Ms[X.Member].H.Cid + " " + std::to_string(Mo) + ".." + std::to_string(Mo + N0);
+                    Pieces += Pc; Inline += Pc;
+                }
                 At = S0 + N0;
             }
-            if (At < Dd.Content->N) { Sep(); Pieces += "new " + std::to_string(Dd.Content->N - At); Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(Dd.Content->N - At)); }
+            if (At < Dd.Content->N)
+            {
+                const bool First = !NPieces; Sep();
+                if (!First) Inline += ", ";
+                Pieces += "\x01 " + std::to_string(Gap.size()) + ".." + std::to_string(Gap.size() + Dd.Content->N - At); Inline += "new " + std::to_string(Dd.Content->N - At);
+                Gap.append(reinterpret_cast<const char *>(Dd.Content->P + At), static_cast<size_t>(Dd.Content->N - At));
+            }
             Oc.Ch = HashBytes(Dd.Content->P, Dd.Content->N, 1);
+            if (!Gap.empty())
+            {
+                Oc.GapH = HashBytes(reinterpret_cast<const unsigned char *>(Gap.data()), Gap.size(), 1, Gap.size() >= (64u << 10) && Store ? &Oc.GapFp : nullptr);
+                // (a gap that is the container itself would make it from itself: kept in the line)
+                if (Oc.GapH.Cid == It.H.Cid) Pieces = std::move(Inline);
+                else
+                {
+                    for (size_t P0; (P0 = Pieces.find('\x01')) != std::string::npos;) Pieces.replace(P0, 1, Oc.GapH.Cid);
+                    Oc.GapRef = true;
+                }
+            }
             // (a content that is one of its members, a stream's: that member's own line makes it, no pieces line over itself)
             Oc.OneMember = std::any_of(Ms.begin(), Ms.end(), [&](const Item &Mi) { return Mi.H.Cid == Oc.Ch.Cid; });
             Oc.K = Way::Coded; Oc.Content = Dd.Content; Oc.Record = Dd.Record; Oc.Ms = std::move(Ms);
             if (std::any_of(Oc.Ms.begin(), Oc.Ms.end(), [](const Item &Mi) { return !Mi.MadeBy.empty(); })) Oc.Bytes = B;   // (their windows)
-            Oc.Pieces = Pieces.empty() ? std::string("new 0") : std::move(Pieces); Oc.Gap = std::move(Gap);
+            Oc.Pieces = Pieces.empty() ? std::string("new 0") : std::move(Pieces);
+            Oc.Gap = std::make_shared<std::string>(std::move(Gap));
             return Oc;
         }
         return Oc;
@@ -467,10 +505,25 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             const bool Itself = Oc.Ch.Cid == Items[K].H.Cid;
             if (Itself && Oc.OneMember) { Members(); return true; }
             if (!Itself) U.AddEnc(Oc.Enc, Oc.Version);
+            // (the gap file the pieces line names: an item of its own, stored with the new files; one that is the whole
+            // content needs no pieces line, its own line makes the content)
+            const bool WantPieces = !Oc.OneMember && !MadeHere(Oc.Ch.Cid);
+            const bool GapIsContent = Oc.GapRef && Oc.GapH.Cid == Oc.Ch.Cid;
+            const bool InlineGap = !Oc.GapRef && Oc.Gap;
             if ((!Itself && !U.AddCoded(Items[K].Addr, Items[K].H.Size, Items[K].H.Cid, Oc.Enc, Oc.Record->P, Oc.Record->N, Oc.Ch.Cid, Oc.Sides, &LErr)) ||
-                (!Oc.OneMember && !MadeHere(Oc.Ch.Cid) &&
-                 !U.AddPieces(Items[K].Addr + "#" + Oc.Enc, Oc.Ch.Size, Oc.Ch.Cid, reinterpret_cast<const unsigned char *>(Oc.Gap.data()), Oc.Gap.size(), Oc.Pieces, &LErr)))
+                (WantPieces && !GapIsContent &&
+                 !U.AddPieces(Items[K].Addr + "#" + Oc.Enc, Oc.Ch.Size, Oc.Ch.Cid, InlineGap ? reinterpret_cast<const unsigned char *>(Oc.Gap->data()) : nullptr,
+                              InlineGap ? Oc.Gap->size() : 0, Oc.Pieces, &LErr)))
             { if (Error) *Error = LErr; return false; }
+            if (WantPieces && Oc.GapRef)
+            {
+                Item Gi;
+                Gi.Addr = Items[K].Addr + "#" + Oc.Enc + "#gap";
+                Gi.H = Oc.GapH; Gi.Fp = std::move(Oc.GapFp); Gi.Depth = Items[K].Depth + 1; Gi.Gap = true;
+                GapHeld.push_back(Oc.Gap);
+                Gi.Bytes = std::make_shared<Flat>(reinterpret_cast<const unsigned char *>(Oc.Gap->data()), Oc.Gap->size(), -1, false);
+                Items.push_back(std::move(Gi));
+            }
             for (const std::string &X : Oc.Sides) SideUsed.insert(X);
             for (Item &Mi : Oc.Ms)                                        // members that are ranges of the container
                 if (!Mi.MadeBy.empty())
@@ -503,6 +556,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         for (size_t K : Idx)
         {
             const Item &It = Items[K];
+            if (It.Gap) continue;                                                          // (stored as it is)
             bool P = It.Probe;
             if (!P && MadeHere(It.H.Cid)) { if (!It.Provider) continue; P = true; }       // made already: nothing to do
             if ((It.H.Size < DecodeMin() && !It.Provider) || It.Depth >= DecodeDepth() || (It.InOpen && It.Depth == 0)) continue;

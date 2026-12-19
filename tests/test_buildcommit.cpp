@@ -813,3 +813,60 @@ TEST(a_zip_with_stored_members_is_decoded_and_they_are_ranges_of_it)
       CHECK(St[CidOf(Png)] == 1 && St[CidOf(Dup)] == 1 && St[CidOf(Cls)] == 1); }
     fs::remove_all(R);
 }
+
+// Teeth: the bytes between a container's members (a zip's headers and directory) kept inside the pieces line's own add
+// (stored whole every build, never patched), or a pieces line naming a CID nothing makes: the next build's unit is as
+// big as the headers again, or the engine cannot make the content, and this fails.
+TEST(the_bytes_between_members_are_a_file_patched_over_the_last_build)
+{
+    const std::string R = Root("gapfile");
+    std::map<std::string, std::string> Files;
+    for (int I = 0; I < 3000; ++I) Files["levels/area_" + std::to_string(I / 100) + "/chunk_" + std::to_string(I) + "_of_the_world.dat"] = Noise(64, I);
+    auto Store = Build::Table::Open(R + "/store");
+    std::string Prev;
+    std::vector<Build::CommitResult> Rs;
+    for (int V = 0; V < 2; ++V)
+    {
+        if (V) Files["levels/area_7/chunk_777_of_the_world.dat"] = Noise(64, 99999);     // one member changes
+        fs::remove_all(R + "/v");
+        fs::create_directories(R + "/v");
+        MakeZip(R + "/v/game.pk3", Files);
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(R + "/v", R + "/pkg", "Build " + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        CHECK(Res.Decoded == 1);
+        Rs.push_back(Res);
+        Prev = Res.Node;
+    }
+    const auto Ms = Members(Read(Rs[1].Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    // the second build: its gap file patched over the first's, the pieces line naming it
+    const size_t G = Tree.find("\tgame.pk3#ZIP#gap\t");
+    CHECK(G != std::string::npos);
+    CHECK(G != std::string::npos && Tree.rfind('\n', G) != std::string::npos && Tree.compare(Tree.rfind('\n', G) + 1, 6, "zpatch") == 0);
+    const size_t P = Tree.find("\npieces\tgame.pk3#ZIP\t");
+    CHECK(P != std::string::npos);
+    if (P != std::string::npos)
+    {
+        const std::string Line = Tree.substr(P + 1, Tree.find('\n', P + 1) - P - 1);
+        CHECK(Line.find("\t-\t") != std::string::npos);                               // no add of its own
+        CHECK(Line.find("new ") == std::string::npos);
+    }
+    // (the headers of 3000 members, about 400 KB: patched, one member's changes; the new member's own bytes tiny)
+    size_t PatchBytes = 0, AddBytes = 0;
+    for (const auto &M : Ms) { if (M.Name.rfind("patch/", 0) == 0) PatchBytes += M.Data.size(); if (M.Name.rfind("add/", 0) == 0) AddBytes += M.Data.size(); }
+    CHECK(PatchBytes > 0 && PatchBytes < 20000);
+    CHECK(AddBytes < 2000);
+    std::set<std::string> Need;
+    for (int V = 0; V < 2; ++V)
+        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/Build " + std::to_string(V) + ".json"))["FILES"].items())
+            if (Vv.is_array()) Need.insert(Vv[1].get<std::string>());
+    std::string CErr;
+    std::set<std::string> Made;
+    for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
+    CHECK(CErr.empty());
+    for (const std::string &C : Need) CHECK(Made.count(C) == 1);
+    fs::remove_all(R);
+}
