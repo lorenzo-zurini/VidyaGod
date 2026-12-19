@@ -1,5 +1,4 @@
 #include "cidcache.h"
-#include "hasher.h"
 #include <zstd.h>
 
 #include "bytesource.h"     // VidyaGodFS: FdByteSource, SliceByteSource
@@ -75,20 +74,17 @@ std::shared_ptr<ByteSource> OpenSource(const fs::path &P, std::string &Err)
 
 //The CID of every byte of S ("" when they do not all read: a disk failing mid-file never gives a prefix's CID)
 std::string CidOfSource(ByteSource &S)
-{   // (read 2 MiB at a time and hashed eight pieces at once, the builder's way: a cold scan hashes every storage file)
-    const uint64_t N = S.size();
-    std::vector<Build::Digest> D(static_cast<size_t>((N + Cid::PieceBytes - 1) / Cid::PieceBytes));
-    std::vector<unsigned char> Buf(8 * Cid::PieceBytes);
-    for (uint64_t At = 0, K = 0; At < N;)
-    {
-        const size_t Want = static_cast<size_t>(std::min<uint64_t>(Buf.size(), N - At));
-        if (!S.preadAll(Buf.data(), Want, At)) return std::string();
-        const size_t Whole = Want / Cid::PieceBytes, Tail = Want % Cid::PieceBytes;
-        if (Whole) Build::HashPieces(Buf.data(), Whole, &D[K]);
-        if (Tail) Cid::Sha256Into(Buf.data() + Whole * Cid::PieceBytes, Tail, D[K + Whole].data());
-        K += Whole + (Tail ? 1 : 0); At += Want;
-    }
-    return Cid::OfPieces(D, N);
+{   // (Cid::OfContent reads 2 MiB at a time and hashes eight pieces at once)
+    uint64_t At = 0;
+    bool Bad = false;
+    const std::string C = Cid::OfContent([&](char *B, size_t N) -> size_t {
+        if (At >= S.size()) return 0;
+        const size_t Want = static_cast<size_t>(std::min<uint64_t>(N, S.size() - At));
+        if (!S.preadAll(B, Want, At)) { Bad = true; return 0; }
+        At += Want;
+        return Want;
+    });
+    return Bad || At != S.size() ? std::string() : C;
 }
 
 bool ReadMember(const std::shared_ptr<ZipIndex> &Z, const std::string &Name, std::string &Out, uint64_t Max = 64u << 20)

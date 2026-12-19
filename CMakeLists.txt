@@ -297,7 +297,7 @@ set(SHARED_SOURCES
     src/format/nodelower.h
     src/format/nodelower.cpp
     src/format/node10.cpp
-    src/build/sha256x8.cpp      # the builder (spec 29): eight SHA-256 lanes at once
+    src/base/sha256x8.cpp       # eight SHA-256 lanes at once (the builder and Cid::OfContent)
     src/build/hasher.cpp        # the builder: bytes to their CID, piece by piece
     src/build/store.cpp         # the builder: the content store, sorted runs on disk
     src/build/unit.cpp          # the builder: a commit's storage, a VGTREE 2 tree
@@ -616,7 +616,7 @@ add_executable(vg_tests
     src/engine/codedcache.cpp      # a predicted coded record's plain twin (Qt-free; the mount passes the cache)
     src/format/cidcache.cpp        # gen 10: a package folder's storage by CID, the recipes a launch reads
     src/format/storagelisting.cpp  # gen 10: a package's storage as shared (<package>/.vgstorage)
-    src/build/sha256x8.cpp
+    src/base/sha256x8.cpp
     src/build/hasher.cpp
     src/build/store.cpp
     src/build/unit.cpp
@@ -683,7 +683,7 @@ if(NOT WIN32)
 endif()
 
 # vg_fold — the generation-6 resolver in batch, gated plan-for-plan against tools/gen6/resolve.py (fold_gate.py).
-add_executable(vg_fold tools/gen6/vg_fold.cpp src/format/fold.cpp src/base/cid.cpp src/format/varsubst.cpp src/base/keynames.cpp src/base/commonutils.cpp)
+add_executable(vg_fold tools/gen6/vg_fold.cpp src/format/fold.cpp src/base/cid.cpp src/base/sha256x8.cpp src/format/varsubst.cpp src/base/keynames.cpp src/base/commonutils.cpp)
 target_include_directories(vg_fold PRIVATE ${VG_SRC_DIRS})
 target_link_libraries(vg_fold PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(vg_fold PRIVATE ${VG_WARNINGS} $<$<BOOL:${VIDYAGOD_WERROR}>:-Werror>)

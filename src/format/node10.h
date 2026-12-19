@@ -33,6 +33,8 @@ bool Is(const nlohmann::ordered_json &J);
 
 //The bytes a gen 10 node's CID is taken over: compact, its keys in the order written.
 std::string Canonical(const nlohmann::ordered_json &J);
+// The top-level fields of a node, in the order they must come (25.1).
+const std::vector<std::string> &FieldOrder();
 
 //"" when the node is well-formed (fields known and in order, every branch of its shape), else why not.
 std::string Check(const nlohmann::ordered_json &J);

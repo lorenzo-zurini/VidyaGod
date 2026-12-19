@@ -433,6 +433,8 @@ bool Is(const ordered_json &J)
 
 std::string Canonical(const ordered_json &J) { return J.dump(); }
 
+const std::vector<std::string> &FieldOrder() { return Fields(); }
+
 bool Unescape(const std::string &In, std::string &Out)
 {
     Out.clear();
