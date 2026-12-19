@@ -222,7 +222,7 @@ template <class Fn> void Chunks(const unsigned char *P, uint64_t N, Fn &&Each)
 bool SeekZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, uint64_t BN, int Level, unsigned T, int Fd, uint32_t *Crc,
                   uint64_t *Written, std::string *Error, size_t Frame, uint64_t Limit)
 {
-    constexpr uint64_t Cap = 32u << 20, Margin = 256u << 10;
+    constexpr uint64_t Cap = 32u << 20, Margin = 1u << 20;
     std::unordered_map<uint64_t, uint64_t> Where;                  // a base chunk's hash -> its first offset
     Chunks(B, BN, [&](uint64_t At, uint64_t, uint64_t H) { Where.emplace(H, At); });
     const uint64_t Frames = std::max<uint64_t>(1, (N + Frame - 1) / Frame);
@@ -239,7 +239,9 @@ bool SeekZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, ui
             std::vector<std::pair<uint64_t, uint64_t>> Hits;       // (base offset, length) of the frame's chunks found
             Chunks(P + At, Nk, [&](uint64_t, uint64_t L, uint64_t H) { if (const auto W = Where.find(H); W != Where.end()) Hits.emplace_back(W->second, L); });
             uint64_t S = 0, E = 0;
-            if (BN <= Cap) { S = 0; E = BN; }
+            // (always the stretch the frame's chunks are found in: a whole base as every frame's prefix is loaded again
+            // for each frame, ten times the time, for nothing)
+            if (Hits.empty() && BN <= Cap) { S = 0; E = BN; }
             else if (Hits.empty())
             {
                 const uint64_t C = static_cast<uint64_t>((static_cast<long double>(At) + Nk / 2) * BN / std::max<uint64_t>(N, 1));
@@ -546,6 +548,17 @@ bool UnitWriter::Finish(const std::string &OutPath, std::string *Error)
     const int D = ::open(fs::path(OutPath).parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (D >= 0) { ::fsync(D); ::close(D); }
     return true;
+}
+
+bool PatchProbe(const unsigned char *P, uint64_t N, const unsigned char *B, uint64_t BN, int Level, unsigned Threads, size_t Frame,
+                uint64_t *Bytes, std::string *Error)
+{
+    const int Fd = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (Fd < 0) { if (Error) *Error = "/dev/null does not open"; return false; }
+    uint32_t Crc = 0;
+    const bool Ok = SeekZPatchTo(P, N, B, BN, Level, Threads, Fd, &Crc, Bytes, Error, Frame, UINT64_MAX);
+    ::close(Fd);
+    return Ok;
 }
 
 } // namespace Build

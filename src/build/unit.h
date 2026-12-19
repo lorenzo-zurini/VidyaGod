@@ -36,8 +36,8 @@ public:
     // A CID the unit already makes is not made twice (the first address given stays). Thread-safe: many files may be
     // added at once, each compressed by Threads threads (0: the writer's).
     // Frame: the seekable frames' size (decompressed). FrameWhole for a file a game reads whole (bigger frames compress
-    // better: 8 MiB stores 5% less than 256 KiB); FrameSeek for one read by seeking (a container kept whole, the solid
-    // stream of small files): a read decodes no more than its frame.
+    // better: 8 MiB stores 5% less than 256 KiB; the solid stream of small files too); FrameSeek for one read by seeking
+    // (a container kept whole): a read decodes no more than its frame.
     static constexpr size_t FrameSeek = 256u << 10, FrameWhole = 8u << 20;
     bool AddNew(const std::string &Address, const Hashed &H, const unsigned char *P, std::string *Error = nullptr, unsigned Threads = 0,
                 size_t Frame = FrameWhole);
@@ -89,6 +89,11 @@ private:
 
 // The CRC-32 (zip's, IEEE 802.3) of N bytes continuing from Crc (start at 0).
 uint32_t Crc32(uint32_t Crc, const void *Data, size_t N);
+
+// The seekable zpatch the unit writer would make of P (N bytes) over B (BN bytes) in frames of Frame bytes: its size in
+// *Bytes, nothing written (`build10 patch-probe`: frame sizes and stretches measured on real files).
+bool PatchProbe(const unsigned char *P, uint64_t N, const unsigned char *B, uint64_t BN, int Level, unsigned Threads, size_t Frame,
+                uint64_t *Bytes, std::string *Error = nullptr);
 
 } // namespace Build
 

@@ -781,7 +781,9 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         if (W >= 0) ::close(W);
         if (!Ok || ::rename(Tmp.c_str(), To.c_str()) != 0) ::unlink(Tmp.c_str());
     };
-    auto FrameOf = [&](size_t I) { return New[I]->SeekRead || New[I] == SolidItem.get() ? UnitWriter::FrameSeek : UnitWriter::FrameWhole; };
+    // (the solid stream in 8 MiB frames too: measured on two of Minecraft's streams, its patch was 2% bigger in 256 KiB
+    // frames and took fifteen times as long; small files are read together, at a game's start or a jar's rebuild)
+    auto FrameOf = [&](size_t I) { return New[I]->SeekRead ? UnitWriter::FrameSeek : UnitWriter::FrameWhole; };
     auto Add = [&](size_t I, unsigned Th) {
         std::shared_ptr<Flat> F = New[I]->Bytes;
         if (!F && New[I]->S) F = std::shared_ptr<Flat>(Src.Bytes(*New[I]->S, &AddErr[I]));
