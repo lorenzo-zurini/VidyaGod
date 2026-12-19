@@ -409,7 +409,16 @@ bool UnitWriter::Finish(const std::string &OutPath, std::string *Error)
         Ok = Ok && WriteAll(Fd, H.data(), H.size());
         At += H.size();
     };
-    Local("TREE.txt", Tree.size(), Crc32(0, Tree.data(), Tree.size()));
+    // the table compressed (a stored member holding one zstd frame: the zip stays all stored, read in place): a line per
+    // file repeats paths and the solid stream's CID, which text compression all but removes
+    {
+        std::string Z(ZSTD_compressBound(Tree.size()), '\0');
+        const size_t Zn = ZSTD_compress(Z.data(), Z.size(), Tree.data(), Tree.size(), 19);
+        if (ZSTD_isError(Zn)) { ::close(Fd); if (Error) *Error = "the table does not compress"; return false; }
+        Z.resize(Zn);
+        Tree.swap(Z);
+    }
+    Local("TREE.txt.zst", Tree.size(), Crc32(0, Tree.data(), Tree.size()));
     Ok = Ok && WriteAll(Fd, Tree.data(), Tree.size());
     At += Tree.size();
     for (const Member &M : Members)

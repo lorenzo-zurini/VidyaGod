@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <zstd.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -87,6 +88,13 @@ std::vector<ZipMember> Members(const std::string &Zip)
         const std::string Name = Zip.substr(At + 30, NameLen);
         const size_t Data = At + 30 + NameLen + Extra;
         Out.push_back({ Name, Crc, Zip.substr(Data, Size) });
+        if (Name == "TREE.txt.zst")
+        {   // (the table, compressed: given back as the text, first, by the name a reader asks for)
+            const std::string &C = Out.back().Data;
+            std::string T(ZSTD_getFrameContentSize(C.data(), C.size()), '\0');
+            T.resize(ZSTD_decompress(T.data(), T.size(), C.data(), C.size()));
+            Out.back() = { "TREE.txt", Build::Crc32(0, T.data(), T.size()), T };
+        }
         At = Data + Size;
     }
     return Out;

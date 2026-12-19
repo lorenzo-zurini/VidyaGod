@@ -1,4 +1,5 @@
 #include "cidcache.h"
+#include <zstd.h>
 
 #include "bytesource.h"     // VidyaGodFS: FdByteSource, SliceByteSource
 #include "cid.h"            // Cid::OfContent: the library's content recipe
@@ -271,7 +272,22 @@ bool Produce(const fs::path &P, const std::string &Name, std::vector<Produced> &
                 + " a tree may hold (split the tree into parts)";
             return false;
         }
-    if (P.extension() == ".vgtz" && ReadMember(Z, "TREE.txt", T, kMaxTable) && T.rfind("VGTREE 2\n", 0) == 0)
+    // (the table stored as it is, or as one zstd frame in "TREE.txt.zst": what it holds at most is the same limit)
+    if (P.extension() == ".vgtz" && T.empty() && Z->byName.count("TREE.txt.zst"))
+    {
+        std::string C;
+        if (ReadMember(Z, "TREE.txt.zst", C, kMaxTable))
+        {
+            const unsigned long long N = ZSTD_getFrameContentSize(C.data(), C.size());
+            if (N != ZSTD_CONTENTSIZE_ERROR && N != ZSTD_CONTENTSIZE_UNKNOWN && N <= kMaxTable)
+            {
+                T.assign(static_cast<size_t>(N), '\0');
+                if (ZSTD_isError(ZSTD_decompress(T.data(), T.size(), C.data(), C.size()))) T.clear();
+            }
+            else { Out.resize(1); Op.clear(); Err = "its compressed table says no size, or one over the " + std::to_string(kMaxTable) + " a tree may hold"; return false; }
+        }
+    }
+    if (P.extension() == ".vgtz" && (!T.empty() || ReadMember(Z, "TREE.txt", T, kMaxTable)) && T.rfind("VGTREE 2\n", 0) == 0)
     {
         if (TreeLines(T, Z, Name, Out, Op, Err)) return true;
         Out.resize(1); Op.clear();                                        // a tree that does not read makes nothing
