@@ -255,6 +255,39 @@ VG_COMMANDS
         }, {} });
 
     Command::Register({
+        "cids cat", "a file of a package folder's storage, by its CID, written out (made from its recipes and checked)",
+        "Makes one file the folder's storage produces (a node's file, an archive's member, a solid stream, a patch's base) "
+        "from the recipes its CID cache chose, writes it to --out and checks it is that CID's bytes. For looking at what the "
+        "storage holds: a member to give a plugin, a file to compare.",
+        { AsPath(Pos("package", "a package folder")), Pos("cid", "the CID"), AsPath(Opt("out", "where to write it", Type::String, true)) },
+        { "cids cat ~/.VidyaGod/LIBRARY/VidyaGod/[749]\\ Age\\ of\\ Empires\\ II QmQbrjKN5vMPn5r6FPZ8x2mgzLJd15PHRGV5m2H6cHDx7P --out file.bin" },
+        { "cidstore::Store::get" }, Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const std::string C = Command::Str(A, "cid"), Out = Command::Str(A, "out");
+            std::set<std::string> Missing;
+            const nlohmann::json Rs = CidCache::Recipes({ Command::Str(A, "package") }, { C }, AppPaths::DataRoot() / "CACHE" / "cids", Missing);
+            if (Missing.count(C) || !Rs.is_object()) throw std::runtime_error(C + ": nothing in the folder makes it");
+            std::map<std::string, cidstore::Recipe> R;
+            for (auto It = Rs.begin(); It != Rs.end(); ++It) { cidstore::Recipe X; std::string E; if (cidstore::ParseRecipe(It.value(), X, E)) R[It.key()] = std::move(X); }
+            cidstore::Store St(std::move(R));
+            std::string Err;
+            auto B = St.get(C, Err);
+            if (!B) throw std::runtime_error(C + ": " + Err);
+            std::ofstream O(Out, std::ios::binary | std::ios::trunc);
+            std::vector<char> Buf(8u << 20);
+            for (uint64_t At = 0; At < B->size();)
+            {
+                const size_t N = static_cast<size_t>(std::min<uint64_t>(Buf.size(), B->size() - At));
+                if (!B->preadAll(Buf.data(), N, At) || !O.write(Buf.data(), static_cast<std::streamsize>(N))) throw std::runtime_error(Out + ": not written (" + C + " did not read)");
+                At += N;
+            }
+            O.close();
+            const std::string Got = Cid::OfFile(Out);
+            if (Got != C) { std::error_code Ec; std::filesystem::remove(Out, Ec); throw std::runtime_error(C + ": made other bytes (" + Got + ")"); }
+            return json{ {"cid", C}, {"size", B->size()}, {"out", Out} };
+        }, {} });
+
+    Command::Register({
         "cids plugins", "the format plugins built into this build (src/plugins): each encoding, its version, what it does",
         "Generation 10 storage reads containers through format plugins (MetaPackageFormat 26.4): plain C, built in, named by "
         "their encoding and versioned. A tree names one in its enc lines; one this build lacks makes nothing here. "

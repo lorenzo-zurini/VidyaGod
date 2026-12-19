@@ -92,6 +92,14 @@
    "mode": "list"
   },
   {
+   "enc": "H3SND",
+   "mode": "list"
+  },
+  {
+   "enc": "H3VID",
+   "mode": "list"
+  },
+  {
    "enc": "SARC",
    "mode": "code"
   },
