@@ -35,13 +35,18 @@ public:
     // A `new` line: the file whose H.Size bytes are at P (already hashed as H) is made from its own bytes, at Address.
     // A CID the unit already makes is not made twice (the first address given stays). Thread-safe: many files may be
     // added at once, each compressed by Threads threads (0: the writer's).
-    bool AddNew(const std::string &Address, const Hashed &H, const unsigned char *P, std::string *Error = nullptr, unsigned Threads = 0);
+    // Frame: the seekable frames' size (decompressed). FrameWhole for a file a game reads whole (bigger frames compress
+    // better: 8 MiB stores 5% less than 256 KiB); FrameSeek for one read by seeking (a container kept whole, the solid
+    // stream of small files): a read decodes no more than its frame.
+    static constexpr size_t FrameSeek = 256u << 10, FrameWhole = 8u << 20;
+    bool AddNew(const std::string &Address, const Hashed &H, const unsigned char *P, std::string *Error = nullptr, unsigned Threads = 0,
+                size_t Frame = FrameWhole);
 
     // The smaller of a `new` line and a `zpatch` line over BaseCid (its bytes flat in BaseFile: one zstd frame with the
     // base as its prefix, what `zstd --patch-from` writes and VidyaGodFS reads): both are made, the bigger dropped.
     // *Patched: whether the zpatch won. Thread-safe like AddNew; the zpatch frame runs on one thread.
     bool AddBest(const std::string &Address, const Hashed &H, const unsigned char *P, const std::string &BaseCid,
-                 const std::string &BaseFile, bool *Patched, std::string *Error = nullptr, unsigned Threads = 0);
+                 const std::string &BaseFile, bool *Patched, std::string *Error = nullptr, unsigned Threads = 0, size_t Frame = FrameWhole);
 
     // The lines a decoded container needs (spec 26.2): its encoding declared once ("enc <ENC> <plugin> <version>"); a
     // container a list-only plugin reads in place ("open <CID> <ENC>"); a coded container, made by its plugin from its

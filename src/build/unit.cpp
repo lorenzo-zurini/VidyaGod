@@ -63,7 +63,6 @@ uint32_t Crc32(uint32_t Crc, const void *Data, size_t N)
 
 namespace {
 
-constexpr size_t Frame = 256 * 1024;                         // a seekable frame's input (vgtree::kZstdFrame)
 constexpr uint32_t Skippable = 0x184D2A5E, SeekMagic = 0x8F92EAB1;
 
 bool WriteAll(int Fd, const void *P, size_t N)
@@ -77,7 +76,8 @@ void Le(std::string &O, uint64_t V, int Bytes) { for (int I = 0; I < Bytes; ++I)
 
 // The seekable zstd of N bytes at P into Fd: frames compressed by up to T threads at once, written in order, with the
 // CRC-32 and size of what was written. Memory: a window of compressed frames (4 per thread), never the whole input.
-bool SeekableTo(const unsigned char *P, uint64_t N, int Level, unsigned T, int Fd, uint32_t *Crc, uint64_t *Written, std::string *Error)
+bool SeekableTo(const unsigned char *P, uint64_t N, int Level, unsigned T, int Fd, uint32_t *Crc, uint64_t *Written, std::string *Error,
+                size_t Frame = UnitWriter::FrameSeek)
 {
     const uint64_t Frames = std::max<uint64_t>(1, (N + Frame - 1) / Frame);
     const size_t Bound = ZSTD_compressBound(Frame);
@@ -170,7 +170,7 @@ uint64_t UnitWriter::MemberBytes() const
     return N;
 }
 
-bool UnitWriter::AddNew(const std::string &Address, const Hashed &H, const unsigned char *P, std::string *Error, unsigned T)
+bool UnitWriter::AddNew(const std::string &Address, const Hashed &H, const unsigned char *P, std::string *Error, unsigned T, size_t Frame)
 {
     if (Address.empty() || Address.size() > 4096 || Address.find_first_of(std::string("\t\n\r\0", 4)) != std::string::npos)
     { if (Error) *Error = "an address the table cannot hold: " + Address.substr(0, 200); return false; }
@@ -184,7 +184,7 @@ bool UnitWriter::AddNew(const std::string &Address, const Hashed &H, const unsig
     M.Name = "add/" + H.Cid + ".zst";
     M.Path = Work + "/" + H.Cid + ".zst";
     const int Out = ::open(M.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    const bool Ok = Out >= 0 && SeekableTo(P, H.Size, Level, T ? T : Threads, Out, &M.Crc, &M.Size, Error);
+    const bool Ok = Out >= 0 && SeekableTo(P, H.Size, Level, T ? T : Threads, Out, &M.Crc, &M.Size, Error, Frame);
     if (Out >= 0) ::close(Out);
     if (!Ok) { if (Error && Error->empty()) *Error = M.Path + ": cannot be written"; return false; }
     std::lock_guard<std::mutex> G(Mu);
@@ -230,7 +230,7 @@ bool ZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, uint64
 } // namespace
 
 bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const unsigned char *TP, const std::string &BaseCid,
-                         const std::string &BaseFile, bool *Patched, std::string *Error, unsigned T)
+                         const std::string &BaseFile, bool *Patched, std::string *Error, unsigned T, size_t Frame)
 {
     *Patched = false;
     if (Address.empty() || Address.size() > 4096 || Address.find_first_of(std::string("\t\n\r\0", 4)) != std::string::npos)
@@ -264,7 +264,7 @@ bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const unsi
     if (!ZOk || Z.Size * 8 >= TN)
     {
         Fd = ::open(Plain.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        Ok = Fd >= 0 && SeekableTo(TP, TN, Level, T ? T : Threads, Fd, &Plain.Crc, &Plain.Size, Error);
+        Ok = Fd >= 0 && SeekableTo(TP, TN, Level, T ? T : Threads, Fd, &Plain.Crc, &Plain.Size, Error, Frame);
         if (Fd >= 0) ::close(Fd);
     }
     else Plain.Size = UINT64_MAX;                                                  // (not made: the patch wins)

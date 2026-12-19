@@ -23,6 +23,7 @@
 #include "sha256x8.h"
 #include "store.h"
 #include "unit.h"
+#include <zstd.h>
 
 #include <chrono>
 #include <unistd.h>
@@ -299,7 +300,7 @@ VG_COMMANDS
         { "Build::ViewSource::Open", "Build::ViewSource::List", "Build::ViewSource::Bytes", "Build::ViewSource::Recipe", "Build::ViewSource::Facts",
           "Build::ViewSource::Name", "Build::ViewSource::Unread", "Build::AddressOfViewPath", "Build::Source::Recipe",
           "Build::Detect", "Build::DecodeProven", "Build::SideCandidates", "Build::SideProvider", "Build::DecodeMin", "Build::DecodeDepth", "Build::UnitWriter::AddEnc", "Build::UnitWriter::AddOpen",
-          "Build::UnitWriter::AddCoded", "Build::UnitWriter::AddPieces", "Build::UnitWriter::Makes" }, Command::Needs::Config, false,
+          "Build::UnitWriter::AddCoded", "Build::UnitWriter::AddPieces", "Build::UnitWriter::AddRange", "Build::UnitWriter::Makes" }, Command::Needs::Config, false,
         [](Command::Context &C, const json &A) {
             const double T0 = Now();
             const auto I = Index(C);
@@ -714,5 +715,192 @@ VG_COMMANDS
             O.write(reinterpret_cast<const char *>(Cur->P), static_cast<std::streamsize>(Cur->N));
             if (!O) throw std::runtime_error(Command::Str(A, "out") + ": cannot be written");
             return json{ {"out", Command::Str(A, "out")}, {"bytes", Cur->N}, {"steps", Steps} };
+        }, {} });
+
+    Command::Register({
+        "build10 audit", "where a gen 10 package's bytes go, against the floor of its files compressed as one",
+        "Every distinct file the package's nodes name, made by the engine from the package's storage, in node order, is "
+        "compressed as one solid zstd stream (level 19, a 2 GiB long-distance window): the FLOOR no storage of these files "
+        "can much beat. Its storage is attributed byte by byte (each unit's members by the lines that use them: solid "
+        "streams, files stored whole, patches, container records, the bytes between a container's members, the table; zip "
+        "overhead; the node files, raw and as they would compress), and probed for redundancy it does not remove: content "
+        "chunks (about 8 KiB, cut by content) repeated across distinct files, and files over 64 KiB that zstd cannot shrink "
+        "and no plugin decoded (compressed data of a format unknown to the rules). Nothing is written.",
+        { AsPath(Pos("package", "the package folder")), Opt("level", "zstd level for the floor (default 19)", Type::Int),
+          AsPath(Opt("from", "other folders whose storage makes files the package's own does not (as build10 repack)")) },
+        { "build10 audit ~/Storage/tmp/gen10/repacked/LIBRARY/VidyaGod/[777]\\ Quake" },
+        { }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const double T0 = Now();
+            const fs::path Pkg = Command::Str(A, "package");
+            std::error_code Ec;
+            const std::string CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
+            std::vector<std::string> From{ Pkg.string() };
+            if (A.contains("from")) { std::stringstream Fs(Command::Str(A, "from")); for (std::string F; std::getline(Fs, F, ':');) if (!F.empty()) From.push_back(F); }
+            // the node files, and the storage files
+            std::vector<fs::path> Nodes, Units, Plain;
+            for (const auto &X : fs::directory_iterator(Pkg, Ec))
+            {
+                if (!X.is_regular_file(Ec)) continue;
+                const std::string F = X.path().filename().string();
+                if (F.rfind(".vgbuild-", 0) == 0) continue;
+                if (X.path().extension() == ".json") Nodes.push_back(X.path());
+                else if (X.path().extension() == ".vgtz") Units.push_back(X.path());
+                else Plain.push_back(X.path());
+            }
+            std::sort(Nodes.begin(), Nodes.end());
+            // the floor, and the probes over the same bytes
+            ZSTD_CCtx *Cx = ZSTD_createCCtx();
+            ZSTD_CCtx_setParameter(Cx, ZSTD_c_compressionLevel, A.value("level", 19));
+            ZSTD_CCtx_setParameter(Cx, ZSTD_c_windowLog, 31);
+            ZSTD_CCtx_setParameter(Cx, ZSTD_c_enableLongDistanceMatching, 1);
+            ZSTD_CCtx_setParameter(Cx, ZSTD_c_nbWorkers, 8);
+            std::vector<char> OutBuf(ZSTD_CStreamOutSize());
+            uint64_t FloorBytes = 0, Raw = 0, NFiles = 0, NodeRaw = 0;
+            std::set<std::string> Seen;
+            std::unordered_set<uint64_t> Chunks;
+            uint64_t ChunkBytes = 0, DupChunkBytes = 0, Incompressible = 0, IncompressibleFiles = 0;
+            std::vector<std::string> IncompressibleEx;
+            std::map<std::string, uint64_t> RawByKind;
+            auto Feed = [&](const unsigned char *P, size_t N, ZSTD_EndDirective E) {
+                ZSTD_inBuffer In{ P, N, 0 };
+                for (;;)
+                {
+                    ZSTD_outBuffer Ou{ OutBuf.data(), OutBuf.size(), 0 };
+                    const size_t Left = ZSTD_compressStream2(Cx, &Ou, &In, E);
+                    FloorBytes += Ou.pos;
+                    if (ZSTD_isError(Left)) throw std::runtime_error("the floor does not compress");
+                    if (E == ZSTD_e_end ? Left == 0 : In.pos == In.size) break;
+                }
+            };
+            // gear hash content chunks (about 8 KiB): bytes in chunks seen before, in another distinct file
+            uint64_t Gear[256];
+            { uint64_t X = 0x9E3779B97F4A7C15ull; for (auto &G : Gear) { X ^= X << 13; X ^= X >> 7; X ^= X << 17; G = X; } }
+            auto Chunk = [&](const unsigned char *P, uint64_t N) {
+                uint64_t H = 0, Start = 0;
+                for (uint64_t I = 0; I < N; ++I)
+                {
+                    H = (H << 1) + Gear[P[I]];
+                    if (((H & 0x1FFF) == 0 && I - Start >= 2048) || I - Start >= 65536 || I + 1 == N)
+                    {
+                        const uint64_t L = I + 1 - Start;
+                        const uint64_t K = std::hash<std::string_view>{}(std::string_view(reinterpret_cast<const char *>(P + Start), static_cast<size_t>(L))) ^ (L * 0x9E3779B97F4A7C15ull);
+                        ChunkBytes += L;
+                        if (!Chunks.insert(K).second) DupChunkBytes += L;
+                        Start = I + 1;
+                    }
+                }
+            };
+            ZSTD_CCtx *Probe = ZSTD_createCCtx();
+            std::vector<char> PBuf(ZSTD_compressBound(1 << 20));
+            for (const fs::path &Nf : Nodes)
+            {
+                std::ifstream In(Nf, std::ios::binary);
+                const std::string Bytes((std::istreambuf_iterator<char>(In)), {});
+                NodeRaw += Bytes.size();
+                const json J = json::parse(Bytes, nullptr, false);
+                if (J.is_discarded() || !Node10::Is(J)) continue;
+                std::string Err;
+                auto Src = Build::StoredSource::Open(J, From, CacheDir, Pkg.string() + "/.vgbuild-audit-" + std::to_string(::getpid()), Nf.stem().string(), &Err);
+                if (!Src) throw std::runtime_error(Nf.filename().string() + ": " + Err);
+                std::vector<Build::SourceEntry> L;
+                Src->List(&L, &Err);
+                for (const auto &E : L)
+                {
+                    const std::string C = Src->Recipe(E);
+                    if (!Seen.insert(C).second) continue;
+                    auto F = Src->Bytes(E, &Err);
+                    if (!F) throw std::runtime_error(E.Path + ": " + Err);
+                    ++NFiles; Raw += F->N;
+                    const size_t D = E.Path.rfind('.'), Sl = E.Path.rfind('/');
+                    RawByKind[D != std::string::npos && (Sl == std::string::npos || D > Sl) ? E.Path.substr(D) : std::string("(none)")] += F->N;
+                    Feed(F->P, static_cast<size_t>(F->N), ZSTD_e_continue);
+                    Chunk(F->P, F->N);
+                    if (F->N >= (64u << 10))
+                    {   // does zstd shrink its first MiB? if not, and no plugin decoded it, it is compressed data we do not read
+                        const size_t K = static_cast<size_t>(std::min<uint64_t>(F->N, 1u << 20));
+                        const size_t Z = ZSTD_compressCCtx(Probe, PBuf.data(), PBuf.size(), F->P, K, 1);
+                        if (!ZSTD_isError(Z) && Z * 100 >= K * 97) { Incompressible += F->N; ++IncompressibleFiles; if (IncompressibleEx.size() < 25) IncompressibleEx.push_back(E.Path); }
+                    }
+                }
+            }
+            Feed(nullptr, 0, ZSTD_e_end);
+            ZSTD_freeCCtx(Cx); ZSTD_freeCCtx(Probe);
+            fs::remove_all(Pkg.string() + "/.vgbuild-audit-" + std::to_string(::getpid()), Ec);
+            // the node files as they would compress together
+            uint64_t NodeZ = 0;
+            {
+                ZSTD_CCtx *Nx = ZSTD_createCCtx();
+                ZSTD_CCtx_setParameter(Nx, ZSTD_c_compressionLevel, 19);
+                ZSTD_CCtx_setParameter(Nx, ZSTD_c_windowLog, 27);
+                ZSTD_CCtx_setParameter(Nx, ZSTD_c_enableLongDistanceMatching, 1);
+                std::vector<char> O(ZSTD_CStreamOutSize());
+                for (size_t I = 0; I < Nodes.size(); ++I)
+                {
+                    std::ifstream In(Nodes[I], std::ios::binary);
+                    const std::string B((std::istreambuf_iterator<char>(In)), {});
+                    ZSTD_inBuffer Ib{ B.data(), B.size(), 0 };
+                    const ZSTD_EndDirective E = I + 1 == Nodes.size() ? ZSTD_e_end : ZSTD_e_continue;
+                    for (;;) { ZSTD_outBuffer Ob{ O.data(), O.size(), 0 }; const size_t Left = ZSTD_compressStream2(Nx, &Ob, &Ib, E); NodeZ += Ob.pos; if (ZSTD_isError(Left) || (E == ZSTD_e_end ? Left == 0 : Ib.pos == Ib.size)) break; }
+                }
+                ZSTD_freeCCtx(Nx);
+            }
+            // the storage, byte by byte: each unit's members by the lines that use them
+            std::map<std::string, uint64_t> By;
+            uint64_t UnitTotal = 0, PlainTotal = 0;
+            for (const fs::path &P : Plain) PlainTotal += fs::file_size(P, Ec);
+            for (const fs::path &U : Units)
+            {
+                std::ifstream In(U, std::ios::binary);
+                const std::string Z((std::istreambuf_iterator<char>(In)), {});
+                UnitTotal += Z.size();
+                auto U16 = [&](size_t At) { return static_cast<uint32_t>(static_cast<unsigned char>(Z[At]) | static_cast<unsigned char>(Z[At + 1]) << 8); };
+                auto U32 = [&](size_t At) { return U16(At) | U16(At + 2) << 16; };
+                std::map<std::string, uint64_t> Mem;                 // member name -> its bytes
+                std::string Table;
+                for (size_t At = 0; At + 30 <= Z.size() && U32(At) == 0x04034b50;)
+                {
+                    uint64_t Size = U32(At + 18);
+                    const uint32_t NL = U16(At + 26), EL = U16(At + 28);
+                    const std::string Name = Z.substr(At + 30, NL);
+                    if (Size == 0xFFFFFFFFu && EL >= 20) Size = static_cast<uint64_t>(U32(At + 30 + NL + 4)) | static_cast<uint64_t>(U32(At + 30 + NL + 8)) << 32;
+                    const size_t D = At + 30 + NL + EL;
+                    Mem[Name] = Size;
+                    if (Name == "TREE.txt") Table = Z.substr(D, static_cast<size_t>(Size));
+                    if (Name == "TREE.txt.zst") { const std::string C = Z.substr(D, static_cast<size_t>(Size)); Table.assign(ZSTD_getFrameContentSize(C.data(), C.size()), '\0'); Table.resize(ZSTD_decompress(Table.data(), Table.size(), C.data(), C.size())); }
+                    At = D + static_cast<size_t>(Size);
+                }
+                uint64_t Members = 0;
+                for (const auto &[N, S] : Mem) Members += S;
+                By["zip headers and directory"] += Z.size() - Members;
+                By["table"] += Mem.count("TREE.txt.zst") ? Mem["TREE.txt.zst"] : Mem["TREE.txt"];
+                std::stringstream Ts(Table);
+                for (std::string L; std::getline(Ts, L);)
+                {
+                    std::vector<std::string> F;
+                    std::stringstream Ls(L);
+                    for (std::string X; std::getline(Ls, X, '\t');) F.push_back(X);
+                    if (F.size() < 5) continue;
+                    std::string Kind;
+                    if (F[0] == "new") Kind = F[1] == "#solid" ? "solid stream, whole" : "files stored whole";
+                    else if (F[0] == "zpatch") Kind = F[1] == "#solid" ? "solid stream, patched" : "files patched";
+                    else if (F[0] == "coded") Kind = "container records";
+                    else if (F[0] == "pieces") Kind = "bytes between a container's members";
+                    else continue;
+                    for (size_t I = 4; I < F.size(); ++I) if (const auto It = Mem.find(F[I]); It != Mem.end()) { By[Kind] += It->second; Mem.erase(It); }
+                }
+            }
+            json Kinds = json::array();
+            for (const auto &[K, B] : RawByKind) Kinds.push_back({ K, B });
+            std::sort(Kinds.begin(), Kinds.end(), [](const json &X, const json &Y) { return X[1].get<uint64_t>() > Y[1].get<uint64_t>(); });
+            if (Kinds.size() > 12) Kinds.erase(Kinds.begin() + 12, Kinds.end());
+            const uint64_t Stored = UnitTotal + PlainTotal;
+            return json{ {"package", Pkg.string()}, {"nodes", Nodes.size()}, {"distinct_files", NFiles}, {"raw_bytes", Raw},
+                         {"floor_bytes", FloorBytes}, {"storage_bytes", Stored}, {"storage_over_floor", FloorBytes ? double(Stored) / double(FloorBytes) : 0.0},
+                         {"node_files_bytes", NodeRaw}, {"node_files_compressed_together", NodeZ},
+                         {"storage_by_kind", By}, {"plain_storage_files_bytes", PlainTotal},
+                         {"chunks_repeated_across_files_bytes", DupChunkBytes}, {"chunked_bytes", ChunkBytes},
+                         {"incompressible_undecoded_bytes", Incompressible}, {"incompressible_undecoded_files", IncompressibleFiles},
+                         {"incompressible_examples", IncompressibleEx}, {"raw_by_extension", Kinds}, {"seconds", Now() - T0} };
         }, {} });
 }

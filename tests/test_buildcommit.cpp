@@ -873,3 +873,36 @@ TEST(the_bytes_between_members_are_a_file_patched_over_the_last_build)
     for (const std::string &C : Need) CHECK(Made.count(C) == 1);
     fs::remove_all(R);
 }
+
+// Teeth: one frame size for every file (all 256 KiB: 5% more storage for files read whole; all 8 MiB: a game seeking
+// in a container kept whole decodes 8 MiB per read): the frame counts of the two adds below differ, or this fails.
+TEST(files_read_whole_get_big_frames_and_containers_kept_whole_small_ones)
+{
+    const std::string R = Root("frames");
+    std::string Text;
+    for (int I = 0; Text.size() < (9u << 20); ++I) Text += "line " + std::to_string(I * 7919 % 100003) + " of the level script\n";
+    std::string Broken = "PK\x03\x04" + Text;                   // a zip no plugin reads: kept whole
+    Put(R + "/src/script.txt", Text);
+    Put(R + "/src/broken.zip", Broken);
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    Build::CommitResult Res;
+    std::string Err;
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Frames", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    auto FramesOf = [&](const std::string &Bytes) {
+        const std::string Cid = Cid::OfContent([&, At = size_t(0)](char *B, size_t N) mutable { const size_t K = std::min(N, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, K); At += K; return K; });
+        for (const auto &M : Ms)
+            if (M.Name == "add/" + Cid + ".zst" && M.Data.size() >= 9)
+            { const auto *P = reinterpret_cast<const unsigned char *>(M.Data.data() + M.Data.size() - 9); return uint32_t(P[0]) | uint32_t(P[1]) << 8 | uint32_t(P[2]) << 16 | uint32_t(P[3]) << 24; }
+        return 0u;
+    };
+    CHECK(FramesOf(Text) == 2);                                   // 9 MiB in 8 MiB frames
+    CHECK(FramesOf(Broken) == 37);                                // 9 MiB + 4 in 256 KiB frames
+    std::string CErr;
+    std::set<std::string> Made;
+    for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
+    CHECK(CErr.empty());
+    for (const auto &[K, V] : nlohmann::ordered_json::parse(Read(Res.Node))["FILES"].items()) if (V.is_array()) CHECK(Made.count(V[1].get<std::string>()) == 1);
+    fs::remove_all(R);
+}

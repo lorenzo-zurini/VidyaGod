@@ -206,6 +206,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         bool Probe = false;                   // inside a provider the package made already: looked at, no line written
         std::string MadeBy;                   // a member that is a range of its coded container: the pieces over it
         bool Gap = false;                     // the bytes between a coded content's members, or its record: stored, never decoded
+        bool SeekRead = false;                // a container kept whole (no plugin, refused): read by seeking, stored in small frames
     };
     std::deque<Item> Items;
     for (Entry &X : E)
@@ -483,6 +484,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         switch (Oc.K)
         {
         case Way::Whole:
+            Items[K].SeekRead = true;
             if (Oc.Undecoded) { ++R.Undecoded; Example(R.UndecodedExamples, Oc.Why); }
             else { ++R.Refused; if (Oc.SideMissing) ++R.SideMissing; Example(R.RefusedExamples, Oc.Why); }
             return true;
@@ -750,6 +752,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         if (W >= 0) ::close(W);
         if (!Ok || ::rename(Tmp.c_str(), To.c_str()) != 0) ::unlink(Tmp.c_str());
     };
+    auto FrameOf = [&](size_t I) { return New[I]->SeekRead || New[I] == SolidItem.get() ? UnitWriter::FrameSeek : UnitWriter::FrameWhole; };
     auto Add = [&](size_t I, unsigned Th) {
         std::shared_ptr<Flat> F = New[I]->Bytes;
         if (!F && New[I]->S) F = std::shared_ptr<Flat>(Src.Bytes(*New[I]->S, &AddErr[I]));
@@ -759,9 +762,9 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         {
             std::string FErr;
             const std::string Flat = Bs->Flat(BaseOf[I], &FErr);
-            if (!Flat.empty()) { bool P = false; if (U.AddBest(New[I]->Addr, New[I]->H, F->P, BaseOf[I], Flat, &P, &AddErr[I], Th)) { WasPatched[I] = P; KeepFlat(I, *F); } return; }
+            if (!Flat.empty()) { bool P = false; if (U.AddBest(New[I]->Addr, New[I]->H, F->P, BaseOf[I], Flat, &P, &AddErr[I], Th, FrameOf(I))) { WasPatched[I] = P; KeepFlat(I, *F); } return; }
         }
-        if (U.AddNew(New[I]->Addr, New[I]->H, F->P, &AddErr[I], Th)) KeepFlat(I, *F);
+        if (U.AddNew(New[I]->Addr, New[I]->H, F->P, &AddErr[I], Th, FrameOf(I))) KeepFlat(I, *F);
     };
     // Small items in parallel, one thread each; big ones one at a time, each by every thread (its frames in parallel).
     constexpr uint64_t Big = 8u << 20;
