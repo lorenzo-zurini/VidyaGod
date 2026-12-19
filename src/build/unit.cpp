@@ -3,6 +3,7 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -63,7 +65,7 @@ uint32_t Crc32(uint32_t Crc, const void *Data, size_t N)
 
 namespace {
 
-constexpr uint32_t Skippable = 0x184D2A5E, SeekMagic = 0x8F92EAB1;
+constexpr uint32_t Skippable = 0x184D2A5E, SeekMagic = 0x8F92EAB1, SeekZPatchMagic = 0x8F92EAB3;   // (vgtree::kSeekZPatchMagic)
 
 bool WriteAll(int Fd, const void *P, size_t N)
 {
@@ -195,35 +197,107 @@ bool UnitWriter::AddNew(const std::string &Address, const Hashed &H, const unsig
 
 namespace {
 
-// One zstd frame of the file at P (N bytes) with the base's whole bytes (B, BN) as its prefix, streamed into Fd, with
-// the CRC-32 and size of what was written. One thread: a prefix and a window this large are a single job.
-bool ZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, uint64_t BN, int Level, int Fd, uint32_t *Crc, uint64_t *Written, std::string *Error)
+// Content-defined chunks (a gear hash: a boundary where its low 12 bits are zero, chunks of 1 to 64 KiB) with an FNV-1a
+// hash of each: what a patch frame's stretch of the base is found by.
+template <class Fn> void Chunks(const unsigned char *P, uint64_t N, Fn &&Each)
 {
-    ZSTD_CCtx *Cx = ZSTD_createCCtx();
-    int WLog = 10;
-    while (WLog < 31 && (uint64_t(1) << WLog) < BN + N) ++WLog;
-    const bool Ok0 = Cx && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_compressionLevel, Level))
-        && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_checksumFlag, 1))
-        && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_windowLog, WLog))
-        && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_enableLongDistanceMatching, 1))
-        && !ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(Cx, N))
-        && !ZSTD_isError(ZSTD_CCtx_refPrefix(Cx, B, static_cast<size_t>(BN)));
-    if (!Ok0) { if (Cx) ZSTD_freeCCtx(Cx); if (Error) *Error = "no zstd context for a patch"; return false; }
-    std::vector<unsigned char> Out(1 << 20);
-    ZSTD_inBuffer In{ P, static_cast<size_t>(N), 0 };
-    uint32_t C = 0; uint64_t W = 0;
-    for (;;)
+    static const auto Gear = [] { std::array<uint64_t, 256> G{}; uint64_t X = 0x9E3779B97F4A7C15ull; for (auto &V : G) { X ^= X << 13; X ^= X >> 7; X ^= X << 17; V = X; } return G; }();
+    uint64_t At = 0;
+    while (At < N)
     {
-        ZSTD_outBuffer O{ Out.data(), Out.size(), 0 };
-        const size_t Left = ZSTD_compressStream2(Cx, &O, &In, ZSTD_e_end);
-        if (ZSTD_isError(Left)) { ZSTD_freeCCtx(Cx); if (Error) *Error = std::string("a patch did not compress: ") + ZSTD_getErrorName(Left); return false; }
-        C = Crc32(C, Out.data(), O.pos);
-        if (O.pos && !WriteAll(Fd, Out.data(), O.pos)) { ZSTD_freeCCtx(Cx); if (Error) *Error = "a patch was not written"; return false; }
-        W += O.pos;
-        if (Left == 0) break;
+        const uint64_t Max = std::min<uint64_t>(N - At, 64u << 10);
+        uint64_t H = 0, L = 0;
+        for (; L < Max; ++L) { H = (H << 1) + Gear[P[At + L]]; if (L >= 1024 && (H & 0xFFF) == 0) { ++L; break; } }
+        uint64_t F = 0xcbf29ce484222325ull;
+        for (uint64_t I = 0; I < L; ++I) { F ^= P[At + I]; F *= 0x100000001b3ull; }
+        Each(At, L, F);
+        At += L;
     }
-    ZSTD_freeCCtx(Cx);
-    *Crc = C; *Written = W;
+}
+
+// A seekable zpatch of the file at P (N bytes) over the base at B (BN bytes), see vgtree::SeekZPatchSource: frames of
+// Frame bytes, each compressed with the stretch of the base its chunks are found in (at most 32 MiB, the stretch that
+// holds the most of them; none found: the base's same place in proportion) as its prefix, by up to T threads. Gives up
+// (false, no error) once the patch passes Limit bytes: storing the file whole wins then.
+bool SeekZPatchTo(const unsigned char *P, uint64_t N, const unsigned char *B, uint64_t BN, int Level, unsigned T, int Fd, uint32_t *Crc,
+                  uint64_t *Written, std::string *Error, size_t Frame, uint64_t Limit)
+{
+    constexpr uint64_t Cap = 32u << 20, Margin = 256u << 10;
+    std::unordered_map<uint64_t, uint64_t> Where;                  // a base chunk's hash -> its first offset
+    Chunks(B, BN, [&](uint64_t At, uint64_t, uint64_t H) { Where.emplace(H, At); });
+    const uint64_t Frames = std::max<uint64_t>(1, (N + Frame - 1) / Frame);
+    std::vector<std::vector<unsigned char>> Out(Frames);
+    std::vector<uint64_t> BAt(Frames), BLen(Frames);
+    std::atomic<uint64_t> Next{ 0 }, Total{ 0 };
+    std::atomic<bool> Over{ false }, Failed{ false };
+    auto Worker = [&] {
+        ZSTD_CCtx *Cx = ZSTD_createCCtx();
+        if (!Cx) { Failed = true; return; }
+        for (uint64_t K; !Over && !Failed && (K = Next.fetch_add(1)) < Frames;)
+        {
+            const uint64_t At = K * Frame, Nk = std::min<uint64_t>(Frame, N - At);
+            std::vector<std::pair<uint64_t, uint64_t>> Hits;       // (base offset, length) of the frame's chunks found
+            Chunks(P + At, Nk, [&](uint64_t, uint64_t L, uint64_t H) { if (const auto W = Where.find(H); W != Where.end()) Hits.emplace_back(W->second, L); });
+            uint64_t S = 0, E = 0;
+            if (BN <= Cap) { S = 0; E = BN; }
+            else if (Hits.empty())
+            {
+                const uint64_t C = static_cast<uint64_t>((static_cast<long double>(At) + Nk / 2) * BN / std::max<uint64_t>(N, 1));
+                S = C > Cap / 2 ? std::min(C - Cap / 2, BN - Cap) : 0; E = S + Cap;
+            }
+            else
+            {   // the window of Cap bytes holding the most found bytes, then trimmed to what it holds (and a margin)
+                std::sort(Hits.begin(), Hits.end());
+                uint64_t Best = 0, In = 0; size_t BI = 0, BJ = 0;
+                for (size_t I = 0, J = 0; J < Hits.size(); ++J)
+                {
+                    In += Hits[J].second;
+                    while (Hits[J].first + Hits[J].second - Hits[I].first > Cap) In -= Hits[I++].second;
+                    if (In > Best) { Best = In; BI = I; BJ = J; }
+                }
+                S = Hits[BI].first > Margin ? Hits[BI].first - Margin : 0;
+                E = std::min(BN, Hits[BJ].first + Hits[BJ].second + Margin);
+                if (E - S > Cap) E = S + Cap;
+            }
+            BAt[K] = S; BLen[K] = E - S;
+            int WLog = 10;
+            while (WLog < 31 && (uint64_t(1) << WLog) < BLen[K] + Nk) ++WLog;
+            ZSTD_CCtx_reset(Cx, ZSTD_reset_session_and_parameters);
+            const bool Ok0 = !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_compressionLevel, Level))
+                && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_checksumFlag, 1))
+                && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_windowLog, WLog))
+                && !ZSTD_isError(ZSTD_CCtx_setParameter(Cx, ZSTD_c_enableLongDistanceMatching, 1))
+                && !ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(Cx, Nk))
+                && (BLen[K] == 0 || !ZSTD_isError(ZSTD_CCtx_refPrefix(Cx, B + S, static_cast<size_t>(BLen[K]))));
+            if (!Ok0) { Failed = true; break; }
+            Out[K].resize(ZSTD_compressBound(static_cast<size_t>(Nk)));
+            ZSTD_outBuffer Ob{ Out[K].data(), Out[K].size(), 0 };
+            ZSTD_inBuffer Ib{ P + At, static_cast<size_t>(Nk), 0 };
+            const size_t Left = ZSTD_compressStream2(Cx, &Ob, &Ib, ZSTD_e_end);   // (compress2 would forget the prefix)
+            if (ZSTD_isError(Left) || Left != 0) { Failed = true; break; }
+            const size_t C = Ob.pos;
+            Out[K].resize(C); Out[K].shrink_to_fit();
+            if ((Total += C) > Limit) Over = true;
+        }
+        ZSTD_freeCCtx(Cx);
+    };
+    std::vector<std::thread> Pool;
+    for (unsigned I = 0; I < std::max(1u, T); ++I) Pool.emplace_back(Worker);
+    for (auto &X : Pool) X.join();
+    if (Failed) { if (Error) *Error = "a patch frame did not compress"; return false; }
+    if (Over) return false;
+    std::string Tbl;
+    Le(Tbl, Skippable, 4); Le(Tbl, Frames * 24 + 9, 4);
+    for (uint64_t K = 0; K < Frames; ++K) { Le(Tbl, Out[K].size(), 4); Le(Tbl, std::min<uint64_t>(Frame, N - K * Frame), 4); Le(Tbl, BAt[K], 8); Le(Tbl, BLen[K], 8); }
+    Le(Tbl, Frames, 4); Tbl += '\0'; Le(Tbl, SeekZPatchMagic, 4);
+    uint32_t C = 0; uint64_t W = 0;
+    for (const auto &O : Out)
+    {
+        if (!WriteAll(Fd, O.data(), O.size())) { if (Error) *Error = "a patch was not written"; return false; }
+        C = Crc32(C, O.data(), O.size()); W += O.size();
+    }
+    if (!WriteAll(Fd, Tbl.data(), Tbl.size())) { if (Error) *Error = "a patch was not written"; return false; }
+    *Crc = Crc32(C, Tbl.data(), Tbl.size()); *Written = W + Tbl.size();
     return true;
 }
 
@@ -257,7 +331,8 @@ bool UnitWriter::AddBest(const std::string &Address, const Hashed &H, const unsi
     Z.Name = "patch/" + H.Cid + ".zpatch";     Z.Path = Work + "/" + H.Cid + ".zpatch";
     // the patch first: when it is under an eighth of the file, the whole file is not compressed as well
     int Fd = ::open(Z.Path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    const bool ZOk = Fd >= 0 && BN <= (2ull << 30) && ZPatchTo(TP, TN, BP, BN, Level, Fd, &Z.Crc, &Z.Size, nullptr);
+    std::string ZErr;
+    const bool ZOk = Fd >= 0 && SeekZPatchTo(TP, TN, BP, BN, Level, T ? T : Threads, Fd, &Z.Crc, &Z.Size, &ZErr, Frame, TN / 8);
     if (Fd >= 0) ::close(Fd);
     ::munmap(BP, BN);
     bool Ok = true;

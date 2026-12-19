@@ -364,3 +364,64 @@ TEST(a_moved_file_is_patched_over_the_file_it_shares_chunks_with)
     for (const auto &[K, V] : nlohmann::ordered_json::parse(Read(B.Node))["FILES"].items()) if (V.is_array()) CHECK(Made.count(V[1].get<std::string>()) == 1);
     fs::remove_all(R);
 }
+
+// Teeth: a patch that is one frame over its whole base (a read of any byte decodes the whole file), a frame given the
+// wrong stretch of its base (a frame after an insertion keeps its old place: it finds nothing, the patch loses to the
+// whole file), or a seek table the engine reads wrong: the patch is not taken, is not in frames, or does not make the
+// file back, and this fails.
+TEST(a_big_file_is_patched_frame_by_frame_each_over_its_own_stretch_of_the_base)
+{
+    const std::string R = Root("seekzpatch");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    std::string Big(80u << 20, '\0');
+    uint32_t X = 11;
+    for (auto &C : Big) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; C = static_cast<char>(X); }
+    std::string Prev, Unit2;
+    Build::CommitResult Rs[2];
+    for (int V = 0; V < 2; ++V)
+    {
+        if (V)
+        {   // its halves swapped (an archive laid out again: every frame's bytes far from their old place, where the same
+            // place in proportion finds nothing), 64 KiB of new bytes between them, a few bytes changed
+            std::string Ins(64u << 10, '\0');
+            for (auto &C : Ins) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; C = static_cast<char>(X); }
+            Big = Big.substr(40u << 20) + Ins + Big.substr(0, 40u << 20);
+            for (int K = 0; K < 8; ++K) Big[static_cast<size_t>(K) * 9999991 + 5] ^= 0x33;
+        }
+        const std::string F = R + "/v" + std::to_string(V);
+        Put(F + "/data.pak", Big);
+        Build::CommitOptions O;
+        O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", "Build " + std::to_string(V), S.get(), &Rs[V], &Err, O));
+        CHECK(Err.empty());
+        Prev = Rs[V].Node;
+        fs::remove_all(F);
+    }
+    CHECK(Rs[1].Patched == 1);
+    CHECK(Rs[1].UnitBytes < (512u << 10));                    // the new 64 KiB, little else
+    // the patch member: frames (one per 8 MiB), its table naming different stretches of the base
+    const std::string U = Read(Rs[1].Unit);
+    const size_t M = U.find("patch/");
+    CHECK(M != std::string::npos);
+    std::vector<uint64_t> Starts;
+    {
+        const size_t End = U.find("PK\x01\x02");                // (the zip's directory: the stored members end before it)
+        auto Rd = [&](size_t At) { uint64_t V = 0; for (int I = 7; I >= 0; --I) V = V << 8 | static_cast<unsigned char>(U[At + I]); return V; };
+        const size_t Foot = End == std::string::npos ? 0 : End - 9;
+        const uint32_t Frames = static_cast<uint32_t>(Rd(Foot) & 0xFFFFFFFF);
+        CHECK(static_cast<uint32_t>(Rd(Foot + 5) & 0xFFFFFFFF) == 0x8F92EAB3);
+        CHECK(Frames == 11);                                   // 80 MiB and 64 KiB in 8 MiB frames
+        for (uint32_t K = 0; Frames == 11 && K < Frames; ++K) Starts.push_back(Rd(Foot - size_t(Frames) * 24 + size_t(K) * 24 + 8));
+    }
+    CHECK(Starts.size() == 11 && Starts.front() > Starts.back());      // (the first frame's bytes are the base's second half)
+    std::string CErr;
+    std::set<std::string> Made;
+    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
+    CHECK(CErr.empty());
+    for (int V = 0; V < 2; ++V)
+        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/Build " + std::to_string(V) + ".json"))["FILES"].items())
+            if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
+    fs::remove_all(R);
+}
