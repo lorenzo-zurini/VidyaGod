@@ -141,8 +141,9 @@ TEST(commit_folder_makes_every_file_the_engine_can_produce_and_check)
         size_t P = Ms[0].Data.find('\n') + 1;
         CHECK(Ms[0].Data.substr(0, P) == "VGTREE 2\n");
         while (P < Ms[0].Data.size()) { const size_t E = Ms[0].Data.find('\n', P); const std::string L = Ms[0].Data.substr(P, E - P); const size_t T1 = L.find('\t'); Addr.push_back(L.substr(T1 + 1, L.find('\t', T1 + 1) - T1 - 1)); P = E + 1; }
-        CHECK(Addr.size() == 6);
+        CHECK(Addr.size() == 7);                             // (six small files, each a range of the one solid stream)
         CHECK(std::is_sorted(Addr.begin(), Addr.end()));
+        CHECK(Ms[0].Data.find("\nnew\t#solid\t") != std::string::npos && std::count(Ms[0].Data.begin(), Ms[0].Data.end(), '\n') == 8);
     }
 
     // A second commit of the same bytes: the store knows they are made, so no unit at all.
@@ -283,8 +284,8 @@ TEST(a_container_is_decoded_proven_and_its_members_stored_as_files)
     CHECK(Tree.find("\nenc\tZIP\tZIP\t") != std::string::npos);
     CHECK(Tree.find("\ncoded\tgame.pk3\t") != std::string::npos);
     CHECK(Tree.find("\npieces\tgame.pk3#ZIP\t") != std::string::npos);
-    CHECK(Tree.find("\nnew\tgame.pk3#ZIP:data/level3.txt\t") != std::string::npos);
-    CHECK(Tree.find("\nnew\tgame.pk3#ZIP:maps/a%23b.txt\t") != std::string::npos);
+    CHECK(Tree.find("\nrange\tgame.pk3#ZIP:data/level3.txt\t") != std::string::npos);
+    CHECK(Tree.find("\nrange\tgame.pk3#ZIP:maps/a%23b.txt\t") != std::string::npos);
     CHECK(Tree.find("zcopy.pk3") == std::string::npos);
     // the engine makes the zip back, bit for bit, from what the unit holds
     const std::string ZipCid = nlohmann::ordered_json::parse(Read(Res.Node))["FILES"]["game.pk3"][1].get<std::string>();
@@ -454,7 +455,7 @@ TEST(a_container_reads_its_side_input_and_its_line_names_it)
     CHECK(Coded != std::string::npos && Tree.substr(Coded, Tree.find('\n', Coded + 1) - Coded).ends_with("," + HBhd.Cid));
     CHECK(Tree.find("\nopen\t" + HPck.Cid + "," + HTab.Cid + "\tXCOMPCK\n") != std::string::npos);
     CHECK(Tree.find("\nopen\t") < std::min(Tree.find("\ncoded\t"), Tree.find("\nnew\t")));   // (declarations first)
-    CHECK(Tree.find("\nnew\tchr/c1000.tpfbdt#BXF:") != std::string::npos);
+    CHECK(Tree.find("\nrange\tchr/c1000.tpfbdt#BXF:") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -667,7 +668,7 @@ TEST(a_probed_member_named_as_a_side_input_is_stored)
     const auto Ms = Members(Read(Res2.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
     const std::string DictCid = Build::HashBytes(reinterpret_cast<const unsigned char *>(Dict.data()), Dict.size(), 1).Cid;
-    CHECK(Tree.find("\nnew\tPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\t" + std::to_string(Dict.size()) + "\t" + DictCid) != std::string::npos);
+    CHECK(Tree.find("\nrange\tPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\t" + std::to_string(Dict.size()) + "\t" + DictCid) != std::string::npos);
     CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -798,7 +799,7 @@ TEST(a_zip_with_stored_members_is_decoded_and_they_are_ranges_of_it)
     CHECK(Tree.find("\nnew\tlib.jar#ZIP:art/logo.png\t") == std::string::npos);
     // the duplicate: stored once as a file (its deflated copy's), no range line
     CHECK(Tree.find("\tlib.jar#ZIP:x/dup.bin\t") == std::string::npos || Tree.find("\npieces\tlib.jar#ZIP:x/dup.bin\t") == std::string::npos);
-    CHECK(Tree.find("\nnew\tlib.jar#ZIP:y/dup.bin\t") != std::string::npos || Tree.find("\nnew\tlib.jar#ZIP:x/dup.bin\t") != std::string::npos);
+    CHECK(Tree.find("\nrange\tlib.jar#ZIP:y/dup.bin\t") != std::string::npos || Tree.find("\nrange\tlib.jar#ZIP:x/dup.bin\t") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     { std::string CErr; std::map<std::string, int> St; for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) St[X.Cid] = std::max(St[X.Cid], X.State);
       CHECK(St[CidOf(Png)] == 1 && St[CidOf(Dup)] == 1 && St[CidOf(Cls)] == 1); }

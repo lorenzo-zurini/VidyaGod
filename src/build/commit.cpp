@@ -563,6 +563,47 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             ++R.NewFiles; R.NewBytes += It.H.Size;
         }
     }
+    // Small new files go into one SOLID stream (sorted by kind, then path), each a range of it: compressed together
+    // (one file's bytes help the next), patched over an earlier stream of the package (version to version, wherever a
+    // file moved), with no member or zip entry per file. A file of the stream is read by decoding the stream.
+    constexpr uint64_t SolidMax = 256u << 10;
+    std::vector<Item *> Solid;
+    std::unique_ptr<Item> SolidItem;
+    std::vector<std::pair<uint64_t, uint64_t>> SolidAt;     // each solid file's place in the stream
+    {
+        std::vector<Item *> Rest;
+        for (Item *X : New) (X->H.Size > 0 && X->H.Size < SolidMax ? Solid : Rest).push_back(X);
+        if (Solid.size() < 2) Solid.clear();
+        else
+        {
+            auto Kind = [](const std::string &A) { const size_t S = A.rfind('/'), D = A.rfind('.'); return D != std::string::npos && (S == std::string::npos || D > S) ? A.substr(D) : std::string(); };
+            std::stable_sort(Solid.begin(), Solid.end(), [&](const Item *X, const Item *Y) { const std::string Kx = Kind(X->Addr), Ky = Kind(Y->Addr); return Kx != Ky ? Kx < Ky : X->Addr < Y->Addr; });
+            fs::create_directories(Work, Ec);
+            const std::string SP = Work + "/solid.bin";
+            const int Fd = ::open(SP.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (Fd < 0) { if (Error) *Error = SP + ": cannot be written"; return false; }
+            uint64_t At = 0;
+            for (Item *X : Solid)
+            {
+                std::shared_ptr<Flat> F = X->Bytes;
+                std::string BE;
+                if (!F && X->S) F = std::shared_ptr<Flat>(Src.Bytes(*X->S, &BE));
+                if (!F || F->N != X->H.Size) { ::close(Fd); if (Error) *Error = X->Addr + ": its bytes do not read" + (BE.empty() ? "" : ": " + BE); return false; }
+                for (uint64_t W = 0; W < F->N;) { const ssize_t K = ::write(Fd, F->P + W, static_cast<size_t>(std::min<uint64_t>(F->N - W, 8u << 20))); if (K <= 0) { ::close(Fd); if (Error) *Error = SP + ": the disk is full or failing"; return false; } W += static_cast<uint64_t>(K); }
+                SolidAt.emplace_back(At, At + F->N);
+                At += F->N;
+            }
+            ::close(Fd);
+            auto M = MapFile(SP, Error);
+            if (!M) return false;
+            SolidItem = std::make_unique<Item>();
+            SolidItem->Addr = "#solid";                           // (one address for every stream of the package: addr: finds the last)
+            SolidItem->H = HashBytes(M->P, M->N, 0);
+            SolidItem->Bytes = std::shared_ptr<Flat>(M.release());
+            Rest.push_back(SolidItem.get());
+            New = std::move(Rest);
+        }
+    }
     // A changed item: its base is what its address held before (the parent's file at its path; a member's previous
     // build, remembered by address), when that is worth a patch and not MaxDepth patches deep already (spec 29, 6.2).
     std::vector<std::string> BaseOf(New.size());
@@ -586,6 +627,18 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             if (PR && New[I]->S && PR->Get(EncName(New[I]->Addr), &Pe) && Pe.K == StateEntry::File && Usable(Pe.Cid, Pe.Size, New[I]->H.Cid))
             { BaseOf[I] = Pe.Cid; Need.insert(Pe.Cid); continue; }
             std::string Prev;
+            if (New[I] == SolidItem.get())
+            {   // the package's recent streams, newest first: the first still under the depth bound
+                std::string L;
+                if (Store->Get(KeyOf(KindNode, "solids:" + PkgAbs), &L))
+                    for (size_t P0 = 0, P1; P0 < L.size(); P0 = P1 + 1)
+                    {
+                        P1 = L.find('\n', P0); if (P1 == std::string::npos) P1 = L.size();
+                        const std::string C = L.substr(P0, P1 - P0);
+                        if (Usable(C, 1u << 20, New[I]->H.Cid)) { BaseOf[I] = C; Need.insert(C); break; }
+                    }
+                continue;
+            }
             if (Store->Get(KeyOf(KindNode, "addr:" + PkgAbs + "\t" + New[I]->Addr), &Prev) && Usable(Prev, 1u << 20, New[I]->H.Cid))
             { BaseOf[I] = Prev; Need.insert(Prev); }
         }
@@ -658,12 +711,15 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     for (size_t I = 0; I < New.size(); ++I)                 // big items stored whole: one at a time, every thread on its frames
         if (New[I]->H.Size >= Big && !(Bs && !BaseOf[I].empty())) Add(I, 0);
     for (const std::string &X : AddErr) if (!X.empty()) { Bs.reset(); fs::remove_all(Work, Ec); if (Error) *Error = X; return false; }
+    for (size_t I = 0; I < Solid.size(); ++I)
+        U.AddRange(Solid[I]->Addr, Solid[I]->H.Size, Solid[I]->H.Cid, SolidItem->H.Cid, SolidAt[I].first, SolidAt[I].second);
     Bs.reset();
     for (size_t I = 0; I < New.size(); ++I) R.Patched += WasPatched[I];
     Lap(R.StoreS);
 
     std::vector<std::string> NewCids = CodedCids;           // what this unit makes (the store learns only these)
     for (const Item *X : New) NewCids.push_back(X->H.Cid);
+    for (const Item *X : Solid) NewCids.push_back(X->H.Cid);
 
     // 4. the node: given whole (a repack: every CID it names must be made), or built from the source: its state (every
     //    entry by its gen 10 address), what it lists (all of it, or the diff from its parent) and its facts
@@ -794,6 +850,16 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 const unsigned Below = Store->Get(KeyOf(KindNode, "depth:" + BaseOf[I]), &D) ? static_cast<unsigned>(std::stoul(D)) : 0;
                 Store->Put(KeyOf(KindNode, "depth:" + New[I]->H.Cid), std::to_string(Below + 1));
             }
+        if (SolidItem)                                                          // solids: the package's streams, newest first
+        {
+            std::string L, Old;
+            Store->Get(KeyOf(KindNode, "solids:" + PkgAbs), &Old);
+            L = SolidItem->H.Cid;
+            size_t Kept = 1;
+            for (size_t P0 = 0, P1; P0 < Old.size() && Kept < 16; P0 = P1 + 1, ++Kept)
+            { P1 = Old.find('\n', P0); if (P1 == std::string::npos) P1 = Old.size(); if (Old.compare(P0, P1 - P0, SolidItem->H.Cid) != 0) L += "\n" + Old.substr(P0, P1 - P0); }
+            Store->Put(KeyOf(KindNode, "solids:" + PkgAbs), L);
+        }
         for (const Item *X : New)                                               // match: its chunks, for later builds
             for (uint64_t F : X->Fp) Store->Put(KeyOf(KindChunk, std::string(reinterpret_cast<const char *>(&F), 8)), X->H.Cid);
         for (const std::string &C : NewCids)                                   // made: which unit makes it

@@ -337,6 +337,13 @@ bool UnitWriter::AddCoded(const std::string &Address, uint64_t Size, const std::
     return true;
 }
 
+void UnitWriter::AddRange(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &SrcCid, uint64_t A, uint64_t B)
+{
+    std::lock_guard<std::mutex> G(Mu);
+    if (!Made.insert(Cid).second) return;
+    Table.push_back({ Address, "range\t" + Address + "\t" + std::to_string(Size) + "\t" + Cid + "\t" + SrcCid + "\t" + std::to_string(A) + ".." + std::to_string(B) + "\n" });
+}
+
 bool UnitWriter::AddPieces(const std::string &Address, uint64_t Size, const std::string &Cid, const unsigned char *Gap, uint64_t GapSize,
                            const std::string &Pieces, std::string *Error)
 {

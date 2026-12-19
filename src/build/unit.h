@@ -56,6 +56,8 @@ public:
                   const std::vector<std::string> &Sides = {}, std::string *Error = nullptr);
     bool AddPieces(const std::string &Address, uint64_t Size, const std::string &Cid, const unsigned char *Gap, uint64_t GapSize,
                    const std::string &Pieces, std::string *Error = nullptr);
+    // A file that is bytes [A, B) of another file (spec 26.2: "range <src CID> <a>..<b>"): no member of its own.
+    void AddRange(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &SrcCid, uint64_t A, uint64_t B);
     // Whether the unit makes this CID already (a line was added for it).
     bool Makes(const std::string &Cid) const { std::lock_guard<std::mutex> G(Mu); return Made.count(Cid) != 0; }
 
