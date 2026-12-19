@@ -461,8 +461,27 @@ TEST(a_container_reads_its_side_input_and_its_line_names_it)
     const Build::Hashed HPck = Build::HashBytes(reinterpret_cast<const unsigned char *>(Pck.data()), Pck.size(), 1);
     const size_t Coded = Tree.find("\ncoded\tchr/c1000.tpfbdt\t");
     CHECK(Coded != std::string::npos && Tree.substr(Coded, Tree.find('\n', Coded + 1) - Coded).ends_with("," + HBhd.Cid));
-    CHECK(Tree.find("\nopen\t" + HPck.Cid + "," + HTab.Cid + "\tXCOMPCK\n") != std::string::npos);
-    CHECK(Tree.find("\nopen\t") < std::min(Tree.find("\ncoded\t"), Tree.find("\nnew\t")));   // (declarations first)
+    // the pack read in place with its index: its members' lines written (ranges of it, named by the index), no open
+    // line left for a reader to list and hash again; its encoding declared before the lines
+    CHECK(Tree.find("\nopen\t") == std::string::npos);
+    CHECK(Tree.find("\nenc\tXCOMPCK\t") != std::string::npos);
+    CHECK(Tree.find("\nrange\tunits/XCOM.PCK#XCOMPCK:") != std::string::npos && Tree.find("\t" + HPck.Cid + "\t") != std::string::npos);
+    CHECK(Tree.find("\nenc\tXCOMPCK\t") < std::min(Tree.find("\ncoded\t"), Tree.find("\nnew\t")));   // (declarations first)
+    (void)HTab;
+    {   // every member line made by the engine from the unit alone (a range off by a byte makes another CID: refused)
+        std::set<std::string> Want;
+        for (size_t At = Tree.find("\nrange\tunits/XCOM.PCK#XCOMPCK:"); At != std::string::npos; At = Tree.find("\nrange\tunits/XCOM.PCK#XCOMPCK:", At + 1))
+        {
+            size_t F = At + 1;
+            for (int K = 0; K < 3; ++K) F = Tree.find('\t', F) + 1;
+            Want.insert(Tree.substr(F, Tree.find('\t', F) - F));
+        }
+        CHECK(Want.size() > 100);
+        std::string CErr;
+        std::set<std::string> Made;
+        for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache3", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
+        for (const std::string &C : Want) CHECK(Made.count(C) == 1);
+    }
     CHECK(Tree.find("\nrange\tchr/c1000.tpfbdt#BXF:") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
@@ -626,7 +645,7 @@ TEST(side_files_are_tried_in_order_never_the_container_and_wildcards_stay_in_the
     CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Wild", Store.get(), &Res1, &Err, O));
     const auto Ms = Members(Read(Res1.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    CHECK(Res1.Opened == 1 && Tree.find("\tBIFFKEY\n") == std::string::npos && Tree.find("\nopen\t" + CidOf(Bif) + "\tBIFF\n") != std::string::npos);
+    CHECK(Res1.Opened == 1 && Tree.find("BIFFKEY") == std::string::npos && Tree.find("\nrange\tdata/AREA.BIF#BIFF:") != std::string::npos);
     // the same key in data/ is the BIF's side input
     Put(R + "/src2/data/AREA.BIF", Bif);
     Put(R + "/src2/data/chitin.key", MakeKey(static_cast<uint32_t>(Bif.size()), Res.size()));
@@ -634,7 +653,7 @@ TEST(side_files_are_tried_in_order_never_the_container_and_wildcards_stay_in_the
     CHECK(Build::CommitFolder(R + "/src2", R + "/pkg2", "Wild", Store.get(), &Res2, &Err, O));
     const auto Ms2 = Members(Read(Res2.Unit));
     const std::string Tree2 = Ms2.empty() ? std::string() : Ms2[0].Data;
-    CHECK(Tree2.find("\nopen\t" + CidOf(Bif) + ",") != std::string::npos && Tree2.find("\tBIFFKEY\n") != std::string::npos);
+    CHECK(Tree2.find("\nrange\tdata/AREA.BIF#BIFFKEY:") != std::string::npos && Tree2.find("\nenc\tBIFFKEY\t") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg2", R + "/cache2"));
     fs::remove_all(R);
 }

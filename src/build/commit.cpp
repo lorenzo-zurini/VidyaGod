@@ -338,14 +338,32 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             };
             Oc.Enc = C.Enc; Oc.Version = C.Version; Oc.Sides = CidsOf(C.Sides);
             if (C.ListOnly)
-            {   // read in place: the container stays a file, an open line lists its members
+            {   // read in place: the container stays a file; each member a range of it (or pieces, in several runs), its
+                // line written here so no reader lists and hashes the container again (the work built into the unit)
                 for (const plugins::Member &M : C.Members)
                 {
-                    if (M.kind != VG_FILE || M.where != VG_IN_CONTAINER || M.extents.size() != 1) continue;
-                    if (M.extents[0].at + M.extents[0].n > It.H.Size) continue;
+                    if (M.kind != VG_FILE || M.where != VG_IN_CONTAINER || M.extents.empty()) continue;
+                    bool Out = false;
+                    uint64_t Len = 0;
+                    std::string By;
+                    for (const vg_extent &X : M.extents)
+                    {
+                        if (X.at + X.n > It.H.Size || X.n == 0) { Out = true; break; }
+                        By += (By.empty() ? "" : ", ") + It.H.Cid + " " + std::to_string(X.at) + ".." + std::to_string(X.at + X.n);
+                        Len += X.n;
+                    }
+                    if (Out || Len == 0) continue;
                     Item Mi = Member(M.path); Mi.InOpen = true;
-                    Mi.Bytes = std::make_shared<Flat>(B->P + M.extents[0].at, M.extents[0].n, -1, false);
+                    if (M.extents.size() == 1) Mi.Bytes = std::make_shared<Flat>(B->P + M.extents[0].at, M.extents[0].n, -1, false);
+                    else
+                    {
+                        auto Buf = std::make_shared<std::string>();
+                        Buf->reserve(static_cast<size_t>(Len));
+                        for (const vg_extent &X : M.extents) Buf->append(reinterpret_cast<const char *>(B->P + X.at), static_cast<size_t>(X.n));
+                        Mi.Bytes = std::shared_ptr<Flat>(new Flat(reinterpret_cast<const unsigned char *>(Buf->data()), Buf->size(), -1, false), [Buf](Flat *F) { delete F; });
+                    }
                     Mi.H = HashBytes(Mi.Bytes->P, Mi.Bytes->N, 1);
+                    Mi.MadeBy = std::move(By);
                     Ms.push_back(std::move(Mi));
                 }
                 Oc.K = Probe ? Way::Probed : Way::Opened; Oc.Bytes = B; Oc.Ms = std::move(Ms);
@@ -489,13 +507,24 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             else { ++R.Refused; if (Oc.SideMissing) ++R.SideMissing; Example(R.RefusedExamples, Oc.Why); }
             return true;
         case Way::Opened:
+        {   // (its encoding declared: the table says what the container is; its members' lines, not an open line)
             U.AddEnc(Oc.Enc, Oc.Version);
-            U.AddOpen(Items[K].H.Cid, Oc.Enc, Oc.Sides);
+            for (Item &Mi : Oc.Ms)
+            {
+                std::string LErr;
+                if (Mi.H.Cid == Items[K].H.Cid || MadeHere(Mi.H.Cid) || U.Makes(Mi.H.Cid)) continue;   // (one member that is all of it: its own file)
+                const bool Ok = Mi.MadeBy.find(", ") == std::string::npos
+                    ? (U.AddRange(Mi.Addr, Mi.H.Size, Mi.H.Cid, Items[K].H.Cid, std::stoull(Mi.MadeBy.substr(Mi.MadeBy.rfind(' ') + 1)),
+                                  std::stoull(Mi.MadeBy.substr(Mi.MadeBy.find("..") + 2))), true)
+                    : U.AddPieces(Mi.Addr, Mi.H.Size, Mi.H.Cid, nullptr, 0, Mi.MadeBy, &LErr);
+                if (!Ok) { if (Error) *Error = LErr; return false; }
+            }
             for (const std::string &X : Oc.Sides) SideUsed.insert(X);
             ++R.Opened;
             Held.push_back(Oc.Bytes);
             Members();
             return true;
+        }
         case Way::Probed:
             ++R.Probed;
             if (Oc.Content) Held.push_back(Oc.Content);
