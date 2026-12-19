@@ -461,3 +461,46 @@ TEST(a_solid_stream_is_patched_over_the_packages_recent_streams_joined)
             if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
     fs::remove_all(R);
 }
+
+// Teeth (decision 22, "the deltas have to reflect the actual version structure"): a base taken from a sibling branch
+// (whatever was built last: v1b over v1a's stream) makes v1b's unit small, and this fails; a base not followed up the
+// chain (v2's changed files last new in its grandparent v0) makes v2's unit big, and this fails.
+TEST(bases_come_from_a_versions_ancestors_only)
+{
+    const std::string R = Root("ancestry");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    auto Noise = [](size_t N, uint32_t X) { std::string B(N, '\0'); for (auto &C : B) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; C = static_cast<char>(X); } return B; };
+    std::map<std::string, std::string> A, B;
+    for (int I = 0; I < 40; ++I) A["a/f" + std::to_string(I) + ".dat"] = Noise(20000, 100 + I);
+    for (int I = 0; I < 40; ++I) B["b/f" + std::to_string(I) + ".dat"] = Noise(20000, 900 + I);
+    auto Commit = [&](const std::map<std::string, std::string> &Files, const std::string &Label, const std::string &Parent) {
+        const std::string F = R + "/src-" + Label;
+        for (const auto &[K, V] : Files) Put(F + "/" + K, V);
+        Build::CommitOptions O; O.Parent = Parent; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", Label, S.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        return Res;
+    };
+    auto Join = [](std::map<std::string, std::string> X, const std::map<std::string, std::string> &Y) { for (const auto &[K, V] : Y) X[K] = V; return X; };
+    const auto V0 = Commit(A, "v0", "");
+    const auto V1a = Commit(Join(A, B), "v1a", V0.Node);
+    std::map<std::string, std::string> B2 = B;
+    for (auto &[K, V] : B2) V[555] ^= 0x33;
+    const auto V1b = Commit(Join(A, B2), "v1b", V0.Node);          // a sibling: v1a's files are not its ancestors'
+    CHECK(V1b.UnitBytes > 700000);
+    std::map<std::string, std::string> A2 = A;
+    for (auto &[K, V] : A2) V[777] ^= 0x5A;
+    const auto V2 = Commit(Join(A2, B), "v2", V1a.Node);           // A last new in v0, its grandparent
+    CHECK(V2.UnitBytes < 60000);
+    std::string CErr;
+    std::set<std::string> Made;
+    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
+    CHECK(CErr.empty());
+    for (const char *L : { "v0", "v1a", "v1b", "v2" })
+        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/" + L + ".json"))["FILES"].items())
+            if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
+    fs::remove_all(R);
+}

@@ -704,16 +704,35 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             New = std::move(Rest);
         }
     }
-    // A changed item: its base is what its address held before (the parent's file at its path; a member's previous
-    // build, remembered by address), when that is worth a patch and not MaxDepth patches deep already (spec 29, 6.2).
+    // A changed item's base comes from its version's ancestors only (USER 12-19: "the deltas have to reflect the actual
+    // version structure"): a file's from the parent's state at its path; an archive member's (and a container's gap and
+    // record) from the parent's member state at its address; the solid stream's from the ancestors' streams, parent
+    // first; a moved file's from the parent's files and members by shared chunks. Only when that is worth a patch and
+    // not MaxDepth patches deep already (spec 29, 6.2). No parent: no base.
     std::vector<std::string> BaseOf(New.size());
     StateRoot ParentState{};
     const bool HaveParent = !Parent.empty() && NodeState(*Store, Parent, &ParentState, nullptr);
+    std::string ParentCid;
+    if (HaveParent)
+    {
+        std::ifstream Pi(Parent, std::ios::binary);
+        const std::string PBytes((std::istreambuf_iterator<char>(Pi)), {});
+        size_t Pa = 0;
+        ParentCid = Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, PBytes.size() - Pa); std::memcpy(B, PBytes.data() + Pa, K); Pa += K; return K; });
+    }
+    StateRoot ParentMembers{};
+    bool HaveMembers = false;
+    if (HaveParent && Store)
+    {
+        std::string Id;
+        HaveMembers = Store->Get(KeyOf(KindNode, "mstate:" + ParentCid), &Id) && ParseStateId(Id, &ParentMembers);
+    }
     std::unique_ptr<Bases> Bs;
     if (Store && !O.CacheDir.empty())
     {
-        std::unique_ptr<StateReader> PR;
+        std::unique_ptr<StateReader> PR, MR;
         if (HaveParent) PR = std::make_unique<StateReader>(*Store, ParentState);
+        if (HaveMembers) MR = std::make_unique<StateReader>(*Store, ParentMembers);
         std::set<std::string> Need;
         auto Usable = [&](const std::string &C, uint64_t Size, const std::string &Self) {
             if (C.empty() || C == Self || Size < (64u << 10) || !MadeHere(C)) return false;
@@ -728,38 +747,51 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             { BaseOf[I] = Pe.Cid; Need.insert(Pe.Cid); continue; }
             std::string Prev;
             if (New[I] == SolidItem.get())
-            {   // the package's recent streams joined (each stream holds only the files new in its build, so a file's
-                // last version is usually in an older one): up to 16 under the depth bound, SolidBaseMax bytes in all,
-                // the oldest first so the newest is nearest. Measured on Minecraft: 2.5 times smaller than over one.
-                std::string L;
+            {   // the ancestors' streams joined, parent first (each stream holds only the files new in its build, so a
+                // file's last version is usually in an older one): up to 16 under the depth bound, SolidBaseMax bytes in
+                // all, the oldest first so the newest is nearest. Measured on Minecraft: 2.5 times smaller than over one.
                 std::vector<std::string> Picked;
                 uint64_t Total = 0;
-                if (Store->Get(KeyOf(KindNode, "solids:" + PkgAbs), &L))
-                    for (size_t P0 = 0, P1; P0 < L.size() && Picked.size() < 16; P0 = P1 + 1)
+                std::string At = ParentCid;
+                for (unsigned Hop = 0; !At.empty() && Hop < 4096 && Picked.size() < 16; ++Hop)
+                {
+                    std::string C, Up;
+                    const bool Has = Store->Get(KeyOf(KindNode, "solid:" + At), &C);
+                    if (!Store->Get(KeyOf(KindNode, "anc:" + At), &Up)) Up.clear();
+                    At = Up;
+                    if (!Has) continue;
                     {
-                        P1 = L.find('\n', P0); if (P1 == std::string::npos) P1 = L.size();
-                        const std::string C = L.substr(P0, P1 - P0);
                         std::string Sz;
                         const uint64_t N = Store->Get(KeyOf(KindNode, "size:" + C), &Sz) ? std::stoull(Sz) : 0;
                         if (!Usable(C, 1u << 20, New[I]->H.Cid) || (!Picked.empty() && Total + N > SolidBaseMax)) continue;
                         Picked.push_back(C); Total += N; Need.insert(C);
                     }
+                }
                 for (auto It = Picked.rbegin(); It != Picked.rend(); ++It) BaseOf[I] += (BaseOf[I].empty() ? "" : "+") + *It;
                 continue;
             }
-            if (Store->Get(KeyOf(KindNode, "addr:" + PkgAbs + "\t" + New[I]->Addr), &Prev) && Usable(Prev, 1u << 20, New[I]->H.Cid))
-            { BaseOf[I] = Prev; Need.insert(Prev); }
+            StateEntry Me;
+            if (MR && New[I]->Addr.find('#') != std::string::npos && MR->Get(New[I]->Addr, &Me) && Usable(Me.Cid, 1u << 20, New[I]->H.Cid))
+            { BaseOf[I] = Me.Cid; Need.insert(Me.Cid); }
         }
         // an item with no counterpart at its address (moved, renamed, split): the match index votes for the CID it
-        // shares most chunks with, among those this package makes
+        // shares most chunks with, among the parent's files and members (its ancestry: never a sibling's bytes)
+        std::unordered_set<std::string> Ancestral;
+        bool AncestralRead = false;
         for (size_t I = 0; I < New.size(); ++I)
         {
-            if (!BaseOf[I].empty() || New[I]->Fp.size() < 4) continue;
+            if (!BaseOf[I].empty() || New[I]->Fp.size() < 4 || !PR) continue;
+            if (!AncestralRead)
+            {
+                AncestralRead = true;
+                PR->ForEach([&](const StateEntry &E) { if (E.K == StateEntry::File) Ancestral.insert(E.Cid); return true; });
+                if (MR) MR->ForEach([&](const StateEntry &E) { Ancestral.insert(E.Cid); return true; });
+            }
             std::map<std::string, size_t> Votes;
             for (uint64_t F : New[I]->Fp)
             {
                 std::string C;
-                if (Store->Get(KeyOf(KindChunk, std::string(reinterpret_cast<const char *>(&F), 8)), &C) && C != New[I]->H.Cid) ++Votes[C];
+                if (Store->Get(KeyOf(KindChunk, std::string(reinterpret_cast<const char *>(&F), 8)), &C) && C != New[I]->H.Cid && Ancestral.count(C)) ++Votes[C];
             }
             const auto Best = std::max_element(Votes.begin(), Votes.end(), [](const auto &A, const auto &B) { return A.second < B.second; });
             if (Best == Votes.end() || Best->second * 10 < New[I]->Fp.size() || Best->second < 4) continue;
@@ -980,8 +1012,6 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             Key K;
             if (KeyOfCid(X.H.Cid, &K)) Store->Put(K, P);                       // pieces: its piece digests
         }
-        for (const Item &It : Items)                                           // addr: what each address holds now
-            Store->Put(KeyOf(KindNode, "addr:" + PkgAbs + "\t" + It.Addr), It.H.Cid);
         for (size_t I = 0; I < New.size(); ++I)                                 // depth: how many patches deep a read goes
             if (WasPatched[I])
             {
@@ -994,16 +1024,27 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 }
                 Store->Put(KeyOf(KindNode, "depth:" + New[I]->H.Cid), std::to_string(Below + 1));
             }
-        if (SolidItem)                                                          // solids: the package's streams, newest first
-        {
-            Store->Put(KeyOf(KindNode, "size:" + SolidItem->H.Cid), std::to_string(SolidItem->H.Size));
-            std::string L, Old;
-            Store->Get(KeyOf(KindNode, "solids:" + PkgAbs), &Old);
-            L = SolidItem->H.Cid;
-            size_t Kept = 1;
-            for (size_t P0 = 0, P1; P0 < Old.size() && Kept < 16; P0 = P1 + 1, ++Kept)
-            { P1 = Old.find('\n', P0); if (P1 == std::string::npos) P1 = Old.size(); if (Old.compare(P0, P1 - P0, SolidItem->H.Cid) != 0) L += "\n" + Old.substr(P0, P1 - P0); }
-            Store->Put(KeyOf(KindNode, "solids:" + PkgAbs), L);
+        {   // this node's ancestry records (decision 22): its parent; its solid stream; its members by address (the
+            // parent's, overlaid with this build's: a state tree, sharing what did not change)
+            size_t Na = 0;
+            const std::string NodeCid = Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, Bytes.size() - Na); std::memcpy(B, Bytes.data() + Na, K); Na += K; return K; });
+            if (!ParentCid.empty()) Store->Put(KeyOf(KindNode, "anc:" + NodeCid), ParentCid);
+            if (SolidItem)
+            {
+                Store->Put(KeyOf(KindNode, "solid:" + NodeCid), SolidItem->H.Cid);
+                Store->Put(KeyOf(KindNode, "size:" + SolidItem->H.Cid), std::to_string(SolidItem->H.Size));
+            }
+            std::map<std::string, StateEntry> Ms;
+            if (HaveMembers) StateReader(*Store, ParentMembers).ForEach([&](const StateEntry &E) { Ms[E.Path] = E; return true; });
+            for (const Item &It : Items)
+                if (It.Addr.find('#') != std::string::npos && !It.Probe)
+                { StateEntry E; E.Path = It.Addr; E.K = StateEntry::File; E.Size = It.H.Size; E.Cid = It.H.Cid; Ms[It.Addr] = E; }
+            if (!Ms.empty())
+            {
+                StateBuilder SB(*Store);
+                for (const auto &[K, E] : Ms) SB.Add(E);
+                Store->Put(KeyOf(KindNode, "mstate:" + NodeCid), StateId(SB.Finish()));
+            }
         }
         for (const Item *X : New)                                               // match: its chunks, for later builds
             for (uint64_t F : X->Fp) Store->Put(KeyOf(KindChunk, std::string(reinterpret_cast<const char *>(&F), 8)), X->H.Cid);

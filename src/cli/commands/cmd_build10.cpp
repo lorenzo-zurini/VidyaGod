@@ -530,6 +530,10 @@ VG_COMMANDS
                 auto Src = Build::StoredSource::Open(XJ, From, O.CacheDir, Scratch, X.Stem, &Err);
                 if (!Src) throw std::runtime_error(Err);
                 O.NodeBytes = XBytes;
+                // its parent, for its bases (decision 22: a version's bytes are patched over its ancestors only): the one
+                // node of the package it TAKEs, already written into the new folder (a node taking none, or several, has none)
+                O.Parent.clear();
+                if (X.Takes.size() == 1) O.Parent = (Into / Ns[ByCid[*X.Takes.begin()]].File).string();
                 Build::CommitResult R;
                 const bool Ok = Build::Commit(*Src, Into.string(), X.Stem, Store.get(), &R, &Err, O);
                 Src.reset();
