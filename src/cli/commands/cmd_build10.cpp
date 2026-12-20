@@ -872,6 +872,25 @@ VG_COMMANDS
             std::unordered_set<uint64_t> Chunks;
             uint64_t ChunkBytes = 0, DupChunkBytes = 0, Incompressible = 0, IncompressibleFiles = 0;
             std::vector<std::string> IncompressibleEx;
+            // probable archives no plugin reads (G3, 12-19: HoMM3's .snd and .vid were not even recognised): a file of a
+            // MiB or more, not a program, that no plugin recognises, holding other files' signatures at sixteen places or
+            // more, or one whose type is known but has no plugin
+            uint64_t ProbableBytes = 0;
+            std::vector<std::pair<uint64_t, json>> Probable;
+            // what the storage decodes: made by a coded line, or the source its members' lines are ranges of (a plugin
+            // that recognises a file the build refused leaves it neither)
+            std::unordered_set<std::string> Decoded;
+            {
+                std::string FErr;
+                for (const auto &X : CidCache::Folder(Pkg, CacheDir, &FErr, false))
+                {
+                    const std::string K = X.Recipe.value("kind", std::string());
+                    if (K == "coded") Decoded.insert(X.Cid);
+                    else if ((K == "range" || K == "pieces") && X.Recipe.contains("src") && X.Recipe["src"].is_string()) Decoded.insert(X.Recipe["src"].get<std::string>());
+                    if (K == "pieces" && X.Recipe.contains("pieces"))
+                        for (const auto &P2 : X.Recipe["pieces"]) if (P2.is_array() && P2.size() == 3 && P2[0].is_string()) Decoded.insert(P2[0].get<std::string>());
+                }
+            }
             std::map<std::string, uint64_t> RawByKind;
             auto Feed = [&](const unsigned char *P, size_t N, ZSTD_EndDirective E) {
                 ZSTD_inBuffer In{ P, N, 0 };
@@ -931,7 +950,57 @@ VG_COMMANDS
                     {   // does zstd shrink its first MiB? if not, and no plugin decoded it, it is compressed data we do not read
                         const size_t K = static_cast<size_t>(std::min<uint64_t>(F->N, 1u << 20));
                         const size_t Z = ZSTD_compressCCtx(Probe, PBuf.data(), PBuf.size(), F->P, K, 1);
-                        if (!ZSTD_isError(Z) && Z * 100 >= K * 97) { Incompressible += F->N; ++IncompressibleFiles; if (IncompressibleEx.size() < 25) IncompressibleEx.push_back(E.Path); }
+                        const std::string R0 = Src->Recipe(E);
+                        const bool WasDecoded = R0.rfind("cid:", 0) == 0 && Decoded.count(R0.substr(4));   // (a coded container: decoded)
+                        if (!WasDecoded && !ZSTD_isError(Z) && Z * 100 >= K * 97) { Incompressible += F->N; ++IncompressibleFiles; if (IncompressibleEx.size() < 25) IncompressibleEx.push_back(E.Path); }
+                    }
+                    if (F->N >= (1u << 20))
+                    {
+                        const Build::Detection Dt = Build::Detect(F->P, F->N, E.Path);
+                        const std::string Me = Src->Recipe(E).rfind("cid:", 0) == 0 ? Src->Recipe(E).substr(4) : std::string();
+                        if (Dt.K == Build::Detection::Refused || Dt.K == Build::Detection::SideMissing ||
+                            (Dt.K == Build::Detection::Container && !Me.empty() && !Decoded.count(Me)))
+                        {   // recognised, not decoded: a plugin (or the build's proof) refused it (G2), or a side input is missing
+                            ProbableBytes += F->N;
+                            Probable.emplace_back(F->N, json{ {"path", E.Path}, {"bytes", F->N},
+                                {"type", Dt.K == Build::Detection::Container && !Dt.Ok.empty() ? Dt.Ok[0].Enc : Dt.Type},
+                                {"refused", Dt.K == Build::Detection::Container ? std::string("recognised, not decoded by the build") : Dt.Why.substr(0, 200)} });
+                        }
+                        auto Starts = [&](const char *M, size_t K) { return F->N >= K && std::memcmp(F->P, M, K) == 0; };
+                        const bool Exe = Starts("MZ", 2) || Starts("\x7F" "ELF", 4) || Starts("\xCF\xFA\xED\xFE", 4) || Starts("\xCE\xFA\xED\xFE", 4)
+                            || Starts("\xCA\xFE\xBA\xBE", 4);   // (programs stay plain, decision 10: Windows, Linux, macOS, fat macOS)
+                        if ((Dt.K == Build::Detection::Plain && !Exe) || Dt.K == Build::Detection::NoPlugin)
+                        {
+                            static const std::vector<std::pair<std::string, std::string>> Sigs = {
+                                { "RIFF", "RIFF" }, { "OggS", "OggS" }, { "BIKi", "Bink" }, { "BIKf", "Bink" }, { "BIKh", "Bink" }, { "KB2", "Bink 2" },
+                                { "SMK2", "Smacker" }, { "SMK4", "Smacker" }, { std::string("\x89PNG", 4), "PNG" }, { "DDS ", "DDS" },
+                                { std::string("PK\x03\x04", 4), "zip" }, { "MThd", "MIDI" }, { "fLaC", "FLAC" }, { "GIF8", "GIF" },
+                                { std::string("\xFF\xD8\xFF\xE0", 4), "JPEG" }, { "8BPS", "PSD" } };
+                            // (4-byte signatures only: shorter ones turn up by chance in compressed bytes; the file's own
+                            // signature not counted: an Ogg stream's pages, a RIFF's chunks are its own structure)
+                            json Hits = json::object();
+                            unsigned Total = 0;
+                            for (const auto &[Sig, Name] : Sigs)
+                            {
+                                if (F->N >= Sig.size() && std::memcmp(F->P, Sig.data(), Sig.size()) == 0) continue;
+                                unsigned N = 0;
+                                const unsigned char *P0 = F->P + 1, *End = F->P + F->N;
+                                while (N < 1000 && P0 < End)
+                                {
+                                    const void *X = ::memmem(P0, static_cast<size_t>(End - P0), Sig.data(), Sig.size());
+                                    if (!X) break;
+                                    ++N; P0 = static_cast<const unsigned char *>(X) + Sig.size();
+                                }
+                                if (N) { Hits[Name] = Hits.value(Name, 0u) + N; Total += N; }
+                            }
+                            if (Total >= 16 || Dt.K == Build::Detection::NoPlugin)   // (an archive: one per member)
+                            {
+                                ProbableBytes += F->N;
+                                json R2 = { {"path", E.Path}, {"bytes", F->N}, {"embedded", Hits} };
+                                if (Dt.K == Build::Detection::NoPlugin) R2["type"] = Dt.Type;
+                                Probable.emplace_back(F->N, std::move(R2));
+                            }
+                        }
                     }
                 }
             }
@@ -1012,6 +1081,9 @@ VG_COMMANDS
                          {"storage_by_kind", By}, {"plain_storage_files_bytes", PlainTotal},
                          {"chunks_repeated_across_files_bytes", DupChunkBytes}, {"chunked_bytes", ChunkBytes},
                          {"incompressible_undecoded_bytes", Incompressible}, {"incompressible_undecoded_files", IncompressibleFiles},
-                         {"incompressible_examples", IncompressibleEx}, {"raw_by_extension", Kinds}, {"seconds", Now() - T0} };
+                         {"incompressible_examples", IncompressibleEx},
+                         {"probable_archives_bytes", ProbableBytes}, {"probable_archives", [&] {
+                             std::sort(Probable.begin(), Probable.end(), [](const auto &X, const auto &Y) { return X.first > Y.first; });
+                             json O = json::array(); for (size_t I = 0; I < Probable.size() && I < 50; ++I) O.push_back(Probable[I].second); return O; }()}, {"raw_by_extension", Kinds}, {"seconds", Now() - T0} };
         }, {} });
 }
