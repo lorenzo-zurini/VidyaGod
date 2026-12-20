@@ -225,6 +225,14 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
         {
             if (F.size() != 6) return Bad("zpatch <base CID>[+<base CID>…] <patch member>");
             R["kind"] = "zpatch"; R["file"] = Name; R["member"] = F[5];
+            if (!F[4].empty() && F[4][0] == '@')
+            {   // its base: a node's anchor (PLAN_REBUILD 4d: the node's files in address order, a coded container's
+                // content in its place), resolved from the folder's node files when the line is gathered
+                if (F[4].size() < 2) return Bad("an empty node in a zpatch's anchor");
+                R["anchor"] = F[4].substr(1);
+                Out.push_back({ C, std::move(R), 0 });
+                continue;
+            }
             //its base: one file, or several joined in order (a file merged from parts of others, renamed)
             const auto Bs = Split(F[4], "+");
             for (const auto &X : Bs) if (X.empty()) return Bad("an empty base among what a zpatch joins");
@@ -795,6 +803,83 @@ struct Pkg
                 }
     }
     void Put(const std::string &N, json Rec) { Unindex(N); Files[N] = std::move(Rec); Index(N); }
+    //A node's anchor (PLAN_REBUILD 4d), as CIDs in order: its files (its TAKE chain's within this folder, then its
+    //FILES, null removing) in address order, each a coded container's content in its place (a container the storage
+    //codes is its decoded content; a coded member of that content adds its own content after it). "" in Err: made.
+    mutable std::map<std::string, std::string> NodePath;          // node CID -> its file (made on first ask)
+    mutable std::map<std::string, std::map<std::string, std::string>> Composed;
+    const std::map<std::string, std::string> *Compose(const std::string &Node, std::string &Err, int Depth = 0) const
+    {
+        if (const auto It = Composed.find(Node); It != Composed.end()) return &It->second;
+        if (NodePath.empty())
+            for (auto It = Files.begin(); It != Files.end(); ++It)
+                if (It->is_object() && It->value("node", false))
+                {   // (a record from before node CIDs were kept: hashed now)
+                    const std::string F = (Package / It.key()).string();
+                    const std::string C = It->contains("cid") && (*It)["cid"].is_string() ? (*It)["cid"].get<std::string>() : Cid::OfFile(F);
+                    if (!C.empty()) NodePath[C] = F;
+                }
+        const auto P = NodePath.find(Node);
+        if (P == NodePath.end()) { Err = "no node " + Node + " in the folder"; return nullptr; }
+        if (Depth > 4096) { Err = "a TAKE chain over 4096 deep"; return nullptr; }
+        std::ifstream In(P->second, std::ios::binary);
+        const json J = json::parse(std::string(std::istreambuf_iterator<char>(In), {}), nullptr, false);
+        if (!J.is_object()) { Err = P->second + ": not a node"; return nullptr; }
+        std::map<std::string, std::string> M;
+        if (J.contains("TAKE") && J["TAKE"].is_object())
+            for (auto It = J["TAKE"].begin(); It != J["TAKE"].end(); ++It)
+                if (NodePath.count(It.key()))
+                {
+                    const auto *T = Compose(It.key(), Err, Depth + 1);
+                    if (!T) return nullptr;
+                    for (const auto &[K, V] : *T) M[K] = V;
+                }
+        if (J.contains("FILES") && J["FILES"].is_object())
+            for (auto It = J["FILES"].begin(); It != J["FILES"].end(); ++It)
+            {
+                if (It->is_null()) M.erase(It.key());
+                else if (It->is_array() && It->size() >= 2 && (*It)[1].is_string()) M[It.key()] = (*It)[1].get<std::string>();
+            }
+        return &(Composed[Node] = std::move(M));
+    }
+    void Contribute(const std::string &C, std::vector<std::string> &Out, std::deque<std::string> &Pool, int Depth) const
+    {
+        std::vector<Hit> Hs;
+        Of(C, nullptr, Hs, Pool);
+        std::string Content;
+        for (const Hit &H : Hs)
+        {
+            if (H.State < 0) continue;
+            const json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+            if (R.is_object() && R.value("kind", std::string()) == "coded" && R.contains("src") && R["src"].is_string()) { Content = R["src"].get<std::string>(); break; }
+        }
+        if (Content.empty() || Depth > 64) { Out.push_back(C); return; }
+        Out.push_back(Content);
+        std::vector<Hit> Cs;
+        Of(Content, nullptr, Cs, Pool);
+        for (const Hit &H : Cs)
+        {
+            if (H.State < 0) continue;
+            const json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+            if (!R.is_object() || R.value("kind", std::string()) != "pieces" || !R.contains("pieces")) continue;
+            std::set<std::string> Seen;
+            for (const auto &P2 : R["pieces"])
+                if (P2.is_array() && P2.size() == 3 && P2[0].is_string() && Seen.insert(P2[0].get<std::string>()).second)
+                {
+                    std::vector<std::string> Sub;
+                    Contribute(P2[0].get<std::string>(), Sub, Pool, Depth + 1);
+                    if (!(Sub.size() == 1 && Sub[0] == P2[0].get<std::string>())) Out.insert(Out.end(), Sub.begin(), Sub.end());   // (a coded member: its content after the content holding it)
+                }
+            break;
+        }
+    }
+    bool Anchor(const std::string &Node, std::vector<std::string> &Out, std::deque<std::string> &Pool, std::string &Err) const
+    {
+        const auto *M = Compose(Node, Err);
+        if (!M) return false;
+        for (const auto &[K, V] : *M) Contribute(V, Out, Pool, 0);
+        return true;
+    }
     void Reindex() { Inline.clear(); InlineLines = 0; for (auto It = Files.begin(); It != Files.end(); ++It) Index(It.key()); }
     bool Tabled(const std::string &N) const { const auto It = Files.find(N); return It != Files.end() && It->is_object() && It->contains("tabled"); }
     const std::string *NameOf(std::string_view Field) const { uint64_t I = 0; return U64v(Field, I) && I < Dict.size() ? &Dict[I] : nullptr; }
@@ -1108,10 +1193,21 @@ void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Tod
             for (Hit &H : Hs)
             {
                 if (H.State < 0) continue;                                  // (found not to make it: never chosen)
-                const json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+                json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
                 if (!R.is_object()) continue;
+                std::string_view Text = H.Text;
+                if (R.contains("anchor") && R["anchor"].is_string())
+                {   // a zpatch over a node's anchor: its base is those CIDs joined, in order
+                    std::vector<std::string> A;
+                    std::string AErr;
+                    if (!P->Anchor(R["anchor"].get<std::string>(), A, Pool, AErr) || A.empty()) { LogWarn("CidCache", C + ": its anchor: " + AErr); continue; }
+                    R.erase("anchor");
+                    if (A.size() == 1) R["src"] = A[0]; else R["srcs"] = A;
+                    Pool.push_back(R.dump());
+                    Text = Pool.back();
+                }
                 Cand X;
-                X.Text = H.Text; X.Pkg = &P->Package; X.State = H.State; X.Pref = Preference(R);
+                X.Text = Text; X.Pkg = &P->Package; X.State = H.State; X.Pref = Preference(R);
                 if (const auto Sz = R.find("size"); Sz != R.end() && Sz->is_number_unsigned()) X.Size = Sz->get<uint64_t>();
                 if (Names) { X.Name = &*Names->insert(H.Name).first; X.Idx = H.Idx; }
                 if (X.State == 0 && Verdict) { Verdict(C, X, Absolute(R, P->Package)); if (X.State < 0) continue; }
@@ -1266,7 +1362,7 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
         if (Prog) Prog->Add(0, 0, N);
         json Rec;
         if (OldFiles.contains(N) && OldFiles[N].value("stamp", json()) == S && !S.is_null()) Rec = std::move(OldFiles[N]);
-        else if (F.extension() == ".json" && IsNodeFile(F)) { Changed = true; Rec = { {"stamp", S}, {"node", true} }; }   // a node file: no storage (kept, so not parsed again)
+        else if (F.extension() == ".json" && IsNodeFile(F)) { Changed = true; Rec = { {"stamp", S}, {"node", true}, {"cid", Cid::OfFile(F.string())} }; }   // a node file: no storage (kept, so not parsed again; its CID for anchors)
         else
         {
             Changed = true;

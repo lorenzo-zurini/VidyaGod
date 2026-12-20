@@ -864,7 +864,10 @@ TEST(the_bytes_between_members_are_a_file_patched_over_the_last_build)
     // the second build: its gap file patched over the first's, the pieces line naming it
     const size_t G = Tree.find("\tgame.pk3#ZIP#gap\t");
     CHECK(G != std::string::npos);
-    CHECK(G != std::string::npos && Tree.rfind('\n', G) != std::string::npos && Tree.compare(Tree.rfind('\n', G) + 1, 6, "zpatch") == 0);
+    // (with the parent's anchor at hand the gap file is a range of the version's stream, which is patched over the anchor)
+    CHECK(G != std::string::npos && Tree.rfind('\n', G) != std::string::npos &&
+          (Tree.compare(Tree.rfind('\n', G) + 1, 6, "zpatch") == 0 || Tree.compare(Tree.rfind('\n', G) + 1, 5, "range") == 0));
+    CHECK(Tree.find("\t#anchor\t") != std::string::npos);
     const size_t P = Tree.find("\npieces\tgame.pk3#ZIP\t");
     CHECK(P != std::string::npos);
     if (P != std::string::npos)
@@ -876,7 +879,7 @@ TEST(the_bytes_between_members_are_a_file_patched_over_the_last_build)
     // (the headers of 3000 members, about 400 KB: patched, one member's changes; the new member's own bytes tiny)
     size_t PatchBytes = 0, AddBytes = 0;
     for (const auto &M : Ms) { if (M.Name.rfind("patch/", 0) == 0) PatchBytes += M.Data.size(); if (M.Name.rfind("add/", 0) == 0) AddBytes += M.Data.size(); }
-    CHECK(PatchBytes > 0 && PatchBytes < 20000);
+    CHECK(PatchBytes > 0 && PatchBytes < 40000);                 // (the version's one stream: gap, record and member; the gap alone stored again is 400 KB)
     // the zip's record a file of its own too: the coded line names it, patched over the last build's, no rec member
     CHECK(Tree.find("\tgame.pk3#ZIP#rec\t") != std::string::npos);
     for (const auto &M : Ms) CHECK(M.Name.rfind("rec/", 0) != 0);
@@ -923,5 +926,50 @@ TEST(files_read_whole_get_big_frames_and_containers_kept_whole_small_ones)
     for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
     CHECK(CErr.empty());
     for (const auto &[K, V] : nlohmann::ordered_json::parse(Read(Res.Node))["FILES"].items()) if (V.is_array()) CHECK(Made.count(V[1].get<std::string>()) == 1);
+    fs::remove_all(R);
+}
+
+// Teeth (PLAN_REBUILD 4d, decisions 25 and 26): a version's new files compressed over anything but its parent's anchor
+// (no anchor: the renamed files stored again, the unit big), an anchor the engine resolves in another order or without
+// a coded container's content in its place (the stream decodes to other bytes: the engine makes nothing), each fails.
+TEST(a_version_is_one_stream_over_its_parents_anchor_found_under_any_name)
+{
+    const std::string R = Root("anchor");
+    auto Store = Build::Table::Open(R + "/store");
+    std::map<std::string, std::string> Small, Zipped;
+    for (int I = 0; I < 40; ++I) Small["data/file" + std::to_string(I) + ".dat"] = Noise(20000, 300 + I);
+    for (int I = 0; I < 30; ++I) Zipped["level" + std::to_string(I) + ".bin"] = Noise(30000, 700 + I);
+    auto Commit = [&](const std::string &Label, const std::map<std::string, std::string> &Files, const std::map<std::string, std::string> &Zip, const std::string &Parent) {
+        const std::string F = R + "/src-" + Label;
+        for (const auto &[K, V] : Files) Put(F + "/" + K, V);
+        fs::create_directories(F);
+        MakeZip(F + "/game.pk3", Zip);
+        Build::CommitOptions O; O.Parent = Parent; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", Label, Store.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        return Res;
+    };
+    const auto V0 = Commit("v0", Small, Zipped, "");
+    CHECK(fs::exists(R + "/flat") && std::any_of(fs::directory_iterator(R + "/flat"), fs::directory_iterator(), [](const auto &D) { return D.path().filename().string().rfind("anchor-", 0) == 0; }));
+    // v1: every small file renamed and changed by a byte; the zip's members renamed and changed by a byte
+    std::map<std::string, std::string> Small1, Zipped1;
+    for (const auto &[K, V] : Small) { std::string B = V; B[1234] ^= 0x55; Small1["moved/" + K.substr(5)] = B; }
+    for (const auto &[K, V] : Zipped) { std::string B = V; B[4321] ^= 0x33; Zipped1["renamed_" + K] = B; }
+    const auto V1 = Commit("v1", Small1, Zipped1, V0.Node);
+    CHECK(V1.UnitBytes < 60000);                                   // (2 MB of renamed, changed files: found in the anchor)
+    const auto Ms = Members(Read(V1.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    const size_t A = Tree.find("\t#anchor\t");
+    CHECK(A != std::string::npos);
+    CHECK(A != std::string::npos && Tree.compare(Tree.rfind('\n', A) + 1, 6, "zpatch") == 0 && Tree.find("\t@", A) != std::string::npos);
+    std::string CErr;
+    std::set<std::string> Made;
+    for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
+    CHECK(CErr.empty());
+    for (const char *L : { "v0", "v1" })
+        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/" + std::string(L) + ".json"))["FILES"].items())
+            if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
     fs::remove_all(R);
 }

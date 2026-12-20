@@ -23,6 +23,7 @@
 #include "sha256x8.h"
 #include "store.h"
 #include "unit.h"
+#include "vgdelta.h"
 #include <zstd.h>
 
 #include <chrono>
@@ -84,6 +85,96 @@ VG_COMMANDS
                 Out["piece_digests"] = std::move(L);
             }
             return Out;
+        }, {} });
+
+    Command::Register({
+        "build10 anchor-probe", "how big a version's delta is when its changed files are matched against its parent's whole content",
+        "The anchor delta of PLAN_REBUILD.md 4d, measured before it is built: the parent node's files laid end to end as one "
+        "base, the version's changed files (a CID the parent does not hold) end to end as the target, through the gen 9 "
+        "encoder (COPY from anywhere in the base, ADD new bytes in zstd blocks). Reports the delta's bytes, its copy and add "
+        "segments, the changed files and their raw bytes. Nothing is written.",
+        { AsPath(Pos("package", "the package folder holding both nodes")), Pos("node", "the version's node label"),
+          Pos("parent", "its parent's node label"),
+          AsPath(Opt("from", "other folders whose storage makes files (as build10 repack)")) },
+        { "build10 anchor-probe ~/stage/VidyaGod/[320]\\ Minecraft mc_20w07a mc_20w06a --from ~/harvest" },
+        { "vgdelta::GenerateDeltaToFile" }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const fs::path Pkg = Command::Str(A, "package");
+            std::vector<std::string> From{ Pkg.string() };
+            if (A.contains("from")) { std::stringstream Fs(Command::Str(A, "from")); for (std::string F; std::getline(Fs, F, ':');) if (!F.empty()) From.push_back(F); }
+            const std::string CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
+            auto Load = [&](const std::string &Label, std::unique_ptr<Build::StoredSource> *Src, std::vector<Build::SourceEntry> *L) {
+                std::ifstream In(Pkg / (Label + ".json"), std::ios::binary);
+                const json J = json::parse(std::string(std::istreambuf_iterator<char>(In), {}), nullptr, false);
+                if (J.is_discarded()) throw std::runtime_error(Label + ": no such node");
+                std::string Err;
+                *Src = Build::StoredSource::Open(J, From, CacheDir, Pkg.string() + "/.vgbuild-probe-" + std::to_string(::getpid()) + Label, Label, &Err);
+                if (!*Src) throw std::runtime_error(Label + ": " + Err);
+                (*Src)->List(L, &Err);
+            };
+            std::unique_ptr<Build::StoredSource> VS, PS;
+            std::vector<Build::SourceEntry> VL, PL;
+            Load(Command::Str(A, "node"), &VS, &VL);
+            Load(Command::Str(A, "parent"), &PS, &PL);
+            std::vector<std::unique_ptr<Build::Flat>> Keep;
+            std::vector<std::pair<const uint8_t *, size_t>> Bases;
+            std::set<std::string> ParentCids;
+            uint64_t BaseBytes = 0;
+            std::string Err;
+            for (const auto &E : PL)
+            {
+                if (E.K != Build::StateEntry::File) continue;
+                ParentCids.insert(PS->Recipe(E));
+                auto F = PS->Bytes(E, &Err);
+                if (!F) throw std::runtime_error(E.Path + ": " + Err);
+                if (F->N) Bases.emplace_back(F->P, static_cast<size_t>(F->N));
+                BaseBytes += F->N;
+                Keep.push_back(std::move(F));
+            }
+            std::string Target;
+            uint64_t Changed = 0;
+            for (const auto &E : VL)
+            {
+                if (E.K != Build::StateEntry::File || ParentCids.count(VS->Recipe(E))) continue;
+                auto F = VS->Bytes(E, &Err);
+                if (!F) throw std::runtime_error(E.Path + ": " + Err);
+                Target.append(reinterpret_cast<const char *>(F->P), static_cast<size_t>(F->N));
+                ++Changed;
+            }
+            const double T0 = Now();
+            const std::string Out = Pkg.string() + "/.vgbuild-probe-" + std::to_string(::getpid()) + ".vgdelta";
+            if (!vgdelta::GenerateDeltaToFile(Bases, reinterpret_cast<const uint8_t *>(Target.data()), Target.size(), Out, Err))
+                throw std::runtime_error("the delta: " + Err);
+            const double S = Now() - T0;
+            std::ifstream D(Out, std::ios::binary);
+            const std::string Bytes((std::istreambuf_iterator<char>(D)), {});
+            std::error_code Ec;
+            fs::remove(Out, Ec);
+            for (const char *L : { "node", "parent" }) fs::remove_all(Pkg.string() + "/.vgbuild-probe-" + std::to_string(::getpid()) + Command::Str(A, L), Ec);
+            auto U32 = [&](size_t At) { uint32_t V = 0; for (int I = 3; I >= 0; --I) V = V << 8 | static_cast<unsigned char>(Bytes[At + I]); return V; };
+            // the same target through zstd at level 19 with the whole base as its prefix (near-copies and the old bytes as
+            // context, not only exact copies): what a matcher could reach
+            std::string Joined;
+            Joined.reserve(static_cast<size_t>(BaseBytes));
+            for (const auto &[P0, N0] : Bases) Joined.append(reinterpret_cast<const char *>(P0), N0);
+            uint64_t ZBytes = 0;
+            {
+                ZSTD_CCtx *Cx = ZSTD_createCCtx();
+                int WLog = 10;
+                while (WLog < 31 && (uint64_t(1) << WLog) < Joined.size() + Target.size()) ++WLog;
+                ZSTD_CCtx_setParameter(Cx, ZSTD_c_compressionLevel, 19);
+                ZSTD_CCtx_setParameter(Cx, ZSTD_c_windowLog, WLog);
+                ZSTD_CCtx_setParameter(Cx, ZSTD_c_enableLongDistanceMatching, 1);
+                ZSTD_CCtx_refPrefix(Cx, Joined.data(), Joined.size());
+                std::string Zo(ZSTD_compressBound(Target.size()), '\0');
+                ZSTD_outBuffer Ob{ Zo.data(), Zo.size(), 0 };
+                ZSTD_inBuffer Ib{ Target.data(), Target.size(), 0 };
+                if (ZSTD_compressStream2(Cx, &Ob, &Ib, ZSTD_e_end) == 0) ZBytes = Ob.pos;
+                ZSTD_freeCCtx(Cx);
+            }
+            return json{ {"zstd_patch_bytes", ZBytes}, {"base_files", Bases.size()}, {"base_bytes", BaseBytes}, {"changed_files", Changed}, {"changed_bytes", Target.size()},
+                         {"delta_bytes", Bytes.size()}, {"segments", Bytes.size() >= 44 ? U32(36) : 0}, {"add_blocks", Bytes.size() >= 44 ? U32(40) : 0},
+                         {"seconds", S} };
         }, {} });
 
     Command::Register({

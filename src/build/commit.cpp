@@ -219,6 +219,10 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     // 3a. containers: what a plugin reads is decoded and proven here, its members become items of their own
     std::vector<std::shared_ptr<Flat>> Held;                // contents the members' bytes are windows into
     std::vector<std::shared_ptr<std::string>> GapHeld;      // the gap files' bytes
+    // a coded container's content (its CID and bytes) and the CIDs its pieces name, in order: its part of the anchor
+    std::map<std::string, std::string> ContentOf;           // container CID -> content CID
+    std::map<std::string, std::vector<std::string>> PiecesOf;   // content CID -> the CIDs of its pieces, first seen order
+    std::map<std::string, std::shared_ptr<Flat>> ContentBytes;
     std::vector<std::string> CodedCids;                     // containers and contents the unit makes by coded/pieces lines
     std::unordered_set<std::string> Looked, SideUsed;       // (SideUsed: CIDs a coded or open line names as a side input)
     auto MemberAddr = [](const std::string &A, const std::string &Enc, const std::string &P) {
@@ -579,6 +583,24 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 }
             Items[K].Coded = true;
             ++R.Decoded; R.Members += Oc.Ms.size();
+            if (!Itself)
+            {
+                ContentOf[Items[K].H.Cid] = Oc.Ch.Cid;
+                ContentBytes[Oc.Ch.Cid] = Oc.Content;
+                std::vector<std::string> &Pc = PiecesOf[Oc.Ch.Cid];
+                if (!Oc.OneMember)
+                {
+                    std::set<std::string> Seen;
+                    for (size_t P0 = 0; P0 < Oc.Pieces.size();)
+                    {
+                        size_t P1 = Oc.Pieces.find(", ", P0); if (P1 == std::string::npos) P1 = Oc.Pieces.size();
+                        const std::string Piece = Oc.Pieces.substr(P0, P1 - P0);
+                        const std::string C = Piece.substr(0, Piece.find(' '));
+                        if (C != "new" && C != "zero" && Seen.insert(C).second) Pc.push_back(C);
+                        P0 = P1 + 2;
+                    }
+                }
+            }
             Held.push_back(Oc.Content);
             if (Oc.Bytes) Held.push_back(Oc.Bytes);
             CodedCids.push_back(Items[K].H.Cid); CodedCids.push_back(Oc.Ch.Cid);
@@ -662,6 +684,20 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             ++R.NewFiles; R.NewBytes += It.H.Size;
         }
     }
+    // THE ANCHOR (PLAN_REBUILD 4d, decisions 25 and 26): with the parent's anchor at hand (its files in address order, a
+    // coded container's content in its place, kept flat by the parent's build), every new item of this version goes into
+    // one stream, in address order, compressed with the parent's anchor as each frame's prefix: whatever a file was in
+    // the parent, under any name, its bytes are found. The stream's base is named "@<parent node CID>".
+    std::string AnchorParent, AnchorFlat;
+    if (!Parent.empty() && Store && !O.FlatCache.empty())
+    {
+        std::ifstream Pi(Parent, std::ios::binary);
+        const std::string PBytes((std::istreambuf_iterator<char>(Pi)), {});
+        size_t Pa = 0;
+        const std::string PC = PBytes.empty() ? std::string() : Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, PBytes.size() - Pa); std::memcpy(B, PBytes.data() + Pa, K); Pa += K; return K; });
+        if (!PC.empty() && fs::exists(O.FlatCache + "/anchor-" + PC, Ec)) { AnchorParent = PC; AnchorFlat = O.FlatCache + "/anchor-" + PC; }
+    }
+    const bool AnchorMode = !AnchorParent.empty();
     // Small new files go into one SOLID stream (sorted by kind, then path), each a range of it: compressed together
     // (one file's bytes help the next), patched over an earlier stream of the package (version to version, wherever a
     // file moved), with no member or zip entry per file. A file of the stream is read by decoding the stream.
@@ -672,12 +708,13 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     std::vector<std::pair<uint64_t, uint64_t>> SolidAt;     // each solid file's place in the stream
     {
         std::vector<Item *> Rest;
-        for (Item *X : New) (X->H.Size > 0 && X->H.Size < SolidMax ? Solid : Rest).push_back(X);
-        if (Solid.size() < 2) Solid.clear();
+        for (Item *X : New) (X->H.Size > 0 && (AnchorMode || X->H.Size < SolidMax) ? Solid : Rest).push_back(X);
+        if (Solid.size() < (AnchorMode ? 1u : 2u)) Solid.clear();
         else
         {
             auto Kind = [](const std::string &A) { const size_t S = A.rfind('/'), D = A.rfind('.'); return D != std::string::npos && (S == std::string::npos || D > S) ? A.substr(D) : std::string(); };
-            std::stable_sort(Solid.begin(), Solid.end(), [&](const Item *X, const Item *Y) { const std::string Kx = Kind(X->Addr), Ky = Kind(Y->Addr); return Kx != Ky ? Kx < Ky : X->Addr < Y->Addr; });
+            if (AnchorMode) std::stable_sort(Solid.begin(), Solid.end(), [&](const Item *X, const Item *Y) { return X->Addr < Y->Addr; });
+            else std::stable_sort(Solid.begin(), Solid.end(), [&](const Item *X, const Item *Y) { const std::string Kx = Kind(X->Addr), Ky = Kind(Y->Addr); return Kx != Ky ? Kx < Ky : X->Addr < Y->Addr; });
             fs::create_directories(Work, Ec);
             const std::string SP = Work + "/solid.bin";
             const int Fd = ::open(SP.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -697,7 +734,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             auto M = MapFile(SP, Error);
             if (!M) return false;
             SolidItem = std::make_unique<Item>();
-            SolidItem->Addr = "#solid";                           // (one address for every stream of the package: addr: finds the last)
+            SolidItem->Addr = AnchorMode ? "#anchor" : "#solid";
             SolidItem->H = HashBytes(M->P, M->N, 0);
             SolidItem->Bytes = std::shared_ptr<Flat>(M.release());
             Rest.push_back(SolidItem.get());
@@ -741,6 +778,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         };
         for (size_t I = 0; I < New.size(); ++I)
         {
+            if (New[I] == SolidItem.get() && AnchorMode) { BaseOf[I] = "@" + AnchorParent; continue; }   // (no depth bound: reads flatten)
             if (New[I]->H.Size < (64u << 10)) continue;
             StateEntry Pe;
             if (PR && New[I]->S && PR->Get(EncName(New[I]->Addr), &Pe) && Pe.K == StateEntry::File && Usable(Pe.Cid, Pe.Size, New[I]->H.Cid))
@@ -857,6 +895,12 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         if (!F && New[I]->S) F = std::shared_ptr<Flat>(Src.Bytes(*New[I]->S, &AddErr[I]));
         if (!F) { if (AddErr[I].empty()) AddErr[I] = New[I]->Addr + ": its bytes do not read"; return; }
         if (F->N != New[I]->H.Size) { AddErr[I] = New[I]->Addr + ": changed while it was committed"; return; }
+        if (!BaseOf[I].empty() && BaseOf[I][0] == '@')
+        {   // (the parent's anchor, flat: whole as every frame's prefix up to 64 MiB, else the stretches a frame is found in)
+            bool P = false;
+            if (U.AddBest(New[I]->Addr, New[I]->H, F->P, BaseOf[I], AnchorFlat, &P, &AddErr[I], Th, FrameOf(I), 64u << 20)) { WasPatched[I] = P; KeepFlat(I, *F); }
+            return;
+        }
         if (Bs && !BaseOf[I].empty())
         {
             std::string FErr;
@@ -872,7 +916,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     {   // big items patched over a base: a patch frame runs on one thread, so up to four of them at once (each holds
         // its base and target mapped and zstd's tables, a few hundred MB: four stay well inside the memory budget)
         std::vector<size_t> Patch;
-        for (size_t I = 0; I < New.size(); ++I) if (New[I]->H.Size >= Big && Bs && !BaseOf[I].empty()) Patch.push_back(I);
+        for (size_t I = 0; I < New.size(); ++I) if (New[I]->H.Size >= Big && !BaseOf[I].empty() && (Bs || BaseOf[I][0] == '@')) Patch.push_back(I);
         std::atomic<size_t> Next{ 0 };
         std::vector<std::thread> Pool;
         for (size_t T = 0; T < std::min<size_t>(4, Patch.size()); ++T)
@@ -880,7 +924,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         for (auto &Th : Pool) Th.join();
     }
     for (size_t I = 0; I < New.size(); ++I)                 // big items stored whole: one at a time, every thread on its frames
-        if (New[I]->H.Size >= Big && !(Bs && !BaseOf[I].empty())) Add(I, 0);
+        if (New[I]->H.Size >= Big && !(!BaseOf[I].empty() && (Bs || BaseOf[I][0] == '@'))) Add(I, 0);
     for (const std::string &X : AddErr) if (!X.empty()) { Bs.reset(); fs::remove_all(Work, Ec); if (Error) *Error = X; return false; }
     for (size_t I = 0; I < Solid.size(); ++I)
         U.AddRange(Solid[I]->Addr, Solid[I]->H.Size, Solid[I]->H.Cid, SolidItem->H.Cid, SolidAt[I].first, SolidAt[I].second);
@@ -1033,6 +1077,87 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             {
                 Store->Put(KeyOf(KindNode, "solid:" + NodeCid), SolidItem->H.Cid);
                 Store->Put(KeyOf(KindNode, "size:" + SolidItem->H.Cid), std::to_string(SolidItem->H.Size));
+            }
+            // this version's anchor (PLAN_REBUILD 4d), kept flat for its children's builds: its files in address order,
+            // a coded container's content in its place (and a coded member's content after it), as the engine resolves
+            // "@<node>"; each coded container's part recorded for later builds (anchorpart:)
+            std::function<void(const std::string &, std::vector<std::string> &, int)> Part = [&](const std::string &C, std::vector<std::string> &Out, int Depth) {
+                const auto Co = ContentOf.find(C);
+                if (Co == ContentOf.end())
+                {
+                    std::string Rec;
+                    if (Store->Get(KeyOf(KindNode, "anchorpart:" + C), &Rec) && !Rec.empty())
+                    { for (size_t P0 = 0, P1; P0 < Rec.size(); P0 = P1 + 1) { P1 = Rec.find(' ', P0); if (P1 == std::string::npos) P1 = Rec.size(); Out.push_back(Rec.substr(P0, P1 - P0)); } return; }
+                    Out.push_back(C);
+                    return;
+                }
+                if (Depth > 64) { Out.push_back(C); return; }
+                Out.push_back(Co->second);
+                for (const std::string &P2 : PiecesOf[Co->second])
+                {
+                    std::vector<std::string> Sub;
+                    Part(P2, Sub, Depth + 1);
+                    if (!(Sub.size() == 1 && Sub[0] == P2)) Out.insert(Out.end(), Sub.begin(), Sub.end());
+                }
+            };
+            for (const auto &[C, Ct] : ContentOf)
+            {
+                std::vector<std::string> L;
+                Part(C, L, 0);
+                std::string Rec;
+                for (const std::string &X : L) Rec += (Rec.empty() ? "" : " ") + X;
+                Store->Put(KeyOf(KindNode, "anchorpart:" + C), Rec);
+            }
+            if (!O.FlatCache.empty())
+            {
+                std::vector<std::pair<std::string, std::string>> Fs;   // (address, CID) of this version's files
+                for (const Entry &X : E) if (X.S.K == StateEntry::File) Fs.emplace_back(EncName(X.S.Path), X.H.Cid);
+                std::sort(Fs.begin(), Fs.end());
+                std::vector<std::string> A;
+                for (const auto &[K, C] : Fs) Part(C, A, 0);
+                std::unordered_map<std::string, const Item *> ByCid;
+                for (const Item &It : Items) ByCid.emplace(It.H.Cid, &It);
+                std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> InParent;   // the parent's anchor: CID -> (at, size)
+                std::unique_ptr<Flat> PF;
+                if (AnchorMode)
+                {
+                    std::ifstream Ix(AnchorFlat + ".idx");
+                    std::string C2; uint64_t At2 = 0, N2 = 0;
+                    while (Ix >> C2 >> At2 >> N2) InParent.emplace(C2, std::make_pair(At2, N2));
+                    std::string FE;
+                    PF = MapFile(AnchorFlat, &FE);
+                }
+                fs::create_directories(O.FlatCache, Ec);
+                const std::string To = O.FlatCache + "/anchor-" + NodeCid, Tmp = To + ".tmp." + std::to_string(::getpid());
+                const int W = ::open(Tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                bool Ok = W >= 0;
+                std::string Idx;
+                uint64_t At = 0;
+                constexpr uint64_t AnchorMax = 1ull << 30;           // (a bigger anchor is not kept flat: its children fall back)
+                for (const std::string &C : A)
+                {
+                    if (!Ok) break;
+                    std::shared_ptr<Flat> F;
+                    const unsigned char *P0 = nullptr; uint64_t N0 = 0;
+                    if (const auto Ip = InParent.find(C); Ip != InParent.end() && PF && Ip->second.first + Ip->second.second <= PF->N)
+                    { P0 = PF->P + Ip->second.first; N0 = Ip->second.second; }
+                    else if (const auto Cb = ContentBytes.find(C); Cb != ContentBytes.end() && Cb->second) { P0 = Cb->second->P; N0 = Cb->second->N; }
+                    else if (const auto Bi = ByCid.find(C); Bi != ByCid.end())
+                    {
+                        F = Bi->second->Bytes;
+                        std::string BE;
+                        if (!F && Bi->second->S) F = std::shared_ptr<Flat>(Src.Bytes(*Bi->second->S, &BE));
+                        if (F) { P0 = F->P; N0 = F->N; }
+                    }
+                    if (!P0 && N0 == 0 && !(ByCid.count(C) && ByCid.at(C)->H.Size == 0)) { Ok = false; break; }   // (its bytes not at hand)
+                    if (At + N0 > AnchorMax) { Ok = false; break; }
+                    for (uint64_t Wn = 0; Wn < N0;) { const ssize_t K = ::write(W, P0 + Wn, static_cast<size_t>(std::min<uint64_t>(N0 - Wn, 8u << 20))); if (K <= 0) { Ok = false; break; } Wn += static_cast<uint64_t>(K); }
+                    Idx += C + " " + std::to_string(At) + " " + std::to_string(N0) + "\n";
+                    At += N0;
+                }
+                if (W >= 0) ::close(W);
+                if (Ok) { std::ofstream Io(To + ".idx", std::ios::trunc); Io << Idx; Io.close(); Ok = ::rename(Tmp.c_str(), To.c_str()) == 0; }
+                if (!Ok) ::unlink(Tmp.c_str());
             }
             std::map<std::string, StateEntry> Ms;
             if (HaveMembers) StateReader(*Store, ParentMembers).ForEach([&](const StateEntry &E) { Ms[E.Path] = E; return true; });
