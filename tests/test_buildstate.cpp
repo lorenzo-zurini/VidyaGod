@@ -392,7 +392,7 @@ TEST(a_big_file_is_patched_frame_by_frame_each_over_its_own_stretch_of_the_base)
         const std::string F = R + "/v" + std::to_string(V);
         Put(F + "/data.pak", Big);
         Build::CommitOptions O;
-        O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        O.Parent = Prev; O.CacheDir = R + "/cache";   // (no flat cache: no anchor, the per-file seekable patch this tests)
         std::string Err;
         CHECK(Build::CommitFolder(F, R + "/pkg", "Build " + std::to_string(V), S.get(), &Rs[V], &Err, O));
         CHECK(Err.empty());

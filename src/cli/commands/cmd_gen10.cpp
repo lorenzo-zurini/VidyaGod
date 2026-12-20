@@ -261,7 +261,7 @@ VG_COMMANDS
         "storage holds: a member to give a plugin, a file to compare.",
         { AsPath(Pos("package", "a package folder")), Pos("cid", "the CID"), AsPath(Opt("out", "where to write it", Type::String, true)) },
         { "cids cat ~/.VidyaGod/LIBRARY/VidyaGod/[749]\\ Age\\ of\\ Empires\\ II QmQbrjKN5vMPn5r6FPZ8x2mgzLJd15PHRGV5m2H6cHDx7P --out file.bin" },
-        { "cidstore::Store::get" }, Needs::Config, false,
+        { "cidstore::Store::get", "cidstore::Store::PartsOf" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             const std::string C = Command::Str(A, "cid"), Out = Command::Str(A, "out");
             std::set<std::string> Missing;
@@ -284,7 +284,8 @@ VG_COMMANDS
             O.close();
             const std::string Got = Cid::OfFile(Out);
             if (Got != C) { std::error_code Ec; std::filesystem::remove(Out, Ec); throw std::runtime_error(C + ": made other bytes (" + Got + ")"); }
-            return json{ {"cid", C}, {"size", B->size()}, {"out", Out} };
+            std::string PErr;
+            return json{ {"cid", C}, {"size", B->size()}, {"out", Out}, {"parts", St.PartsOf(C, PErr)} };   // (stored pieces it reads, composed)
         }, {} });
 
     Command::Register({

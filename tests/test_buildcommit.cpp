@@ -261,6 +261,7 @@ void MakeZip(const std::string &Path, const std::map<std::string, std::string> &
         zip_source_t *S = zip_source_buffer(Z, B.data(), B.size(), 0);
         const zip_int64_t I = zip_file_add(Z, N.c_str(), S, ZIP_FL_OVERWRITE);
         zip_set_file_compression(Z, static_cast<zip_uint64_t>(I), ZIP_CM_DEFLATE, 9);
+        zip_file_set_mtime(Z, static_cast<zip_uint64_t>(I), 1700000000, 0);   // (a fixed time: two builds' zips differ only where their members do)
     }
     zip_close(Z);
 }
@@ -865,9 +866,10 @@ TEST(the_bytes_between_members_are_a_file_patched_over_the_last_build)
     const size_t G = Tree.find("\tgame.pk3#ZIP#gap\t");
     CHECK(G != std::string::npos);
     // (with the parent's anchor at hand the gap file is a range of the version's stream, which is patched over the anchor)
-    CHECK(G != std::string::npos && Tree.rfind('\n', G) != std::string::npos &&
-          (Tree.compare(Tree.rfind('\n', G) + 1, 6, "zpatch") == 0 || Tree.compare(Tree.rfind('\n', G) + 1, 5, "range") == 0));
-    CHECK(Tree.find("\t#anchor\t") != std::string::npos);
+    // (with the parent's anchor at hand, decision 27: the gap file is a sparse partial file, copies of the parent's
+    // anchor and new bytes)
+    CHECK(G != std::string::npos && Tree.rfind('\n', G) != std::string::npos && Tree.compare(Tree.rfind('\n', G) + 1, 6, "pieces") == 0);
+    CHECK(G != std::string::npos && Tree.find("\t@", G) != std::string::npos);
     const size_t P = Tree.find("\npieces\tgame.pk3#ZIP\t");
     CHECK(P != std::string::npos);
     if (P != std::string::npos)
@@ -879,11 +881,11 @@ TEST(the_bytes_between_members_are_a_file_patched_over_the_last_build)
     // (the headers of 3000 members, about 400 KB: patched, one member's changes; the new member's own bytes tiny)
     size_t PatchBytes = 0, AddBytes = 0;
     for (const auto &M : Ms) { if (M.Name.rfind("patch/", 0) == 0) PatchBytes += M.Data.size(); if (M.Name.rfind("add/", 0) == 0) AddBytes += M.Data.size(); }
-    CHECK(PatchBytes > 0 && PatchBytes < 40000);                 // (the version's one stream: gap, record and member; the gap alone stored again is 400 KB)
+    CHECK(PatchBytes + AddBytes < 40000);                        // (the version's new bytes: the gap's, the record's, the member's; the gap alone stored again is 400 KB)
     // the zip's record a file of its own too: the coded line names it, patched over the last build's, no rec member
     CHECK(Tree.find("\tgame.pk3#ZIP#rec\t") != std::string::npos);
     for (const auto &M : Ms) CHECK(M.Name.rfind("rec/", 0) != 0);
-    CHECK(AddBytes < 2000);
+
     std::set<std::string> Need;
     for (int V = 0; V < 2; ++V)
         for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/Build " + std::to_string(V) + ".json"))["FILES"].items())
@@ -964,9 +966,11 @@ TEST(a_version_is_one_stream_over_its_parents_anchor_found_under_any_name)
     CHECK(V1.UnitBytes < 60000);                                   // (2 MB of renamed, changed files: found in the anchor)
     const auto Ms = Members(Read(V1.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    const size_t A = Tree.find("\t#anchor\t");
-    CHECK(A != std::string::npos);
-    CHECK(A != std::string::npos && Tree.compare(Tree.rfind('\n', A) + 1, 6, "zpatch") == 0 && Tree.find("\t@", A) != std::string::npos);
+    // decision 27: the changed files are sparse partial files, copies of the parent's anchor ("@<node> a..b") and new
+    // bytes (ranges of the version's one new-bytes file, "#new"); no stream of them is stored
+    const size_t A = Tree.find("\npieces\tmoved/");
+    CHECK(A != std::string::npos && Tree.find("\t@", A) != std::string::npos && Tree.find(", @", A) != std::string::npos);
+    CHECK(Tree.find("\t#anchor\t") == std::string::npos);
     std::string CErr;
     std::set<std::string> Made;
     for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
@@ -974,15 +978,49 @@ TEST(a_version_is_one_stream_over_its_parents_anchor_found_under_any_name)
     for (const char *L : { "v0", "v1" })
         for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/" + std::string(L) + ".json"))["FILES"].items())
             if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
-    // decision 26: v1's stream, made once, is held flat by its CID (a read after this is a plain read)
-    if (A != std::string::npos)
-    {
-        size_t F = A + 1;
-        for (int K = 0; K < 2; ++K) F = Tree.find('\t', F) + 1;
-        const std::string StreamCid = Tree.substr(F, Tree.find('\t', F) - F);
-        CHECK(fs::exists(R + "/scratch/flat/" + StreamCid));
-        CHECK(fs::exists(R + "/scratch/flat/" + StreamCid) && Cid::OfFile(R + "/scratch/flat/" + StreamCid) == StreamCid);
-    }
     if (Was) ::setenv("VIDYAGODFS_SCRATCH", WasV.c_str(), 1); else ::unsetenv("VIDYAGODFS_SCRATCH");
+    fs::remove_all(R);
+}
+
+#include "cidstore.h"
+
+// Teeth (DECISION 27: "the cumulative from 1 to delta N flatten exactly like our old opaque deltas, thus buying infinite
+// depth with no speed cost"): a file changed by a byte in each of 120 versions is read from one list of the pieces that
+// hold its bytes (about two per version), not through 120 nested layers; a reader that nests (a piece of a composed file
+// kept whole) reads it through three parts deep down, and this fails. Its bytes are the last version's.
+TEST(a_file_deep_in_a_chain_reads_from_one_flat_list_of_its_stored_pieces)
+{
+    const std::string R = Root("deep");
+    auto Store = Build::Table::Open(R + "/store");
+    std::string Big = Noise(1u << 20, 4242);
+    std::string Prev;
+    constexpr int N = 120;
+    std::string LastCid;
+    for (int V = 0; V < N; ++V)
+    {
+        if (V) Big[static_cast<size_t>(V) * 8191] ^= 0x5A;
+        const std::string F = R + "/v";
+        fs::remove_all(F);
+        Put(F + "/data.bin", Big);
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", "v" + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        Prev = Res.Node;
+        LastCid = nlohmann::ordered_json::parse(Read(Res.Node))["FILES"]["data.bin"][1].get<std::string>();
+    }
+    std::set<std::string> Missing;
+    const nlohmann::json Rs = CidCache::Recipes({ R + "/pkg" }, { LastCid }, R + "/cache2", Missing);
+    CHECK(Missing.empty() && Rs.is_object());
+    std::map<std::string, cidstore::Recipe> M;
+    for (auto It = Rs.begin(); It != Rs.end(); ++It) { cidstore::Recipe X; std::string E; if (cidstore::ParseRecipe(It.value(), X, E)) M[It.key()] = std::move(X); }
+    cidstore::Store St(std::move(M));
+    std::string Err;
+    const size_t Parts = St.PartsOf(LastCid, Err);
+    CHECK(Parts > N && Parts < 3 * N);                            // (two leaves a version: a copy, a new byte)
+    auto B = St.get(LastCid, Err);
+    std::string Got(Big.size(), '\0');
+    CHECK(B && B->size() == Big.size() && B->preadAll(Got.data(), Got.size(), 0) && Got == Big);
     fs::remove_all(R);
 }

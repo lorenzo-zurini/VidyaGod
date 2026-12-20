@@ -181,6 +181,7 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
         const std::string &C = F[3];
         if (C.empty()) return Bad("a line makes a CID");
         json R = { {"size", Size} };
+        if (F[1].size() > 4 && F[1].compare(F[1].size() - 4, 4, "#gap") == 0) R["gap"] = true;   // (a container's gap file: in its anchor part)
         if (F[0] == "new")
         {
             R["kind"] = "new";
@@ -368,7 +369,7 @@ std::vector<std::string> Deps(const json &R)
     std::vector<std::string> O;
     const std::string K = R.value("kind", std::string());
     if ((K == "zipmember" || K == "range" || K == "patch" || K == "zpatch" || K == "coded" || K == "view") && R.contains("src") && R["src"].is_string()) O.push_back(R["src"].get<std::string>());
-    if ((K == "view" || K == "zpatch") && R.contains("srcs")) for (const auto &S : R["srcs"]) if (S.is_string()) O.push_back(S.get<std::string>());
+    if ((K == "view" || K == "zpatch" || K == "join") && R.contains("srcs")) for (const auto &S : R["srcs"]) if (S.is_string()) O.push_back(S.get<std::string>());
     if (K == "coded" && R.contains("rec") && R["rec"].is_string()) O.push_back(R["rec"].get<std::string>());
     if ((K == "coded" || K == "view") && R.contains("sides")) for (const auto &S : R["sides"]) if (S.is_string()) O.push_back(S.get<std::string>());
     if (K == "pieces" && R.contains("pieces"))
@@ -378,7 +379,7 @@ std::vector<std::string> Deps(const json &R)
 
 int Preference(const json &R)
 {
-    static const std::vector<std::string> K = { "plain", "zipmember", "new", "range", "pieces", "patch", "zpatch", "coded", "view" };
+    static const std::vector<std::string> K = { "plain", "zipmember", "new", "range", "pieces", "patch", "zpatch", "coded", "view", "join" };
     const auto It = std::find(K.begin(), K.end(), R.value("kind", std::string()));
     return static_cast<int>(It - K.begin());
 }
@@ -393,6 +394,8 @@ Made Makes(cidstore::Store &St, const std::string &C, const json &R, std::string
     if (!cidstore::ParseRecipe(R, X, Why)) return Made::Unread;        // (another build's, perhaps: never recorded as wrong)
     St.put(C, std::move(X));
     auto B = St.get(C, Why);
+    if (B && !C.empty() && C[0] == '@' && R.value("kind", std::string()) == "join") return Made::Yes;   // (a node's anchor: a view
+    // of files each checked as itself, no CID of its own)
     const std::string Got = B ? CidOfSource(*B) : std::string();
     if (Got == C) return Made::Yes;
     St.drop(C);
@@ -854,9 +857,35 @@ struct Pkg
             if (R.is_object() && R.value("kind", std::string()) == "coded" && R.contains("src") && R["src"].is_string()) { Content = R["src"].get<std::string>(); break; }
         }
         if (Content.empty() || Depth > 64) { Out.push_back(C); return; }
+        // a coded container's part: its content; its gap file and its record, when they are files of their own (the
+        // next version's headers and record match them whole); then its coded members' parts, in the content's order
         Out.push_back(Content);
+        std::string Rec;
+        for (const Hit &H : Hs)
+        {
+            if (H.State < 0) continue;
+            const json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+            if (R.is_object() && R.value("kind", std::string()) == "coded") { if (R.contains("rec") && R["rec"].is_string()) Rec = R["rec"].get<std::string>(); break; }
+        }
         std::vector<Hit> Cs;
         Of(Content, nullptr, Cs, Pool);
+        for (const Hit &H : Cs)
+        {
+            if (H.State < 0) continue;
+            const json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+            if (!R.is_object() || R.value("kind", std::string()) != "pieces" || !R.contains("pieces")) continue;
+            for (const auto &P2 : R["pieces"])
+            {
+                if (!P2.is_array() || P2.size() != 3 || !P2[0].is_string()) continue;
+                std::vector<Hit> Gs;
+                Of(P2[0].get<std::string>(), nullptr, Gs, Pool);
+                bool Gap = false;
+                for (const Hit &G : Gs) { const json Rg = json::parse(G.Text.begin(), G.Text.end(), nullptr, false); if (Rg.is_object() && Rg.value("gap", false)) { Gap = true; break; } }
+                if (Gap) { Out.push_back(P2[0].get<std::string>()); break; }
+            }
+            break;
+        }
+        if (!Rec.empty()) Out.push_back(Rec);
         for (const Hit &H : Cs)
         {
             if (H.State < 0) continue;
@@ -1186,6 +1215,44 @@ void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Tod
         E.Walked = true;
         E.Cid = &It->first;
         if (Pr) Pr->Add(1, 0, C);
+        if (!C.empty() && C[0] == '@')
+        {   // a node's anchor named by a piece (DECISION 27): its files joined in order, from the first folder holding it
+            for (Pkg *P : Ps)
+            {
+                std::vector<std::string> A;
+                std::string AErr;
+                if (!P->Anchor(C.substr(1), A, Pool, AErr) || A.empty()) continue;
+                uint64_t Size = 0;
+                bool Sized = true;
+                for (const std::string &X : A)
+                {
+                    std::vector<Hit> Hz;
+                    P->Of(X, nullptr, Hz, Pool);
+                    bool Got = false;
+                    for (const Hit &H : Hz)
+                    {
+                        const json R2 = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+                        if (R2.is_object() && R2.contains("size") && R2["size"].is_number_unsigned()) { Size += R2["size"].get<uint64_t>(); Got = true; break; }
+                    }
+                    if (!Got) { Sized = false; break; }
+                }
+                if (!Sized) continue;
+                const json R = { {"kind", "join"}, {"size", Size}, {"srcs", A} };
+                Pool.push_back(R.dump());
+                Cand X;
+                X.Text = Pool.back(); X.Pkg = &P->Package; X.State = 1; X.Was = 1; X.Pref = Preference(R); X.Size = Size;
+                for (const std::string &D : Deps(R))
+                {
+                    const auto Dt = W.try_emplace(D).first;
+                    Dt->second.Cid = &Dt->first;
+                    X.Deps.push_back(&Dt->second);
+                    if (!Dt->second.Walked) Todo.push_back(D);
+                }
+                E.Rs.push_back(std::move(X));
+                break;
+            }
+            continue;
+        }
         for (Pkg *P : Ps)
         {
             Hs.clear();

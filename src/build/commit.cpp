@@ -1,4 +1,6 @@
 #include "commit.h"
+#include "vgdelta.h"
+#include <zstd.h>
 #include "decoders.h"
 #include "cid.h"
 #include "hasher.h"
@@ -223,6 +225,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     std::map<std::string, std::string> ContentOf;           // container CID -> content CID
     std::map<std::string, std::vector<std::string>> PiecesOf;   // content CID -> the CIDs of its pieces, first seen order
     std::map<std::string, std::shared_ptr<Flat>> ContentBytes;
+    std::map<std::string, std::string> GapOf, RecOf;        // container CID -> its gap file's, its record's CID (files of their own)
     std::vector<std::string> CodedCids;                     // containers and contents the unit makes by coded/pieces lines
     std::unordered_set<std::string> Looked, SideUsed;       // (SideUsed: CIDs a coded or open line names as a side input)
     auto MemberAddr = [](const std::string &A, const std::string &Enc, const std::string &P) {
@@ -587,6 +590,13 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             {
                 ContentOf[Items[K].H.Cid] = Oc.Ch.Cid;
                 ContentBytes[Oc.Ch.Cid] = Oc.Content;
+                if (Oc.GapRef && Oc.GapH.Cid != Oc.Ch.Cid)
+                {   // (its bytes kept alive with the view: the anchor is written at the end of the commit)
+                    GapOf[Items[K].H.Cid] = Oc.GapH.Cid;
+                    GapHeld.push_back(Oc.Gap);
+                    ContentBytes[Oc.GapH.Cid] = std::make_shared<Flat>(reinterpret_cast<const unsigned char *>(Oc.Gap->data()), Oc.Gap->size(), -1, false);
+                }
+                if (RecFile) { RecOf[Items[K].H.Cid] = Oc.RecH.Cid; ContentBytes[Oc.RecH.Cid] = Oc.Record; }
                 std::vector<std::string> &Pc = PiecesOf[Oc.Ch.Cid];
                 if (!Oc.OneMember)
                 {
@@ -887,6 +897,79 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         if (W >= 0) ::close(W);
         if (!Ok || ::rename(Tmp.c_str(), To.c_str()) != 0) ::unlink(Tmp.c_str());
     };
+    // DECISION 27 (PLAN_REBUILD 4d): the stream of a version's new items over its parent's anchor, through gen 9's encoder
+    // (copies from anywhere in the anchor, new bytes); each item becomes a pieces line of copies ("@<parent node> a..b",
+    // the anchor by offset) and new bytes (ranges of the version's one new-bytes file, "#new"). Composed at read time into
+    // one list of the files that hold the bytes: depth costs nothing.
+    std::string NewBytesCid;
+    auto CopyAdd = [&](const Flat &T, unsigned Th, std::string *E) -> bool {
+        std::string FE;
+        auto AF = MapFile(AnchorFlat, &FE);
+        if (!AF) { *E = AnchorFlat + ": " + FE; return false; }
+        const std::string Dp = Work + "/anchor.vgdelta";
+        std::string DErr;
+        if (!vgdelta::GenerateDeltaToFile(AF->P, static_cast<size_t>(AF->N), T.P, static_cast<size_t>(T.N), Dp, DErr, vgdelta::DEFAULT_BLOCK, Work))
+        { *E = "the anchor delta: " + DErr; return false; }
+        auto DF = MapFile(Dp, &FE);
+        if (!DF || DF->N < 60) { *E = Dp + ": does not read"; return false; }
+        auto Le = [&](uint64_t At, int K) { uint64_t V = 0; for (int I2 = K - 1; I2 >= 0; --I2) V = V << 8 | DF->P[At + static_cast<uint64_t>(I2)]; return V; };
+        const uint64_t NSeg = Le(36, 4), SegComp = Le(44, 8), SegRaw = Le(52, 8);
+        if (60 + SegComp > DF->N || SegRaw != NSeg * 17) { *E = Dp + ": its segment table does not read"; return false; }
+        std::string Recs(static_cast<size_t>(SegRaw), '\0');
+        {
+            ZSTD_DStream *Ds = ZSTD_createDStream();
+            ZSTD_inBuffer In{ DF->P + 60, static_cast<size_t>(SegComp), 0 };
+            ZSTD_outBuffer Ob{ Recs.data(), Recs.size(), 0 };
+            size_t Rz = 1;
+            while (In.pos < In.size && Ob.pos < Ob.size && !ZSTD_isError(Rz)) Rz = ZSTD_decompressStream(Ds, &Ob, &In);
+            ZSTD_freeDStream(Ds);
+            if (ZSTD_isError(Rz) || Ob.pos != Ob.size) { *E = Dp + ": its segments do not decompress"; return false; }
+        }
+        struct Seg { bool Copy; uint64_t T, N, Src; };
+        std::vector<Seg> Segs;
+        std::string NewBuf;
+        uint64_t At = 0;
+        for (uint64_t K = 0; K < NSeg; ++K)
+        {
+            const unsigned char *Rp = reinterpret_cast<const unsigned char *>(Recs.data()) + K * 17;
+            uint64_t L = 0, So = 0;
+            for (int I2 = 7; I2 >= 0; --I2) { L = L << 8 | Rp[1 + I2]; So = So << 8 | Rp[9 + I2]; }
+            const bool Copy = Rp[0] == vgdelta::KIND_COPY;
+            if (Copy && So + L > AF->N) { *E = Dp + ": a copy past the anchor's end"; return false; }
+            if (!Copy) { So = NewBuf.size(); NewBuf.append(reinterpret_cast<const char *>(T.P + At), static_cast<size_t>(L)); }
+            Segs.push_back({ Copy, At, L, So });
+            At += L;
+        }
+        if (At != T.N) { *E = Dp + ": its segments do not cover the stream"; return false; }
+        if (!NewBuf.empty())
+        {
+            const Hashed NH = HashBytes(reinterpret_cast<const unsigned char *>(NewBuf.data()), NewBuf.size(), Th ? Th : 0);
+            NewBytesCid = NH.Cid;
+            if (!U.AddNew("#new", NH, reinterpret_cast<const unsigned char *>(NewBuf.data()), E, Th, UnitWriter::FrameWhole)) return false;
+        }
+        size_t S0 = 0;
+        for (size_t K = 0; K < Solid.size(); ++K)
+        {
+            const uint64_t A0 = SolidAt[K].first, B0 = SolidAt[K].second;
+            while (S0 < Segs.size() && Segs[S0].T + Segs[S0].N <= A0) ++S0;
+            std::string Pieces, Src;
+            uint64_t PA = 0, PB = 0;
+            auto Flush = [&] { if (Src.empty()) return; Pieces += (Pieces.empty() ? "" : ", ") + Src + " " + std::to_string(PA) + ".." + std::to_string(PB); Src.clear(); };
+            for (size_t J = S0; J < Segs.size() && Segs[J].T < B0; ++J)
+            {
+                const uint64_t Lo = std::max(A0, Segs[J].T), Hi = std::min(B0, Segs[J].T + Segs[J].N);
+                if (Hi <= Lo) continue;
+                const std::string S1 = Segs[J].Copy ? "@" + AnchorParent : NewBytesCid;
+                const uint64_t From = Segs[J].Src + (Lo - Segs[J].T), To = From + (Hi - Lo);
+                if (S1 == Src && From == PB) { PB = To; continue; }   // (contiguous in the same source: one piece)
+                Flush();
+                Src = S1; PA = From; PB = To;
+            }
+            Flush();
+            if (!U.AddPieces(Solid[K]->Addr, Solid[K]->H.Size, Solid[K]->H.Cid, nullptr, 0, Pieces, E)) return false;
+        }
+        return true;
+    };
     // (the solid stream in 8 MiB frames too: measured on two of Minecraft's streams, its patch was 2% bigger in 256 KiB
     // frames and took fifteen times as long; small files are read together, at a game's start or a jar's rebuild)
     auto FrameOf = [&](size_t I) { return New[I]->SeekRead ? UnitWriter::FrameSeek : UnitWriter::FrameWhole; };
@@ -896,9 +979,9 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         if (!F) { if (AddErr[I].empty()) AddErr[I] = New[I]->Addr + ": its bytes do not read"; return; }
         if (F->N != New[I]->H.Size) { AddErr[I] = New[I]->Addr + ": changed while it was committed"; return; }
         if (!BaseOf[I].empty() && BaseOf[I][0] == '@')
-        {   // (the parent's anchor, flat: whole as every frame's prefix up to 64 MiB, else the stretches a frame is found in)
-            bool P = false;
-            if (U.AddBest(New[I]->Addr, New[I]->H, F->P, BaseOf[I], AnchorFlat, &P, &AddErr[I], Th, FrameOf(I), 64u << 20)) { WasPatched[I] = P; KeepFlat(I, *F); }
+        {   // DECISION 27: the version's new items as sparse partial files over the parent's anchor: copies of its bytes
+            // by offset, and new bytes (all of them in one file of the version); the stream itself is not stored
+            if (CopyAdd(*F, Th, &AddErr[I])) WasPatched[I] = 1;
             return;
         }
         if (Bs && !BaseOf[I].empty())
@@ -926,14 +1009,16 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
     for (size_t I = 0; I < New.size(); ++I)                 // big items stored whole: one at a time, every thread on its frames
         if (New[I]->H.Size >= Big && !(!BaseOf[I].empty() && (Bs || BaseOf[I][0] == '@'))) Add(I, 0);
     for (const std::string &X : AddErr) if (!X.empty()) { Bs.reset(); fs::remove_all(Work, Ec); if (Error) *Error = X; return false; }
-    for (size_t I = 0; I < Solid.size(); ++I)
-        U.AddRange(Solid[I]->Addr, Solid[I]->H.Size, Solid[I]->H.Cid, SolidItem->H.Cid, SolidAt[I].first, SolidAt[I].second);
+    if (!AnchorMode)
+        for (size_t I = 0; I < Solid.size(); ++I)
+            U.AddRange(Solid[I]->Addr, Solid[I]->H.Size, Solid[I]->H.Cid, SolidItem->H.Cid, SolidAt[I].first, SolidAt[I].second);
     Bs.reset();
     for (size_t I = 0; I < New.size(); ++I) R.Patched += WasPatched[I];
     Lap(R.StoreS);
 
     std::vector<std::string> NewCids = CodedCids;           // what this unit makes (the store learns only these)
-    for (const Item *X : New) NewCids.push_back(X->H.Cid);
+    for (const Item *X : New) if (!(AnchorMode && X == SolidItem.get())) NewCids.push_back(X->H.Cid);   // (the stream is not stored)
+    if (!NewBytesCid.empty()) NewCids.push_back(NewBytesCid);
     for (const Item *X : Solid) NewCids.push_back(X->H.Cid);
 
     // 4. the node: given whole (a repack: every CID it names must be made), or built from the source: its state (every
@@ -1093,6 +1178,8 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 }
                 if (Depth > 64) { Out.push_back(C); return; }
                 Out.push_back(Co->second);
+                if (const auto G = GapOf.find(C); G != GapOf.end()) Out.push_back(G->second);
+                if (const auto Rc = RecOf.find(C); Rc != RecOf.end()) Out.push_back(Rc->second);
                 for (const std::string &P2 : PiecesOf[Co->second])
                 {
                     std::vector<std::string> Sub;
