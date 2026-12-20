@@ -1118,6 +1118,109 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
 
     }
 
+    // 4b. DECISION 27, the work in the delta: each line's bytes as ranges of the package's stored files (a new, patch or
+    // coded line's file is one; a range or pieces line resolves through its sources, "@<parent>" through the parent's
+    // anchor runs its build kept), written as a second, flat line beside a pieces line, so a reader resolves only stored
+    // files however deep the history; the canonical line stays (enter-anywhere). Recorded per CID for later builds.
+    struct Run { std::string Leaf; uint64_t A = 0, N = 0; };
+    auto ParseRuns = [](const std::string &T, std::vector<Run> &Out) {
+        for (size_t P0 = 0; P0 < T.size();)
+        {
+            size_t P1 = T.find(", ", P0); if (P1 == std::string::npos) P1 = T.size();
+            const std::string Pc = T.substr(P0, P1 - P0);
+            const size_t Sp = Pc.find(' '), Dd = Pc.find("..");
+            if (Sp == std::string::npos || Dd == std::string::npos) return false;
+            const uint64_t A = std::stoull(Pc.substr(Sp + 1, Dd - Sp - 1)), B = std::stoull(Pc.substr(Dd + 2));
+            Out.push_back({ Pc.substr(0, Sp), A, B - A });
+            P0 = P1 + 2;
+        }
+        return true;
+    };
+    auto PushRun = [](std::vector<Run> &Out, const Run &R2) {
+        if (!R2.N) return;
+        if (!Out.empty() && Out.back().Leaf == R2.Leaf && Out.back().A + Out.back().N == R2.A) { Out.back().N += R2.N; return; }
+        Out.push_back(R2);
+    };
+    auto Sub = [&](const std::vector<Run> &In, uint64_t A, uint64_t N, std::vector<Run> &Out) {
+        uint64_t At = 0;
+        for (const Run &R2 : In)
+        {
+            if (!N) return true;
+            if (At + R2.N <= A) { At += R2.N; continue; }
+            const uint64_t In0 = A > At ? A - At : 0, Take = std::min<uint64_t>(N, R2.N - In0);
+            PushRun(Out, { R2.Leaf, R2.A + In0, Take });
+            A += Take; N -= Take; At += R2.N;
+        }
+        return N == 0;
+    };
+    auto RunsText = [](const std::vector<Run> &R2) { std::string T; for (const Run &X : R2) T += (T.empty() ? "" : ", ") + X.Leaf + " " + std::to_string(X.A) + ".." + std::to_string(X.A + X.N); return T; };
+    std::map<std::string, std::string> FlatText;            // CID -> its runs (this unit's lines)
+    {
+        std::vector<Run> ParentRuns;
+        if (AnchorMode)
+        {
+            std::ifstream Rf(O.FlatCache + "/anchor-" + AnchorParent + ".runs");
+            std::string Lf; uint64_t Ra = 0, Rn = 0;
+            while (Rf >> Lf >> Ra >> Rn) ParentRuns.push_back({ Lf, Ra, Rn });
+        }
+        struct Ln { std::string Kind, Addr, Cid, Src, Range, Add, Pieces; uint64_t Size = 0; };
+        std::map<std::string, Ln> ByCid;
+        for (const auto &[Ad, T] : U.LineTexts())
+        {
+            std::vector<std::string> F;
+            for (size_t P0 = 0; P0 <= T.size();) { size_t P1 = T.find('\t', P0); if (P1 == std::string::npos) P1 = T.find('\n', P0) == std::string::npos ? T.size() : T.find('\n', P0); F.push_back(T.substr(P0, P1 - P0)); if (P1 >= T.size() || T[P1] == '\n') break; P0 = P1 + 1; }
+            if (F.size() < 5 || F[0] == "flat") continue;
+            Ln X; X.Kind = F[0]; X.Addr = F[1]; X.Cid = F[3]; X.Size = std::stoull(F[2]);
+            if (X.Kind == "range" && F.size() >= 6) { X.Src = F[4]; X.Range = F[5]; }
+            if (X.Kind == "pieces" && F.size() >= 6) { X.Add = F[4]; X.Pieces = F[5]; }
+            ByCid.emplace(X.Cid, std::move(X));
+        }
+        std::map<std::string, std::vector<Run>> Memo;
+        std::set<std::string> Failed;
+        std::function<const std::vector<Run> *(const std::string &, int)> Resolve = [&](const std::string &C, int Depth) -> const std::vector<Run> * {
+            if (const auto M = Memo.find(C); M != Memo.end()) return &M->second;
+            if (Failed.count(C) || Depth > 256) return nullptr;
+            std::vector<Run> Out;
+            bool Ok = true;
+            const auto L = ByCid.find(C);
+            if (L == ByCid.end())
+            {   // a file an earlier build made: its runs as that build recorded them
+                std::string T;
+                Ok = Store && Store->Get(KeyOf(KindNode, "flat:" + C), &T) && ParseRuns(T, Out);
+            }
+            else if (L->second.Kind == "range")
+            {
+                const size_t Dd = L->second.Range.find("..");
+                const uint64_t A = std::stoull(L->second.Range.substr(0, Dd)), B = std::stoull(L->second.Range.substr(Dd + 2));
+                const auto *S2 = Resolve(L->second.Src, Depth + 1);
+                Ok = S2 && Sub(*S2, A, B - A, Out);
+            }
+            else if (L->second.Kind == "pieces" && L->second.Add == "-")
+            {
+                std::vector<Run> Ps;
+                Ok = ParseRuns(L->second.Pieces, Ps);
+                for (size_t K = 0; Ok && K < Ps.size(); ++K)
+                {
+                    if (Ps[K].Leaf == "new" || Ps[K].Leaf == "zero") { Ok = false; break; }
+                    if (Ps[K].Leaf[0] == '@') { Ok = AnchorMode && Ps[K].Leaf.substr(1) == AnchorParent && !ParentRuns.empty() && Sub(ParentRuns, Ps[K].A, Ps[K].N, Out); continue; }
+                    const auto *S2 = Resolve(Ps[K].Leaf, Depth + 1);
+                    Ok = S2 && Sub(*S2, Ps[K].A, Ps[K].N, Out);
+                }
+            }
+            else Out.push_back({ C, 0, L->second.Size });           // (a stored file: a new, patch, coded line's, or pieces with its own add)
+            if (!Ok) { Failed.insert(C); return nullptr; }
+            return &(Memo[C] = std::move(Out));
+        };
+        for (const auto &[C, L] : ByCid)
+        {
+            const auto *R2 = Resolve(C, 0);
+            if (!R2) continue;
+            const std::string T = RunsText(*R2);
+            FlatText[C] = T;
+            if (L.Kind == "pieces" && L.Add == "-" && T != L.Pieces) U.AddFlat(L.Addr, L.Size, C, T);
+        }
+    }
+
     // 5. write: the unit, then the node (a node never names a CID nothing makes), then the store
     std::string UErr;
     if (U.Finish(UnitPath, &UErr)) { R.Unit = UnitPath; R.UnitBytes = fs::file_size(UnitPath, Ec); }
@@ -1187,6 +1290,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                     if (!(Sub.size() == 1 && Sub[0] == P2)) Out.insert(Out.end(), Sub.begin(), Sub.end());
                 }
             };
+            for (const auto &[C, T] : FlatText) Store->Put(KeyOf(KindNode, "flat:" + C), T);   // (each CID's stored ranges)
             for (const auto &[C, Ct] : ContentOf)
             {
                 std::vector<std::string> L;
@@ -1245,6 +1349,22 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
                 if (W >= 0) ::close(W);
                 if (Ok) { std::ofstream Io(To + ".idx", std::ios::trunc); Io << Idx; Io.close(); Ok = ::rename(Tmp.c_str(), To.c_str()) == 0; }
                 if (!Ok) ::unlink(Tmp.c_str());
+                if (Ok)
+                {   // its anchor as ranges of the stored files (its children's flat lines resolve "@<this node>" through it)
+                    std::string Runs;
+                    bool Have = true;
+                    for (const std::string &C : A)
+                    {
+                        std::string T;
+                        if (const auto Ft = FlatText.find(C); Ft != FlatText.end()) T = Ft->second;
+                        else if (!Store->Get(KeyOf(KindNode, "flat:" + C), &T)) { Have = false; break; }
+                        std::vector<Run> Rr;
+                        if (!ParseRuns(T, Rr)) { Have = false; break; }
+                        for (const Run &X : Rr) Runs += X.Leaf + " " + std::to_string(X.A) + " " + std::to_string(X.N) + "\n";
+                    }
+                    if (Have) { std::ofstream Ro(To + ".runs", std::ios::trunc); Ro << Runs; }
+                    else ::unlink((To + ".runs").c_str());
+                }
             }
             std::map<std::string, StateEntry> Ms;
             if (HaveMembers) StateReader(*Store, ParentMembers).ForEach([&](const StateEntry &E) { Ms[E.Path] = E; return true; });

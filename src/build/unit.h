@@ -62,6 +62,12 @@ public:
                   const std::vector<std::string> &Sides = {}, std::string *Error = nullptr, const std::string &RecCid = std::string());
     bool AddPieces(const std::string &Address, uint64_t Size, const std::string &Cid, const unsigned char *Gap, uint64_t GapSize,
                    const std::string &Pieces, std::string *Error = nullptr);
+    // DECISION 27, the work in the delta: a second line for a file the unit makes, its bytes as ranges of the package's
+    // stored files ("flat <addr> <size> <CID> - <CID a..b, …>"), however deep its history; the reader takes it when those
+    // files are there, its canonical line (over the parent's anchor) otherwise.
+    void AddFlat(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &Runs);
+    // The lines written so far (address, text), for working out each one's flat form before the unit is finished.
+    std::vector<std::pair<std::string, std::string>> LineTexts() const;
     // A file that is bytes [A, B) of another file (spec 26.2: "range <src CID> <a>..<b>"): no member of its own.
     void AddRange(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &SrcCid, uint64_t A, uint64_t B);
     // Whether the unit makes this CID already (a line was added for it).

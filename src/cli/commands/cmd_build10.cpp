@@ -19,6 +19,7 @@
 #include "node10.h"
 #include "resolve.h"
 #include "state.h"
+#include "cidstore.h"
 #include "hasher.h"
 #include "sha256x8.h"
 #include "store.h"
@@ -85,6 +86,57 @@ VG_COMMANDS
                 Out["piece_digests"] = std::move(L);
             }
             return Out;
+        }, {} });
+
+    Command::Register({
+        "build10 read-bench", "how fast a version's files read from the storage, against the same bytes read plain",
+        "Every file a node names (its TAKE chain resolved), made from the folder's storage as a launch would (recipes chosen, "
+        "pieces composed) and read whole, then the same bytes read again from memory: the storage's throughput, the time "
+        "to set up the reads and to first byte. Nothing is written. DECISION 27: a version deep in a chain must read at full speed.",
+        { AsPath(Pos("node", "a node file of the package")) },
+        { "build10 read-bench ~/stage/VidyaGod/[320]\\ Minecraft/mc_15w32a.json" },
+        { "Build::NodeState" }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const fs::path Node = Command::Str(A, "node");
+            std::string Err;
+            auto Store = Build::Table::Open(StoreDir(), &Err);
+            if (!Store) throw std::runtime_error(Err);
+            Build::StateRoot Root{};
+            if (!Build::NodeState(*Store, Node.string(), &Root, &Err)) throw std::runtime_error(Err);
+            std::set<std::string> Need;
+            uint64_t Files = 0;
+            Build::StateReader(*Store, Root).ForEach([&](const Build::StateEntry &E) { if (E.K == Build::StateEntry::File && E.Size) { Need.insert(E.Cid); ++Files; } return true; });
+            const double T0 = Now();
+            std::set<std::string> Missing;
+            const nlohmann::json Rs = CidCache::Recipes({ Node.parent_path() }, Need, (AppPaths::DataRoot() / "CACHE" / "cids").string(), Missing);
+            std::map<std::string, cidstore::Recipe> M;
+            for (auto It = Rs.begin(); It != Rs.end(); ++It) { cidstore::Recipe X; std::string E; if (cidstore::ParseRecipe(It.value(), X, E)) M[It.key()] = std::move(X); }
+            cidstore::Store St(std::move(M));
+            const double T1 = Now();
+            uint64_t Bytes = 0, Parts = 0, Deepest = 0;
+            double First = -1;
+            std::vector<char> Buf(1u << 20);
+            for (const std::string &C : Need)
+            {
+                if (Missing.count(C)) continue;
+                auto B = St.get(C, Err);
+                if (!B) throw std::runtime_error(C + ": " + Err);
+                std::string PErr;
+                const uint64_t P = St.PartsOf(C, PErr);
+                Parts += P; Deepest = std::max(Deepest, P);
+                for (uint64_t At = 0; At < B->size();)
+                {
+                    const size_t N = static_cast<size_t>(std::min<uint64_t>(Buf.size(), B->size() - At));
+                    if (!B->preadAll(Buf.data(), N, At)) throw std::runtime_error(C + ": does not read");
+                    if (First < 0) First = Now() - T1;
+                    At += N; Bytes += N;
+                }
+            }
+            const double T2 = Now();
+            return json{ {"files", Files}, {"distinct", Need.size()}, {"missing", Missing.size()}, {"bytes", Bytes},
+                         {"setup_seconds", T1 - T0}, {"first_byte_seconds", First}, {"read_seconds", T2 - T1},
+                         {"mb_per_second", (T2 > T1) ? Bytes / 1048576.0 / (T2 - T1) : 0.0},
+                         {"composed_parts", Parts}, {"most_parts_in_a_file", Deepest} };
         }, {} });
 
     Command::Register({
@@ -413,7 +465,7 @@ VG_COMMANDS
         { "Build::ViewSource::Open", "Build::ViewSource::List", "Build::ViewSource::Bytes", "Build::ViewSource::Recipe", "Build::ViewSource::Facts",
           "Build::ViewSource::Name", "Build::ViewSource::Unread", "Build::AddressOfViewPath", "Build::Source::Recipe",
           "Build::Detect", "Build::DecodeProven", "Build::SideCandidates", "Build::SideProvider", "Build::DecodeMin", "Build::DecodeDepth", "Build::UnitWriter::AddEnc", "Build::UnitWriter::AddOpen",
-          "Build::UnitWriter::AddCoded", "Build::UnitWriter::AddPieces", "Build::UnitWriter::AddRange", "Node10::FieldOrder", "cidstore::Store::TrimFlat", "vgtree::IsSeekZPatch", "vgtree::SeekZPatchSource", "Build::UnitWriter::Makes" }, Command::Needs::Config, false,
+          "Build::UnitWriter::AddCoded", "Build::UnitWriter::AddPieces", "Build::UnitWriter::AddRange", "Build::UnitWriter::AddFlat", "Build::UnitWriter::LineTexts", "Node10::FieldOrder", "cidstore::Store::TrimFlat", "vgtree::IsSeekZPatch", "vgtree::SeekZPatchSource", "Build::UnitWriter::Makes" }, Command::Needs::Config, false,
         [](Command::Context &C, const json &A) {
             const double T0 = Now();
             const auto I = Index(C);

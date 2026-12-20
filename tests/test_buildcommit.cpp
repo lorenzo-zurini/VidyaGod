@@ -983,6 +983,7 @@ TEST(a_version_is_one_stream_over_its_parents_anchor_found_under_any_name)
 }
 
 #include "cidstore.h"
+#include "progress.h"
 
 // Teeth (DECISION 27: "the cumulative from 1 to delta N flatten exactly like our old opaque deltas, thus buying infinite
 // depth with no speed cost"): a file changed by a byte in each of 120 versions is read from one list of the pieces that
@@ -1002,6 +1003,7 @@ TEST(a_file_deep_in_a_chain_reads_from_one_flat_list_of_its_stored_pieces)
         const std::string F = R + "/v";
         fs::remove_all(F);
         Put(F + "/data.bin", Big);
+        for (int K = 0; K < 30; ++K) Put(F + "/other/f" + std::to_string(K) + ".dat", Noise(4096, 77 + K));   // (unchanged throughout)
         Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
         Build::CommitResult Res;
         std::string Err;
@@ -1011,8 +1013,23 @@ TEST(a_file_deep_in_a_chain_reads_from_one_flat_list_of_its_stored_pieces)
         LastCid = nlohmann::ordered_json::parse(Read(Res.Node))["FILES"]["data.bin"][1].get<std::string>();
     }
     std::set<std::string> Missing;
-    const nlohmann::json Rs = CidCache::Recipes({ R + "/pkg" }, { LastCid }, R + "/cache2", Missing);
+    std::vector<std::string> Said;
+    double Tick = 0;
+    nlohmann::json Rs;
+    {
+        Progress Pr("cids recipes", { "index", "gather", "check", "write" }, [&](const std::string &L) { Said.push_back(L); }, [&] { return Tick += 1; }, 0);
+        Rs = CidCache::Recipes({ R + "/pkg" }, { LastCid }, R + "/cache2", Missing, true, &Pr);
+    }
     CHECK(Missing.empty() && Rs.is_object());
+    int64_t Gathered = 0;                                         // (how many files the engine walked to find them)
+    for (const std::string &L : Said) { const nlohmann::json J = nlohmann::json::parse(L, nullptr, false); if (J.is_object() && J.value("phase", std::string()) == "gather") Gathered = std::max<int64_t>(Gathered, J.value("done", int64_t(0))); }
+    CHECK(Gathered > 0 && Gathered < N + 60);                     // (not every version's 31 files: a walk of the history)
+    // the work in the delta (its flat lines): the file's recipes name only stored files, about one a version; no node's
+    // anchor is joined (which would bring every version's files in)
+    CHECK(Rs.size() < static_cast<size_t>(N) + 10);
+    bool Joined = false;
+    for (auto It = Rs.begin(); It != Rs.end(); ++It) if (It.key()[0] == '@' || It.value().value("kind", std::string()) == "join") Joined = true;
+    CHECK(!Joined);
     std::map<std::string, cidstore::Recipe> M;
     for (auto It = Rs.begin(); It != Rs.end(); ++It) { cidstore::Recipe X; std::string E; if (cidstore::ParseRecipe(It.value(), X, E)) M[It.key()] = std::move(X); }
     cidstore::Store St(std::move(M));

@@ -422,6 +422,21 @@ bool UnitWriter::AddCoded(const std::string &Address, uint64_t Size, const std::
     return true;
 }
 
+void UnitWriter::AddFlat(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &Runs)
+{
+    std::lock_guard<std::mutex> G(Mu);
+    Table.push_back({ Address, "flat\t" + Address + "\t" + std::to_string(Size) + "\t" + Cid + "\t-\t" + Runs + "\n" });
+}
+
+std::vector<std::pair<std::string, std::string>> UnitWriter::LineTexts() const
+{
+    std::lock_guard<std::mutex> G(Mu);
+    std::vector<std::pair<std::string, std::string>> Out;
+    Out.reserve(Table.size());
+    for (const Line &L : Table) Out.emplace_back(L.Address, L.Text);
+    return Out;
+}
+
 void UnitWriter::AddRange(const std::string &Address, uint64_t Size, const std::string &Cid, const std::string &SrcCid, uint64_t A, uint64_t B)
 {
     std::lock_guard<std::mutex> G(Mu);

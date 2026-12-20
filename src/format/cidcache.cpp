@@ -196,10 +196,12 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
             if (B - A != Size) return Bad("a range of another size than its line's");
             R["kind"] = "range"; R["src"] = F[4]; R["a"] = A; R["b"] = B;
         }
-        else if (F[0] == "pieces")
-        {
+        else if (F[0] == "pieces" || F[0] == "flat")
+        {   // (flat: DECISION 27, the same file as ranges of the package's stored files, beside its canonical line)
             if (F.size() != 6) return Bad("pieces <add member or -> <pieces>");
+            if (F[0] == "flat" && F[4] != "-") return Bad("a flat line with an add member");
             R["kind"] = "pieces"; R["file"] = Name;
+            if (F[0] == "flat") R["flat"] = true;
             if (F[4] != "-") R["add"] = F[4];
             json Ps = json::array();
             uint64_t Sum = 0;
@@ -1201,6 +1203,12 @@ using Graph = std::map<std::string, Entry>;
 
 //Verdict: a line not checked yet, given its recipe (paths absolute): what was kept of a check of it (its State set)
 //Pr: each CID walked counted (the closure's size is known only once it is walked)
+//DECISION 27: a file with a flat line (its bytes as ranges of the package's stored files) is gathered by it alone, so
+//reading a version deep in a chain resolves only stored files; off, every line counts (a reader that entered the chain
+//from elsewhere, without those stored files, falls back to the canonical lines over the parent's anchor)
+thread_local bool PreferFlat = true;
+thread_local bool FlatTaken = false;                         // (a flat line was taken over a canonical one in this walk)
+
 void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Todo, std::deque<std::string> &Pool, std::set<std::string> *Names,
             const std::function<void(const std::string &, Cand &, const json &)> &Verdict, Progress *Pr = nullptr)
 {
@@ -1257,9 +1265,14 @@ void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Tod
         {
             Hs.clear();
             P->Of(C, nullptr, Hs, Pool);
+            bool FlatHere = false;
+            if (PreferFlat)
+                for (const Hit &H : Hs)
+                    if (H.State >= 0 && H.Text.find("\"flat\":true") != std::string_view::npos) { FlatHere = true; break; }
             for (Hit &H : Hs)
             {
                 if (H.State < 0) continue;                                  // (found not to make it: never chosen)
+                if (FlatHere && H.Text.find("\"flat\":true") == std::string_view::npos) { FlatTaken = true; continue; }   // (its flat line only)
                 json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
                 if (!R.is_object()) continue;
                 std::string_view Text = H.Text;
@@ -1819,6 +1832,7 @@ void Walk(const std::vector<fs::path> &Packages, const std::set<std::string> &Ne
     Ck.Open(Dir);
     Graph W;
     std::deque<std::string> Pool;
+    FlatTaken = false;
     //true: made; {"wrong": build}: wrong for that build only (another build judges it again); anything else: unchecked
     Gather(W, Pp, std::vector<std::string>(Need.begin(), Need.end()), Pool, nullptr, [&](const std::string &C, Cand &X, const json &R) {
         const json V = Ck.Find(RecipeKey(C, R));
@@ -1859,6 +1873,14 @@ void Walk(const std::vector<fs::path> &Packages, const std::set<std::string> &Ne
         if (!E->Chosen) { Missing.insert(*E->Cid); continue; }
         E->Out = true;
         for (Entry *D : E->Chosen->Deps) Todo.push_back(D);
+    }
+    if (PreferFlat && FlatTaken && !Missing.empty())
+    {   // (a flat line's stored files are not all here: entered from elsewhere; again with the canonical lines)
+        PreferFlat = false;
+        Missing.clear();
+        Walk(Packages, Need, Dir, Missing, WantRecipes, Sink, Pr);
+        PreferFlat = true;
+        return;
     }
     if (!WantRecipes) return;                                            // (what nothing makes, only)
     if (Pr)
