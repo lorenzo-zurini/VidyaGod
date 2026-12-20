@@ -935,6 +935,9 @@ TEST(files_read_whole_get_big_frames_and_containers_kept_whole_small_ones)
 TEST(a_version_is_one_stream_over_its_parents_anchor_found_under_any_name)
 {
     const std::string R = Root("anchor");
+    const char *Was = std::getenv("VIDYAGODFS_SCRATCH");
+    const std::string WasV = Was ? Was : "";
+    ::setenv("VIDYAGODFS_SCRATCH", (R + "/scratch").c_str(), 1);   // (the flat versions this test makes: its own)
     auto Store = Build::Table::Open(R + "/store");
     std::map<std::string, std::string> Small, Zipped;
     for (int I = 0; I < 40; ++I) Small["data/file" + std::to_string(I) + ".dat"] = Noise(20000, 300 + I);
@@ -971,5 +974,15 @@ TEST(a_version_is_one_stream_over_its_parents_anchor_found_under_any_name)
     for (const char *L : { "v0", "v1" })
         for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/" + std::string(L) + ".json"))["FILES"].items())
             if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
+    // decision 26: v1's stream, made once, is held flat by its CID (a read after this is a plain read)
+    if (A != std::string::npos)
+    {
+        size_t F = A + 1;
+        for (int K = 0; K < 2; ++K) F = Tree.find('\t', F) + 1;
+        const std::string StreamCid = Tree.substr(F, Tree.find('\t', F) - F);
+        CHECK(fs::exists(R + "/scratch/flat/" + StreamCid));
+        CHECK(fs::exists(R + "/scratch/flat/" + StreamCid) && Cid::OfFile(R + "/scratch/flat/" + StreamCid) == StreamCid);
+    }
+    if (Was) ::setenv("VIDYAGODFS_SCRATCH", WasV.c_str(), 1); else ::unsetenv("VIDYAGODFS_SCRATCH");
     fs::remove_all(R);
 }

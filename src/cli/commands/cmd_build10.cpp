@@ -413,7 +413,7 @@ VG_COMMANDS
         { "Build::ViewSource::Open", "Build::ViewSource::List", "Build::ViewSource::Bytes", "Build::ViewSource::Recipe", "Build::ViewSource::Facts",
           "Build::ViewSource::Name", "Build::ViewSource::Unread", "Build::AddressOfViewPath", "Build::Source::Recipe",
           "Build::Detect", "Build::DecodeProven", "Build::SideCandidates", "Build::SideProvider", "Build::DecodeMin", "Build::DecodeDepth", "Build::UnitWriter::AddEnc", "Build::UnitWriter::AddOpen",
-          "Build::UnitWriter::AddCoded", "Build::UnitWriter::AddPieces", "Build::UnitWriter::AddRange", "Node10::FieldOrder", "vgtree::IsSeekZPatch", "vgtree::SeekZPatchSource", "Build::UnitWriter::Makes" }, Command::Needs::Config, false,
+          "Build::UnitWriter::AddCoded", "Build::UnitWriter::AddPieces", "Build::UnitWriter::AddRange", "Node10::FieldOrder", "cidstore::Store::TrimFlat", "vgtree::IsSeekZPatch", "vgtree::SeekZPatchSource", "Build::UnitWriter::Makes" }, Command::Needs::Config, false,
         [](Command::Context &C, const json &A) {
             const double T0 = Now();
             const auto I = Index(C);
