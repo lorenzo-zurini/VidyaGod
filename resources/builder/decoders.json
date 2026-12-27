@@ -1524,15 +1524,11 @@
   ".webp",
   ".tif",
   ".tiff",
-  ".tim",
   ".fsh",
   ".opus",
   ".m4a",
   ".aif",
-  ".aiff",
-  ".it",
-  ".xm",
-  ".s3m"
+  ".aiff"
  ],
  "undecoded_magic": [
   {
@@ -1975,7 +1971,6 @@
   ".it",
   ".xm",
   ".s3m",
-  ".mod",
   ".aif",
   ".aiff",
   ".opus",
@@ -2010,8 +2005,7 @@
   "REPAK",
   "RSDOGG",
   "UESOUND",
-  "UFOSPK",
-  "UNITYCLIP"
+  "UFOSPK"
  ],
  "image_encs": [
   "CCD",

@@ -214,7 +214,7 @@ bool SideProvider(const std::string &Path)
     return std::any_of(R().SideProviders.begin(), R().SideProviders.end(), [&](const std::regex &X) { return std::regex_search(Path, X); });
 }
 
-bool Media(const unsigned char *H, size_t N, const std::string &Path)
+bool MediaBytes(const unsigned char *H, size_t N)
 {
     for (const auto &M : R().MediaMagic)
     {
@@ -223,10 +223,17 @@ bool Media(const unsigned char *H, size_t N, const std::string &Path)
         for (size_t I = 0; I < M.Bytes.size() && Is; ++I) Is = !M.Care[I] || H[I] == static_cast<unsigned char>(M.Bytes[I]);
         if (Is) return true;
     }
+    return false;
+}
+
+bool MediaName(const std::string &Path)
+{
     const std::string L = Lower(Path);
     for (const auto &E : R().MediaExt) if (EndsWith(L, E)) return true;
     return false;
 }
+
+bool Media(const unsigned char *H, size_t N, const std::string &Path) { return MediaBytes(H, N) || MediaName(Path); }
 
 bool MediaEnc(const std::string &Enc) { return R().MediaEncs.count(Enc) != 0; }
 bool DiscEnc(const std::string &Enc) { return R().ImageEncs.count(Enc) != 0; }
@@ -408,24 +415,34 @@ bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, con
     // the proof: the plugin's encoder makes the container again from content + record; its bytes must be Cid's
     // (Cid empty: decoded only, for reading what is inside; nothing made from it is stored as the container)
     if (Cid.empty()) { Out->Enc = C.Enc; Out->Version = C.Version; Out->Content = std::move(Content); Out->Record = std::move(Record); Out->Members = C.Members; return true; }
+    Decoded D;
+    D.Enc = C.Enc; D.Version = C.Version; D.Content = Content; D.Record = Record;
+    if (!ProveDecoded(C, D, Size, Cid, Error)) return Refuse();
+    // the members as they lie in the content (list again over the container: its VG_IN_CONTENT extents)
+    Out->Enc = C.Enc; Out->Version = C.Version; Out->Content = std::move(Content); Out->Record = std::move(Record);
+    Out->Members = C.Members;
+    return true;
+}
+
+bool ProveDecoded(const Candidate &C, const Decoded &D, uint64_t Size, const std::string &Cid, std::string *Error)
+{
+    if (!D.Content || !D.Record) { if (Error) *Error = C.Enc + ": nothing decoded to prove"; return false; }
+    const auto Sides = SideSources(C.Sides);
     std::string Err;
-    auto Src = plugins::CodedSource(*C.P, std::make_shared<BytesSource>(Content->P, Content->N), std::make_shared<BytesSource>(Record->P, Record->N), Err, Sides);
-    if (!Src) { if (Error) *Error = C.Enc + ": the rebuild does not start: " + Err; return Refuse(); }
-    if (Src->size() != Size) { if (Error) *Error = C.Enc + ": the rebuild has " + std::to_string(Src->size()) + " bytes, not " + std::to_string(Size); return Refuse(); }
+    auto Src = plugins::CodedSource(*C.P, std::make_shared<BytesSource>(D.Content->P, D.Content->N), std::make_shared<BytesSource>(D.Record->P, D.Record->N), Err, Sides);
+    if (!Src) { if (Error) *Error = C.Enc + ": the rebuild does not start: " + Err; return false; }
+    if (Src->size() != Size) { if (Error) *Error = C.Enc + ": the rebuild has " + std::to_string(Src->size()) + " bytes, not " + std::to_string(Size); return false; }
     PieceHasher H;
     std::vector<char> Buf(8 << 20);
     for (uint64_t At = 0; At < Size;)
     {
         const size_t K = static_cast<size_t>(std::min<uint64_t>(Buf.size(), Size - At));
-        if (!Src->preadAll(Buf.data(), K, At)) { if (Error) *Error = C.Enc + ": the rebuild does not read"; return Refuse(); }
+        if (!Src->preadAll(Buf.data(), K, At)) { if (Error) *Error = C.Enc + ": the rebuild does not read"; return false; }
         H.Feed(Buf.data(), K);
         At += K;
     }
     const Hashed Got = H.Finish();
-    if (Got.Cid != Cid) { if (Error) *Error = C.Enc + ": the rebuild made other bytes (" + Got.Cid + ")"; return Refuse(); }
-    // the members as they lie in the content (list again over the container: its VG_IN_CONTENT extents)
-    Out->Enc = C.Enc; Out->Version = C.Version; Out->Content = std::move(Content); Out->Record = std::move(Record);
-    Out->Members = C.Members;
+    if (Got.Cid != Cid) { if (Error) *Error = C.Enc + ": the rebuild made other bytes (" + Got.Cid + ")"; return false; }
     return true;
 }
 

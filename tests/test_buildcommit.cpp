@@ -2815,3 +2815,150 @@ TEST(one_picture_in_a_wrapper_or_alone_in_a_pack_is_no_archive)
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
+
+namespace {
+// A one-file ISO 9660 image: 16 empty sectors, the primary volume descriptor, the terminator, a path table, the root
+// folder, the file.
+std::string MakeIsoOfOneFile(const std::string &Name, const std::string &Data)
+{
+    const uint32_t Sec = 2048, FileLba = 21, Sectors = FileLba + static_cast<uint32_t>((Data.size() + Sec - 1) / Sec);
+    std::string Img(static_cast<size_t>(Sectors) * Sec, '\0');
+    auto Both32 = [](std::string &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) { B[At + I] = static_cast<char>(V >> (8 * I)); B[At + 7 - I] = static_cast<char>(V >> (8 * I)); } };
+    auto Both16 = [](std::string &B, size_t At, uint16_t V) { B[At] = static_cast<char>(V); B[At + 1] = static_cast<char>(V >> 8); B[At + 2] = static_cast<char>(V >> 8); B[At + 3] = static_cast<char>(V); };
+    auto Record = [&](const std::string &Id, uint32_t Lba, uint32_t Len, bool Dir) {
+        std::string R(33 + Id.size() + ((Id.size() % 2) ? 0 : 1), '\0');
+        R[0] = static_cast<char>(R.size());
+        Both32(R, 2, Lba); Both32(R, 10, Len);
+        R[18] = 99; R[19] = 7; R[20] = 31;                   // (1999-07-31)
+        R[25] = Dir ? 2 : 0;
+        Both16(R, 28, 1);
+        R[32] = static_cast<char>(Id.size());
+        R.replace(33, Id.size(), Id);
+        return R;
+    };
+    std::string Pvd(Sec, '\0');
+    Pvd[0] = 1; Pvd.replace(1, 5, "CD001"); Pvd[6] = 1;
+    Pvd.replace(8, 32, std::string(32, ' ')); Pvd.replace(40, 32, std::string("ONEFILE") + std::string(25, ' '));
+    Both32(Pvd, 80, Sectors); Both16(Pvd, 120, 1); Both16(Pvd, 124, 1); Both16(Pvd, 128, static_cast<uint16_t>(Sec));
+    Both32(Pvd, 132, 10);
+    Pvd[140] = 18; Pvd[151] = 19;                            // (the path tables: little-endian at 18, big-endian at 19)
+    Pvd.replace(156, 34, Record(std::string(1, '\0'), 20, Sec, true));
+    Pvd[881] = 1;
+    Img.replace(16 * Sec, Sec, Pvd);
+    std::string Term(Sec, '\0');
+    Term[0] = static_cast<char>(255); Term.replace(1, 5, "CD001"); Term[6] = 1;
+    Img.replace(17 * Sec, Sec, Term);
+    const char Lpt[10] = { 1, 0, 20, 0, 0, 0, 1, 0, 0, 0 }, Mpt[10] = { 1, 0, 0, 0, 0, 20, 0, 1, 0, 0 };
+    Img.replace(18 * Sec, 10, std::string(Lpt, 10)); Img.replace(19 * Sec, 10, std::string(Mpt, 10));
+    const std::string Root = Record(std::string(1, '\0'), 20, Sec, true) + Record(std::string(1, '\1'), 20, Sec, true)
+                             + Record(Name + ";1", FileLba, static_cast<uint32_t>(Data.size()), false);
+    Img.replace(20 * Sec, Root.size(), Root);
+    Img.replace(static_cast<size_t>(FileLba) * Sec, Data.size(), Data);
+    return Img;
+}
+}
+
+// Teeth: a disc image is absorbed whatever it holds (USER: "images (as in pictures, not disk images) whole"): a disc
+// whose only file is a film is still a disc, read in place, its file a member. Without the exemption the one-media rule
+// would leave it whole, like a head around a sound.
+TEST(a_disc_image_of_one_film_is_still_absorbed)
+{
+    const std::string R = Root("discmedia");
+    fs::create_directories(R + "/src");
+    Put(R + "/src/film.iso", MakeIsoOfOneFile("INTRO.OGG", std::string("OggS") + Noise(9000, 98)));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "DiscMedia", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Err.empty() && Res.Refused == 0 && Res.MediaWhole == 0 && Res.Opened == 1);
+    CHECK(Tree.find("film.iso#ISO9660:INTRO.OGG\t") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth (the review of 27 December): the rule followed all the way. A pack read in place whose one file is a picture
+// in a stream is closed again at every level, not only the first. Two pictures of different heads around the same
+// stream are both left whole, though only the first stream is looked into. A disc whose one file is such a picture
+// stays a disc: the picture whole, the disc absorbed. And a name alone does not make a file media: an archive named
+// like a tracker module is opened.
+TEST(the_one_media_rule_is_followed_up_through_packs_across_copies_and_stops_at_a_disc)
+{
+    const std::string R = Root("onemedia3");
+    fs::create_directories(R + "/src");
+    std::string PixA, PixB, PixC;
+    for (int I = 0; I < 3000; ++I) PixA += "pixel row " + std::to_string(I * 104729 % 100003) + " of the first picture\n";
+    for (int I = 0; I < 3000; ++I) PixB += "pixel row " + std::to_string(I * 7919 % 100003) + " of the second picture\n";
+    for (int I = 0; I < 3000; ++I) PixC += "pixel row " + std::to_string((I * 104729 + 17) % 100003) + " of the third picture\n";
+    const std::string Ktx("\xABKTX 11\xBB\r\n\x1A\n", 12);
+    const std::string HeadA("IMG1 a head of thirty-two bytes.", 32), HeadB("IMG1 another head, 32 bytes too.", 32);
+    MakeMixedZip(R + "/src/onepack.zip", { { "tex.image", HeadA + Zstd(Ktx + PixA), true } });
+    const std::string Frame = Zstd(Ktx + PixB);
+    Put(R + "/src/twin_a.image", HeadA + Frame);
+    Put(R + "/src/twin_b.image", HeadB + Frame);
+    Put(R + "/src/disc.iso", MakeIsoOfOneFile("PIC.TEX", HeadA + Zstd(Ktx + PixC)));
+    MakeMixedZip(R + "/src/holder.zip", { { "pack.it", MakeSarc({ { "a.bin", Noise(5000, 101) }, { "b.bin", Noise(6000, 102) } }), true } });
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "OneMedia3", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\nmedia %llu opened %llu decoded %llu members %llu\n", Tree.c_str(), (unsigned long long)Res.MediaWhole, (unsigned long long)Res.Opened, (unsigned long long)Res.Decoded, (unsigned long long)Res.Members);
+    CHECK(Err.empty() && Res.Refused == 0);
+    if (getenv("VG_SHOW_TREE")) for (const std::string &E : Res.MediaExamples) fprintf(stderr, "left whole: %s\n", E.c_str());
+    CHECK(Res.MediaWhole == 4);
+    for (const char *Whole : { "onepack.zip", "twin_a.image", "twin_b.image" })
+    {
+        CHECK(Tree.find(std::string("\n") + Whole + "\t=\tnew\t") != std::string::npos);
+        CHECK(Tree.find(std::string(Whole) + "#") == std::string::npos);
+    }
+    CHECK(Tree.find("disc.iso#ISO9660:PIC.TEX\t") != std::string::npos && Tree.find("PIC.TEX#") == std::string::npos);
+    CHECK(Tree.find("holder.zip#ZIP:pack.it#SARC:a.bin\t") != std::string::npos);
+    // (what stays open: the disc, and the holder with its archive; nothing is counted for what was closed again)
+    CHECK(Res.Opened == 1 && Res.Decoded == 2 && Res.Members == 3);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: the same over versions. A picture in a stream that changes in the next version is stored whole again there
+// (nothing of it was decoded for the new one to be matched against), an unchanged one is not stored again, and every
+// file of both versions is made.
+TEST(a_picture_left_whole_is_whole_in_the_next_version_too)
+{
+    const std::string R = Root("onemedia4");
+    fs::create_directories(R);
+    const std::string Ktx("\xABKTX 11\xBB\r\n\x1A\n", 12), Head("IMG1 a head of thirty-two bytes.", 32);
+    auto Pix = [](int Seed) { std::string S; for (int I = 0; I < 3000; ++I) S += "pixel row " + std::to_string((I * 104729 + Seed) % 100003) + " of a picture\n"; return S; };
+    const std::string Same = Head + Zstd(Ktx + Pix(1)), One = Head + Zstd(Ktx + Pix(2)), Two = Head + Zstd(Ktx + Pix(3));
+    auto Store = Build::Table::Open(R + "/store");
+    std::string Prev;
+    std::vector<Build::CommitResult> Rs;
+    for (int V = 0; V < 2; ++V)
+    {
+        fs::remove_all(R + "/v");
+        fs::create_directories(R + "/v/game");
+        MakeMixedZip(R + "/v/game/res.goo", { { "res/same.image", Same, true }, { "res/changes.image", V ? Two : One, true }, { "res/notes.bin", Noise(9000, 71), true } });   // (each over 4 KiB: the least a copy from the base is)
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(R + "/v", R + "/pkg", "Build " + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK(Err.empty() && Res.Refused == 0);
+        const auto Ms = Members(Read(Res.Unit));
+        const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+        if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+        CHECK(Tree.find(".image#") == std::string::npos);
+        uint64_t Stored = 0;
+        for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
+        if (getenv("VG_SHOW_TREE")) fprintf(stderr, "version %d stored %llu, the changed picture %zu\n", V, (unsigned long long)Stored, Two.size());
+        if (V) CHECK(Stored > Two.size() * 9 / 10 && Stored < Two.size() + 2500);
+        CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2-" + std::to_string(V)));
+        Rs.push_back(Res);
+        Prev = Res.Node;
+    }
+    fs::remove_all(R);
+}

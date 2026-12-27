@@ -117,7 +117,9 @@ private:
     std::vector<SideFile> Find(const std::string &Q);
     std::shared_ptr<Flat> Join(const unsigned char *From, const std::vector<vg_extent> &Ext);
     Outcome PlanOne(uint32_t K, bool Probe, bool Final);
-    bool OneMedia(const std::string &Enc, const std::vector<FoundMember> &Ms, std::vector<std::shared_ptr<Flat>> &Trash);
+    bool OneMedia(const std::string &Enc, size_t Files, const std::vector<FoundMember> &Ms, std::vector<std::shared_ptr<Flat>> &Trash);
+    void MediaAround(uint32_t K, std::string Enc);
+    std::unordered_map<std::string, std::string> MediaKeys;   // a container left whole as media, by CID: the encoding that read it (its copies follow)
     bool MediaInside(const std::shared_ptr<Flat> &B, const std::string &Addr, const std::string &Cid, unsigned Depth, std::vector<std::shared_ptr<Flat>> &Trash);
     bool Apply(uint32_t K, Outcome &Oc);
     bool Wave(const std::vector<uint32_t> &Idx, bool Final);
@@ -329,9 +331,11 @@ std::shared_ptr<Flat> Decoder::Join(const unsigned char *From, const std::vector
 // A disc image is absorbed whatever it holds. Two files or more make an archive, of pictures or not.
 // Not undone: a layer already DECODED around one that turns out to be media (a gzip of a zstd of a picture): the outer
 // stays decoded, the inner whole.
-bool Decoder::OneMedia(const std::string &Enc, const std::vector<FoundMember> &Ms, std::vector<std::shared_ptr<Flat>> &Trash)
+bool Decoder::OneMedia(const std::string &Enc, size_t Files, const std::vector<FoundMember> &Ms, std::vector<std::shared_ptr<Flat>> &Trash)
 {
-    if (DiscEnc(Enc) || Ms.size() != 1 || !Ms[0].P.Bytes) return false;
+    // (Files: the files its plugin lists, whatever became of them here: a pack of one picture and an empty file, or one
+    // whose second member the disk refused, is no pack of one)
+    if (DiscEnc(Enc) || Files != 1 || Ms.size() != 1 || !Ms[0].P.Bytes) return false;
     return MediaInside(Ms[0].P.Bytes, Ms[0].P.Addr, Ms[0].P.Cid, 1, Trash);
 }
 
@@ -340,9 +344,12 @@ bool Decoder::OneMedia(const std::string &Enc, const std::vector<FoundMember> &M
 bool Decoder::MediaInside(const std::shared_ptr<Flat> &B, const std::string &Addr, const std::string &Cid, unsigned Depth, std::vector<std::shared_ptr<Flat>> &Trash)
 {
     if (!B || !B->N) return false;
-    if (Media(B->P, static_cast<size_t>(std::min<uint64_t>(B->N, 64)), Addr)) return true;
+    if (MediaBytes(B->P, static_cast<size_t>(std::min<uint64_t>(B->N, 64)))) return true;
     if (Depth >= DecodeDepth()) return false;
     const Detection D = Detect(B->P, B->N, Addr, [this](const std::string &Q) { return Find(Q); }, Cid, false);
+    // (its name says media only where nothing opens it: "x.mod" is a tracker module, or a Neverwinter Nights archive
+    // that the ERF plugin reads; one that looks like an archive nobody opens is no picture either)
+    if (D.K == Detection::Plain) return MediaName(Addr);
     if (D.K != Detection::Container || D.Ok.empty()) return false;
     const Candidate &C = D.Ok.front();
     if (MediaEnc(C.Enc)) return true;
@@ -415,7 +422,14 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
                 Hash(Mi);
                 Ms.push_back(std::move(Mi));
             }
-            if (!Probe && OneMedia(C.Enc, Ms, Oc.Trash)) { Oc.K = Verdict::Media; return Oc; }
+            size_t Files = 0;
+            for (const plugins::Member &M : C.Members) Files += M.kind == VG_FILE;
+            if (!Probe && OneMedia(C.Enc, Files, Ms, Oc.Trash))
+            {
+                for (const FoundMember &Mi : Ms) Oc.Trash.push_back(Mi.P.Bytes);   // (a member of several ranges was joined into the arena)
+                Oc.K = Verdict::Media;
+                return Oc;
+            }
             Oc.K = Probe ? Verdict::Probed : Verdict::Opened; Oc.Bytes = B; Oc.Ms = std::move(Ms);
             return Oc;
         }
@@ -431,7 +445,9 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
             Known = Src.KnownDecode(It.Cid, C.Enc, C.Version, Sc, &Dd.Content, &Dd.Record);
             if (Known) { Dd.Enc = C.Enc; Dd.Version = C.Version; Dd.Members = C.Members; Reused.fetch_add(1); }
         }
-        if (!Known && !DecodeProven(C, B->P, It.Size, It.Cid, Scratch, &Dd, &DErr)) { if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + DErr); continue; }
+        // (decoded first; proven below, once it is known to be kept: a picture in a stream is not made a second time
+        // through its codec only to be left whole)
+        if (!Known && !DecodeProven(C, B->P, It.Size, std::string(), Scratch, &Dd, &DErr)) { if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + DErr); continue; }
         // the members: windows into the content, or ranges of the container as it is
         struct MRun { uint64_t At, N, MemberAt; uint32_t Member; };
         std::vector<MRun> Runs;
@@ -472,12 +488,22 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
             Ms.push_back(std::move(Mi));
         }
         if (Bad) { if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + (NoRoom ? std::string("no room on the builder's disk for its members") : C.Enc + " lists a member outside its content")); continue; }
-        if (!Probe && OneMedia(C.Enc, Ms, Oc.Trash))
+        size_t Files = 0;
+        for (const plugins::Member &M : Dd.Members) Files += M.kind == VG_FILE;
+        if (!Probe && OneMedia(C.Enc, Files, Ms, Oc.Trash))
         {   // (one picture or sound and nothing else: whole. What the decode wrote is given back)
             Oc.Trash.push_back(Dd.Content); Oc.Trash.push_back(Dd.Record);
             for (const FoundMember &Mi : Ms) Oc.Trash.push_back(Mi.P.Bytes);
+            if (Known) Reused.fetch_sub(1);                  // (not reused after all)
             Oc.K = Verdict::Media;
             return Oc;
+        }
+        if (!Known && !ProveDecoded(C, Dd, It.Size, It.Cid, &DErr))
+        {   // (the plugin's encoder does not make the container again: left whole, its decode given back)
+            if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + DErr);
+            Oc.Trash.push_back(Dd.Content); Oc.Trash.push_back(Dd.Record);
+            for (const FoundMember &Mi : Ms) Oc.Trash.push_back(Mi.P.Bytes);
+            continue;
         }
         // (25 December) a range member of a container that is closed (a zip's stored member among deflated ones): its
         // bytes lie in the content as they are, between the other members, so it is found there and becomes a member
@@ -569,6 +595,34 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
     return Oc;
 }
 
+// A part found to be one picture, sound, film or font in a costume (Verdict::Media), or a copy of one: it stays a file.
+// A container read in place for this one file alone is the same file in one more costume: closed again, its member no
+// entry, and so on upward. (World of Goo 2's .image: the head's plugin lists the zstd frame, the frame holds the
+// texture.) A disc image is never closed again, nor a container some other container reads a side input from.
+void Decoder::MediaAround(uint32_t K, std::string Enc)
+{
+    uint32_t Top = K;
+    while (P.Parts[Top].What == Part::Member && P.Parts[Top].How == Part::Ranges && !P.Parts[Top].Probe && !P.Parts[Top].Dropped
+           && P.Parts[Top].Up != NoPart && !P.SideUsed.count(P.Parts[Top].Cid))
+    {
+        const uint32_t U = P.Parts[Top].Up;
+        const auto Oi = OpenOf.find(U);
+        if (Oi == OpenOf.end() || P.Opens[Oi->second].Void || DiscEnc(P.Opens[Oi->second].Enc)) break;
+        Plan::Open *Op = &P.Opens[Oi->second];
+        const std::string UpOf = P.Parts[U].Addr + "#" + Op->Enc;
+        const auto Mf = P.MembersOf.find(UpOf);
+        if (Mf == P.MembersOf.end() || Mf->second.size() != 1 || Mf->second[0] != Top) break;
+        P.Parts[Top].Dropped = true;
+        P.ByLower.erase(Lower(P.Parts[Top].Addr));
+        P.MembersOf.erase(Mf);
+        if (Op->Coded) { --R.Decoded; --R.Members; } else --R.Opened;
+        Enc = Op->Enc;
+        Op->Void = true; Op->Bytes.reset();
+        Top = U;
+    }
+    ++R.MediaWhole; Example(R.MediaExamples, P.Parts[Top].Addr + " (" + Enc + ")");
+}
+
 uint32_t Decoder::Push(FoundMember &&M, uint32_t K, const std::string &Of)
 {
     const uint32_t I = P.Add(std::move(M.P), K);
@@ -627,32 +681,9 @@ bool Decoder::Apply(uint32_t K, Outcome &Oc)
         else { ++R.Refused; if (Oc.SideMissing) ++R.SideMissing; Example(R.RefusedExamples, Oc.Why); }
         return true;
     case Verdict::Media:
-    {
-        // (a container read in place for this one file alone is the same file in one more costume: closed again, its
-        // member no entry. World of Goo 2's .image: the head's plugin lists the zstd frame, the frame holds the texture)
-        uint32_t Top = K;
-        std::string Enc = Oc.Enc;
-        while (P.Parts[Top].What == Part::Member && P.Parts[Top].How == Part::Ranges && !P.Parts[Top].Probe && P.Parts[Top].Up != NoPart
-               && !P.SideUsed.count(P.Parts[Top].Cid))
-        {
-            const uint32_t U = P.Parts[Top].Up;
-            const auto Oi = OpenOf.find(U);
-            if (Oi == OpenOf.end() || P.Opens[Oi->second].Void || DiscEnc(P.Opens[Oi->second].Enc)) break;
-            Plan::Open *Op = &P.Opens[Oi->second];
-            const std::string UpOf = P.Parts[U].Addr + "#" + Op->Enc;
-            const auto Mf = P.MembersOf.find(UpOf);
-            if (Mf == P.MembersOf.end() || Mf->second.size() != 1 || Mf->second[0] != Top) break;
-            P.Parts[Top].Dropped = true;
-            P.ByLower.erase(Lower(P.Parts[Top].Addr));
-            P.MembersOf.erase(Mf);
-            if (Op->Coded) { --R.Decoded; --R.Members; } else --R.Opened;
-            Enc = Op->Enc;
-            Op->Void = true; Op->Bytes.reset();
-            Top = U;
-        }
-        ++R.MediaWhole; Example(R.MediaExamples, P.Parts[Top].Addr + " (" + Enc + ")");
+        MediaKeys.emplace(KCid, Oc.Enc);
+        MediaAround(K, Oc.Enc);
         return true;
-    }
     case Verdict::Opened:
         if (!P.Parts[K].Probe && Oc.Bytes) { OpenOf[K] = P.Opens.size(); P.Opens.push_back({ K, Oc.Enc, Oc.Bytes }); }
         for (const auto &[L, C] : Oc.Sides) P.SideUsed.insert(C);
@@ -752,7 +783,12 @@ bool Decoder::Wave(const std::vector<uint32_t> &Idx, bool Final)
         if (!Pr && Base.Holds(It.Cid)) { if (!It.Provider) continue; Pr = true; }   // the base holds it: nothing to do
         if ((It.Size < DecodeMin() && !It.Provider) || It.Depth >= DecodeDepth()) continue;
         std::string Key = It.Cid + (Pr ? "?" : "");
-        if (!Looked.insert(Key).second) { if (const auto C = Copies.find(Key); C != Copies.end()) C->second.push_back(K); continue; }
+        if (!Looked.insert(Key).second)
+        {
+            if (const auto C = Copies.find(Key); C != Copies.end()) C->second.push_back(K);
+            else if (const auto Mk = MediaKeys.find(It.Cid); Mk != MediaKeys.end() && !Pr) MediaAround(K, Mk->second);   // (decided in an earlier wave: the same file in the same costume)
+            continue;
+        }
         Copies[Key];
         Todo.push_back(K); Probe.push_back(Pr); Keys.push_back(std::move(Key));
     }
@@ -772,7 +808,13 @@ bool Decoder::Wave(const std::vector<uint32_t> &Idx, bool Final)
             Waiting.push_back({ Todo[J], Seen });
             for (uint32_t C : Copies[Keys[J]]) Waiting.push_back({ C, Seen });
         }
-        else if (!Apply(Todo[J], Plans[J])) return false;
+        else
+        {
+            const bool WasMedia = Plans[J].K == Verdict::Media;
+            const std::string En = Plans[J].Enc;
+            if (!Apply(Todo[J], Plans[J])) return false;
+            if (WasMedia && !Probe[J]) for (uint32_t C : Copies[Keys[J]]) MediaAround(C, En);
+        }
         Plans[J] = Outcome{};                                // (its members are parts now)
     }
     SetPhase("decoding containers: giving decoded bytes back");
