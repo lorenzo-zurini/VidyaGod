@@ -23,21 +23,23 @@ Flat::~Flat()
 {
     if (Base) ::munmap(Base, BaseLen);
     if (Mapped && P && N) ::munmap(const_cast<unsigned char *>(P), N);
-    if (Fd >= 0) { ::posix_fadvise(Fd, 0, 0, POSIX_FADV_DONTNEED); ::close(Fd); }   // its pages are not kept around
+    if (Fd >= 0) { if (Drop) ::posix_fadvise(Fd, 0, 0, POSIX_FADV_DONTNEED); ::close(Fd); }   // its pages are not kept around
 }
 
-std::unique_ptr<Flat> MapFile(const std::string &Path, std::string *Error)
+std::unique_ptr<Flat> MapFile(const std::string &Path, std::string *Error, bool Once)
 {
     const int Fd = ::open(Path.c_str(), O_RDONLY | O_CLOEXEC);
     if (Fd < 0) { if (Error) *Error = Path + ": " + std::strerror(errno); return nullptr; }
     struct stat St {};
     if (::fstat(Fd, &St) != 0 || !S_ISREG(St.st_mode)) { ::close(Fd); if (Error) *Error = Path + ": not a regular file"; return nullptr; }
     const uint64_t N = static_cast<uint64_t>(St.st_size);
-    if (N == 0) return std::make_unique<Flat>(nullptr, 0, Fd, false);
+    if (N == 0) { auto F = std::make_unique<Flat>(nullptr, 0, Fd, false); F->Drop = Once; return F; }
     void *M = ::mmap(nullptr, N, PROT_READ, MAP_PRIVATE, Fd, 0);
     if (M == MAP_FAILED) { ::close(Fd); if (Error) *Error = Path + ": " + std::strerror(errno); return nullptr; }
-    ::madvise(M, N, MADV_SEQUENTIAL);
-    return std::make_unique<Flat>(static_cast<const unsigned char *>(M), N, Fd, true);
+    if (Once) ::madvise(M, N, MADV_SEQUENTIAL);
+    auto F = std::make_unique<Flat>(static_cast<const unsigned char *>(M), N, Fd, true);
+    F->Drop = Once;
+    return F;
 }
 
 FolderSource::FolderSource(std::string Folder) : Root(std::move(Folder)) {}

@@ -1,10 +1,102 @@
 {
- "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. Exported from conv/tree2.py's tables of 2026-12-18 (RULES 2026-12-16c), the rules the gen 10 migration proved; data, read by src/build/decoders.cpp.",
+ "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. 12-23: every encoding of VidyaGodFS archives-1221 at d23569c (298 encodings, 386 plugin versions), with the round's converter rows and preflight rules (archives_1221/COVERAGE.md sections 5 and 6, ROUND2.md, the group reports); what this shape cannot say is in archives_1221/decoders_NOTES.md. Fields the builder does not read yet: side_rules[*].by_name (NOTES 1). 12-27 (USER: pictures whole, only archives get decoded): media_magic_hex, media_ext and media_encs say what a picture, a sound, a film or a font is; a container whose only file is one of those, through any layers, stays whole (containers.cpp, Media). A media_magic_hex entry is hex from byte 0, '..' for any byte. ZLIBWRAP no longer takes pictures, Flash or music by name.",
  "decode_min": 4096,
  "decode_depth": 8,
  "decoders": [
   {
    "enc": "ZIPSEQ",
+   "mode": "code"
+  },
+  {
+   "enc": "FEAD",
+   "mode": "code"
+  },
+  {
+   "enc": "ADVINST",
+   "mode": "code"
+  },
+  {
+   "enc": "NSIS",
+   "mode": "code"
+  },
+  {
+   "enc": "INNOEXE",
+   "mode": "code"
+  },
+  {
+   "enc": "INNOSETUP",
+   "mode": "code"
+  },
+  {
+   "enc": "INNO",
+   "mode": "code"
+  },
+  {
+   "enc": "ISSETUP",
+   "mode": "code"
+  },
+  {
+   "enc": "PFTW",
+   "mode": "list"
+  },
+  {
+   "enc": "WISE",
+   "mode": "code"
+  },
+  {
+   "enc": "VISE",
+   "mode": "code"
+  },
+  {
+   "enc": "STARKIT",
+   "mode": "code"
+  },
+  {
+   "enc": "GMEXE",
+   "mode": "code"
+  },
+  {
+   "enc": "ISIOUX",
+   "mode": "code"
+  },
+  {
+   "enc": "SOVL",
+   "mode": "code"
+  },
+  {
+   "enc": "ARJ",
+   "mode": "code"
+  },
+  {
+   "enc": "PEOVL",
+   "mode": "list"
+  },
+  {
+   "enc": "PECAB",
+   "mode": "list"
+  },
+  {
+   "enc": "MACRSRC",
+   "mode": "list"
+  },
+  {
+   "enc": "PDBEMBED",
+   "mode": "code"
+  },
+  {
+   "enc": "PEAPPEND",
+   "mode": "list"
+  },
+  {
+   "enc": "IL2CPPRES",
+   "mode": "list"
+  },
+  {
+   "enc": "MTADIFF",
+   "mode": "code"
+  },
+  {
+   "enc": "ROVIOAES",
    "mode": "code"
   },
   {
@@ -28,11 +120,31 @@
    "mode": "code"
   },
   {
-   "enc": "INNOEXE",
-   "mode": "code"
+   "enc": "UNITYCLIP",
+   "mode": "list"
+  },
+  {
+   "enc": "UNITYRESS",
+   "mode": "list"
   },
   {
    "enc": "CDSECTOR",
+   "mode": "code"
+  },
+  {
+   "enc": "QCOW2",
+   "mode": "code"
+  },
+  {
+   "enc": "FATX",
+   "mode": "list"
+  },
+  {
+   "enc": "WIM",
+   "mode": "code"
+  },
+  {
+   "enc": "XAR",
    "mode": "code"
   },
   {
@@ -45,6 +157,10 @@
   },
   {
    "enc": "UEPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "IOSTORE",
    "mode": "code"
   },
   {
@@ -84,11 +200,43 @@
    "mode": "code"
   },
   {
+   "enc": "MK8GHOST",
+   "mode": "code"
+  },
+  {
    "enc": "YAZ0",
    "mode": "code"
   },
   {
+   "enc": "YAY0",
+   "mode": "code"
+  },
+  {
+   "enc": "RE3SLD",
+   "mode": "code"
+  },
+  {
    "enc": "BARS",
+   "mode": "list"
+  },
+  {
+   "enc": "BFSAR",
+   "mode": "list"
+  },
+  {
+   "enc": "BFGRP",
+   "mode": "list"
+  },
+  {
+   "enc": "BFWAR",
+   "mode": "list"
+  },
+  {
+   "enc": "JAUDIOAA",
+   "mode": "list"
+  },
+  {
+   "enc": "JAWAVE",
    "mode": "list"
   },
   {
@@ -140,11 +288,19 @@
    "mode": "code"
   },
   {
+   "enc": "WINHELP",
+   "mode": "code"
+  },
+  {
    "enc": "BIFC",
    "mode": "code"
   },
   {
    "enc": "BIG",
+   "mode": "code"
+  },
+  {
+   "enc": "EATPK",
    "mode": "code"
   },
   {
@@ -164,6 +320,22 @@
    "mode": "code"
   },
   {
+   "enc": "FPDAT",
+   "mode": "code"
+  },
+  {
+   "enc": "FPDATH",
+   "mode": "code"
+  },
+  {
+   "enc": "FPDATRAW",
+   "mode": "list"
+  },
+  {
+   "enc": "FPDATRAWH",
+   "mode": "list"
+  },
+  {
    "enc": "GZIP",
    "mode": "code"
   },
@@ -176,6 +348,14 @@
    "mode": "code"
   },
   {
+   "enc": "LZIP",
+   "mode": "code"
+  },
+  {
+   "enc": "LZ4F",
+   "mode": "code"
+  },
+  {
    "enc": "RFA",
    "mode": "code"
   },
@@ -184,11 +364,35 @@
    "mode": "code"
   },
   {
+   "enc": "FORGEDB",
+   "mode": "list"
+  },
+  {
+   "enc": "ACBAO",
+   "mode": "list"
+  },
+  {
    "enc": "ARXPAK",
    "mode": "code"
   },
   {
+   "enc": "STUFFIT",
+   "mode": "code"
+  },
+  {
+   "enc": "MACBIN",
+   "mode": "list"
+  },
+  {
+   "enc": "BNUPATCH",
+   "mode": "code"
+  },
+  {
    "enc": "MPQ",
+   "mode": "code"
+  },
+  {
+   "enc": "CASC",
    "mode": "code"
   },
   {
@@ -233,6 +437,10 @@
   },
   {
    "enc": "ROMFS",
+   "mode": "code"
+  },
+  {
+   "enc": "DWARFS",
    "mode": "code"
   },
   {
@@ -361,7 +569,7 @@
   },
   {
    "enc": "GCM",
-   "mode": "list"
+   "mode": "code"
   },
   {
    "enc": "NRG",
@@ -416,6 +624,10 @@
    "mode": "list"
   },
   {
+   "enc": "EAABK",
+   "mode": "list"
+  },
+  {
    "enc": "EASCHL",
    "mode": "list"
   },
@@ -458,6 +670,542 @@
   {
    "enc": "DGO",
    "mode": "list"
+  },
+  {
+   "enc": "RETROPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "MP2AGSC",
+   "mode": "list"
+  },
+  {
+   "enc": "MW4VBD",
+   "mode": "code"
+  },
+  {
+   "enc": "LHSAD",
+   "mode": "list"
+  },
+  {
+   "enc": "MUSYXSAMP",
+   "mode": "list"
+  },
+  {
+   "enc": "HPI",
+   "mode": "code"
+  },
+  {
+   "enc": "MOPA",
+   "mode": "code"
+  },
+  {
+   "enc": "DRS",
+   "mode": "list"
+  },
+  {
+   "enc": "FODAT1",
+   "mode": "code"
+  },
+  {
+   "enc": "FODAT2",
+   "mode": "code"
+  },
+  {
+   "enc": "DBPF",
+   "mode": "code"
+  },
+  {
+   "enc": "MOHAWK",
+   "mode": "list"
+  },
+  {
+   "enc": "ELFGFX",
+   "mode": "list"
+  },
+  {
+   "enc": "DESCHOG",
+   "mode": "list"
+  },
+  {
+   "enc": "DSND",
+   "mode": "list"
+  },
+  {
+   "enc": "RAR",
+   "mode": "code"
+  },
+  {
+   "enc": "DUNIA",
+   "mode": "code"
+  },
+  {
+   "enc": "DUNSPK",
+   "mode": "list"
+  },
+  {
+   "enc": "DUNSND",
+   "mode": "list"
+  },
+  {
+   "enc": "DUNILV",
+   "mode": "list"
+  },
+  {
+   "enc": "DUNXBT",
+   "mode": "list"
+  },
+  {
+   "enc": "GTAIMG2",
+   "mode": "list"
+  },
+  {
+   "enc": "GTAIMG1",
+   "mode": "list"
+  },
+  {
+   "enc": "GTAADF",
+   "mode": "code"
+  },
+  {
+   "enc": "SAMPSAA",
+   "mode": "code"
+  },
+  {
+   "enc": "GOWPAK",
+   "mode": "list"
+  },
+  {
+   "enc": "WOLFVGA",
+   "mode": "code"
+  },
+  {
+   "enc": "WOLFAUD",
+   "mode": "list"
+  },
+  {
+   "enc": "WOLFVSWAP",
+   "mode": "list"
+  },
+  {
+   "enc": "XRDB",
+   "mode": "code"
+  },
+  {
+   "enc": "ZFS",
+   "mode": "code"
+  },
+  {
+   "enc": "MW2PACK",
+   "mode": "code"
+  },
+  {
+   "enc": "RE2BIN",
+   "mode": "code"
+  },
+  {
+   "enc": "RE2ADT",
+   "mode": "code"
+  },
+  {
+   "enc": "REPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "ROFS",
+   "mode": "code"
+  },
+  {
+   "enc": "BOF4LZ",
+   "mode": "code"
+  },
+  {
+   "enc": "BOF4SND",
+   "mode": "list"
+  },
+  {
+   "enc": "BOF4BGM",
+   "mode": "list"
+  },
+  {
+   "enc": "BOF4DAT",
+   "mode": "list"
+  },
+  {
+   "enc": "JADEBF",
+   "mode": "list"
+  },
+  {
+   "enc": "JADEBIN",
+   "mode": "code"
+  },
+  {
+   "enc": "JADESND",
+   "mode": "list"
+  },
+  {
+   "enc": "UBIMAP",
+   "mode": "list"
+  },
+  {
+   "enc": "UBILAYERS",
+   "mode": "list"
+  },
+  {
+   "enc": "UBISTREAM",
+   "mode": "list"
+  },
+  {
+   "enc": "UBIHX",
+   "mode": "list"
+  },
+  {
+   "enc": "CPACNT",
+   "mode": "code"
+  },
+  {
+   "enc": "CPAMASK",
+   "mode": "code"
+  },
+  {
+   "enc": "CPABNM",
+   "mode": "list"
+  },
+  {
+   "enc": "RNC",
+   "mode": "code"
+  },
+  {
+   "enc": "SCIVOL",
+   "mode": "code"
+  },
+  {
+   "enc": "SZDD",
+   "mode": "code"
+  },
+  {
+   "enc": "ISBOOT",
+   "mode": "list"
+  },
+  {
+   "enc": "IS3Z",
+   "mode": "code"
+  },
+  {
+   "enc": "IS3EX",
+   "mode": "code"
+  },
+  {
+   "enc": "DCLDIR",
+   "mode": "code"
+  },
+  {
+   "enc": "MAXISPAK",
+   "mode": "code"
+  },
+  {
+   "enc": "DFPACKED",
+   "mode": "code"
+  },
+  {
+   "enc": "EESSA",
+   "mode": "code"
+  },
+  {
+   "enc": "DEAZ",
+   "mode": "code"
+  },
+  {
+   "enc": "JJ2",
+   "mode": "code"
+  },
+  {
+   "enc": "J2SAMP",
+   "mode": "list"
+  },
+  {
+   "enc": "NWN2TRN",
+   "mode": "code"
+  },
+  {
+   "enc": "NWN2TEX",
+   "mode": "list"
+  },
+  {
+   "enc": "NWNBMU",
+   "mode": "list"
+  },
+  {
+   "enc": "IESAV",
+   "mode": "code"
+  },
+  {
+   "enc": "H3LOD",
+   "mode": "code"
+  },
+  {
+   "enc": "HALOTEA",
+   "mode": "code"
+  },
+  {
+   "enc": "WOGBIN",
+   "mode": "code"
+  },
+  {
+   "enc": "RSDK3",
+   "mode": "code"
+  },
+  {
+   "enc": "RSDK4",
+   "mode": "code"
+  },
+  {
+   "enc": "AKLZ",
+   "mode": "code"
+  },
+  {
+   "enc": "ASSETCAR",
+   "mode": "code"
+  },
+  {
+   "enc": "PS3RLZ",
+   "mode": "code"
+  },
+  {
+   "enc": "PS3RCO",
+   "mode": "code"
+  },
+  {
+   "enc": "PS3QRC",
+   "mode": "code"
+  },
+  {
+   "enc": "PSTRP",
+   "mode": "list"
+  },
+  {
+   "enc": "ICODF",
+   "mode": "code"
+  },
+  {
+   "enc": "ICODFIN",
+   "mode": "list"
+  },
+  {
+   "enc": "DK2TEX",
+   "mode": "list"
+  },
+  {
+   "enc": "DK2SDT",
+   "mode": "list"
+  },
+  {
+   "enc": "FR3",
+   "mode": "code"
+  },
+  {
+   "enc": "GMDATA",
+   "mode": "code"
+  },
+  {
+   "enc": "GM8DATA",
+   "mode": "code"
+  },
+  {
+   "enc": "GMSWIN",
+   "mode": "list"
+  },
+  {
+   "enc": "UESOUND",
+   "mode": "list"
+  },
+  {
+   "enc": "SAP",
+   "mode": "list"
+  },
+  {
+   "enc": "BFSND",
+   "mode": "list"
+  },
+  {
+   "enc": "DMCN",
+   "mode": "list"
+  },
+  {
+   "enc": "ZBDSND",
+   "mode": "list"
+  },
+  {
+   "enc": "ZBDTEX",
+   "mode": "list"
+  },
+  {
+   "enc": "ZBDGW",
+   "mode": "list"
+  },
+  {
+   "enc": "ZBDARC",
+   "mode": "list"
+  },
+  {
+   "enc": "WAVSEQ",
+   "mode": "list"
+  },
+  {
+   "enc": "T3CSC",
+   "mode": "list"
+  },
+  {
+   "enc": "SH4ARC",
+   "mode": "list"
+  },
+  {
+   "enc": "SC3BLD",
+   "mode": "list"
+  },
+  {
+   "enc": "CSROF",
+   "mode": "code"
+  },
+  {
+   "enc": "C4SCN",
+   "mode": "code"
+  },
+  {
+   "enc": "AOECPN",
+   "mode": "list"
+  },
+  {
+   "enc": "SAWYER",
+   "mode": "code"
+  },
+  {
+   "enc": "RCTCSS",
+   "mode": "list"
+  },
+  {
+   "enc": "TTDCAT",
+   "mode": "list"
+  },
+  {
+   "enc": "T17DIR",
+   "mode": "list"
+  },
+  {
+   "enc": "C2TWT",
+   "mode": "list"
+  },
+  {
+   "enc": "BLOXXBIN",
+   "mode": "list"
+  },
+  {
+   "enc": "NINJADAT",
+   "mode": "code"
+  },
+  {
+   "enc": "NHPACK",
+   "mode": "list"
+  },
+  {
+   "enc": "MJZ",
+   "mode": "list"
+  },
+  {
+   "enc": "PFPK",
+   "mode": "list"
+  },
+  {
+   "enc": "QTRCC",
+   "mode": "list"
+  },
+  {
+   "enc": "FUZE",
+   "mode": "list"
+  },
+  {
+   "enc": "SDPA",
+   "mode": "list"
+  },
+  {
+   "enc": "COCXBD",
+   "mode": "list"
+  },
+  {
+   "enc": "EBPAK",
+   "mode": "list"
+  },
+  {
+   "enc": "CLPAQ",
+   "mode": "list"
+  },
+  {
+   "enc": "ASAR",
+   "mode": "list"
+  },
+  {
+   "enc": "AR",
+   "mode": "list"
+  },
+  {
+   "enc": "OPCK",
+   "mode": "list"
+  },
+  {
+   "enc": "FLUTF",
+   "mode": "list"
+  },
+  {
+   "enc": "I76GPW",
+   "mode": "list"
+  },
+  {
+   "enc": "RSDOGG",
+   "mode": "list"
+  },
+  {
+   "enc": "P3DPNG",
+   "mode": "list"
+  },
+  {
+   "enc": "SHIMSDB",
+   "mode": "list"
+  },
+  {
+   "enc": "ARXTEA",
+   "mode": "list"
+  },
+  {
+   "enc": "CRICSB",
+   "mode": "list"
+  },
+  {
+   "enc": "AMPVTC",
+   "mode": "list"
+  },
+  {
+   "enc": "RZIP",
+   "mode": "code"
+  },
+  {
+   "enc": "ZLIBWRAP",
+   "mode": "code"
+  },
+  {
+   "enc": "ZIPLOC",
+   "mode": "code"
+  },
+  {
+   "enc": "XZWRAP",
+   "mode": "list"
+  },
+  {
+   "enc": "ZSTWRAP",
+   "mode": "list"
+  },
+  {
+   "enc": "VGDELTA",
+   "mode": "code"
   }
  ],
  "enc_ext": {
@@ -497,6 +1245,160 @@
   "UFOSPK": [
    ".pck",
    ".spk"
+  ],
+  "ISCAB": [
+   ".cab",
+   ".bin"
+  ],
+  "IL2CPPRES": [
+   "resources.dat"
+  ],
+  "ZLIBWRAP": [
+   ".entryfilelist",
+   ".tmd",
+   ".scn",
+   ".scx",
+   ".wwd",
+   ".alex",
+   ".seed",
+   ".ggfz",
+   ".qrc",
+   ".raf",
+   "scripts.bin",
+   "ereg.bin",
+   "empires2.dat",
+   "empires2_x1.dat",
+   "empires2_x1_p1.dat",
+   "empires2_x2_p1.dat",
+   "/dt_name",
+   "/et_name"
+  ],
+  "RE2BIN": [
+   ".bin"
+  ],
+  "RE2ADT": [
+   ".adt",
+   ".bin"
+  ],
+  "MW2PACK": [
+   ".mw2"
+  ],
+  "JADEBIN": [
+   ".bin"
+  ],
+  "JADESND": [
+   ".bin"
+  ],
+  "BOF4DAT": [
+   ".dat"
+  ],
+  "H3VID": [
+   ".vid"
+  ],
+  "H3SND": [
+   ".snd"
+  ],
+  "WOGBIN": [
+   ".bin"
+  ],
+  "HALOTEA": [
+   ".bin",
+   ".enc"
+  ],
+  "EATPK": [
+   ".bin"
+  ],
+  "BLOXXBIN": [
+   ".bin"
+  ],
+  "NINJADAT": [
+   "ninja.dat"
+  ],
+  "MAXISPAK": [
+   "._"
+  ],
+  "AOECPN": [
+   ".cpn",
+   ".cpx"
+  ],
+  "SAWYER": [
+   ".dat",
+   ".sc6",
+   ".sv6",
+   ".td6"
+  ],
+  "C2TWT": [
+   ".twt"
+  ],
+  "GTAADF": [
+   ".adf"
+  ],
+  "TTDCAT": [
+   "sample.cat"
+  ],
+  "ELFGFX": [
+   ".gfx"
+  ],
+  "CPACNT": [
+   ".cnt"
+  ],
+  "CPABNM": [
+   ".bnm"
+  ],
+  "UBIHX": [
+   ".hxc"
+  ],
+  "CPAMASK": [
+   ".sna",
+   ".gpt",
+   ".rtb",
+   ".bls",
+   ".ptx",
+   ".lsy",
+   ".snd",
+   ".rtp",
+   ".rts",
+   ".rtt",
+   "levels0.dat"
+  ],
+  "RE3SLD": [
+   ".sld"
+  ],
+  "ISBOOT": [
+   ".boot",
+   ".ibt"
+  ],
+  "AMPVTC": [
+   ".vtc"
+  ],
+  "MK8GHOST": [
+   ".dat"
+  ],
+  "UBIMAP": [
+   ".sm0",
+   ".lm0"
+  ],
+  "UBILAYERS": [
+   "stream.ss0"
+  ],
+  "FODAT1": [
+   "master.dat",
+   "critter.dat"
+  ],
+  "FODAT2": [
+   ".dat"
+  ],
+  "DCLDIR": [
+   ".z"
+  ],
+  "T3CSC": [
+   ".csc"
+  ],
+  "RSDK3": [
+   ".rsdk"
+  ],
+  "XCOMPCK": [
+   ".pck"
   ]
  },
  "plain_magic_hex": [
@@ -518,7 +1420,30 @@
   "52494646",
   "464f524d",
   "25504446",
-  "000001ba"
+  "000001ba",
+  "534d4b32",
+  "534d4b34",
+  "38425053",
+  "424c5031",
+  "424c5032",
+  "4d444c58",
+  "4647524b",
+  "4a534156",
+  "feedfeed",
+  "4d546864",
+  "54485000",
+  "774f4646",
+  "53434500",
+  "4e504400",
+  "58455832",
+  "4d4f494b",
+  "465753",
+  "626f7969",
+  "42414d43",
+  "4d4f5343",
+  "435753",
+  "5a5753",
+  "ab4b5458"
  ],
  "plain_ext": [
   ".dll",
@@ -541,7 +1466,73 @@
   ".flac",
   ".ttf",
   ".otf",
-  ".rar"
+  ".content",
+  ".smk",
+  ".mpg",
+  ".mpeg",
+  ".m2v",
+  ".mov",
+  ".wmv",
+  ".vp6",
+  ".mve",
+  ".thp",
+  ".h4m",
+  ".roq",
+  ".usm",
+  ".j2v",
+  ".wma",
+  ".xwm",
+  ".at3",
+  ".at9",
+  ".ico",
+  ".cur",
+  ".icns",
+  ".pdf",
+  ".psd",
+  ".tga",
+  ".bmp",
+  ".pcx",
+  ".mid",
+  ".frm",
+  ".pal",
+  ".hsc",
+  ".vtc2",
+  ".jbf",
+  ".dtx",
+  ".ogf",
+  ".omf",
+  ".nlp",
+  ".pfm",
+  ".afm",
+  ".mdw",
+  ".xom",
+  ".gr2",
+  ".txtg",
+  ".bfstm",
+  ".blp",
+  ".acm",
+  ".43",
+  ".pvrz",
+  ".ttz",
+  ".binltl",
+  ".jaz",
+  ".ktx",
+  ".ktx2",
+  ".bti",
+  ".gif",
+  ".jpeg",
+  ".webp",
+  ".tif",
+  ".tiff",
+  ".tim",
+  ".fsh",
+  ".opus",
+  ".m4a",
+  ".aif",
+  ".aiff",
+  ".it",
+  ".xm",
+  ".s3m"
  ],
  "undecoded_magic": [
   {
@@ -807,7 +1798,14 @@
   ".xiso",
   ".xp3",
   ".xpi",
-  ".zip"
+  ".zip",
+  ".dat",
+  ".zbd",
+  ".con",
+  ".win",
+  ".hos",
+  ".hst",
+  "sddata.bin"
  ],
  "unreadable": [
   {
@@ -821,18 +1819,212 @@
   {
    "enc": "CFB",
    "message": "is past the file's end"
+  },
+  {
+   "enc": "RAR",
+   "message": "the headers are encrypted"
+  },
+  {
+   "enc": "RAR",
+   "message": "an encrypted file"
+  },
+  {
+   "enc": "EASCHL",
+   "message": "a lone stream is no bank"
+  },
+  {
+   "enc": "FSB",
+   "message": "an FMOD Studio bank with no SND chunk"
+  },
+  {
+   "enc": "UBISTREAM",
+   "message": "no stream file the map names has sounds that fill this file"
+  },
+  {
+   "enc": "UBILAYERS",
+   "message": "one stream alone (an audio file"
+  },
+  {
+   "enc": "JAWAVE",
+   "message": "no wave group of the side's wave systems fits this archive"
+  },
+  {
+   "enc": "XZ",
+   "message": "its first stream does not read"
+  },
+  {
+   "enc": "XZ",
+   "message": "a block's check differs (damaged)"
+  },
+  {
+   "enc": "LZIP",
+   "message": "a member's trailer does not match its data"
+  },
+  {
+   "enc": "CHD",
+   "message": "the map's header does not read"
+  },
+  {
+   "enc": "CSO",
+   "message": "the index does not fit"
+  },
+  {
+   "enc": "ISCAB",
+   "message": "iscab: file 0's data runs past the container"
   }
+ ],
+ "media_magic_hex": [
+  "4f676753",
+  "89504e470d0a1a0a",
+  "ffd8ff",
+  "47494638",
+  "44445320",
+  "664c6143",
+  "42494b69",
+  "42494b62",
+  "4b4232",
+  "494433",
+  "1a45dfa3",
+  "52494646........57415645",
+  "52494646........41564920",
+  "52494646........57454250",
+  "52494646........58574d41",
+  "464f524d........41494646",
+  "464f524d........41494643",
+  "464f524d........494c424d",
+  "464f524d........38535658",
+  "000001ba",
+  "000001b3",
+  "534d4b32",
+  "534d4b34",
+  "38425053",
+  "424c5031",
+  "424c5032",
+  "4d546864",
+  "54485000",
+  "774f4646",
+  "774f4632",
+  "4f54544f",
+  "ab4b5458203131bb0d0a1a0a",
+  "ab4b5458203230bb0d0a1a0a",
+  "494d504d",
+  "457874656e646564204d6f64756c653a20",
+  "424d........00000000",
+  "........66747970",
+  "50565203",
+  "47424958",
+  "50565254",
+  "13aba15c",
+  "42414d2056",
+  "4d4f532056",
+  "42414d43",
+  "4d4f5343",
+  "53485049",
+  "465753",
+  "435753",
+  "5a5753",
+  "56414770",
+  "626f7969"
+ ],
+ "media_ext": [
+  ".ogg",
+  ".mp3",
+  ".wav",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".dds",
+  ".bik",
+  ".bk2",
+  ".ogv",
+  ".webm",
+  ".mp4",
+  ".avi",
+  ".flac",
+  ".ttf",
+  ".otf",
+  ".smk",
+  ".mpg",
+  ".mpeg",
+  ".m2v",
+  ".mov",
+  ".wmv",
+  ".vp6",
+  ".mve",
+  ".thp",
+  ".h4m",
+  ".roq",
+  ".usm",
+  ".j2v",
+  ".wma",
+  ".xwm",
+  ".at3",
+  ".at9",
+  ".ico",
+  ".cur",
+  ".icns",
+  ".psd",
+  ".tga",
+  ".bmp",
+  ".pcx",
+  ".mid",
+  ".gif",
+  ".ktx",
+  ".ktx2",
+  ".tim",
+  ".it",
+  ".xm",
+  ".s3m",
+  ".mod",
+  ".aif",
+  ".aiff",
+  ".opus",
+  ".m4a",
+  ".aac",
+  ".webp",
+  ".tif",
+  ".tiff",
+  ".pvr",
+  ".astc",
+  ".bfstm",
+  ".blp",
+  ".acm",
+  ".swf",
+  ".bti",
+  ".fsh",
+  ".pvrz",
+  ".ttz",
+  ".binltl",
+  ".jaz",
+  ".bam",
+  ".mos",
+  ".vag",
+  ".xma",
+  ".adx",
+  ".hca"
+ ],
+ "media_encs": [
+  "I76GPW",
+  "NWNBMU",
+  "RE2ADT",
+  "REPAK",
+  "RSDOGG",
+  "UESOUND",
+  "UFOSPK",
+  "UNITYCLIP"
  ],
  "image_encs": [
   "CCD",
   "CDSECTOR",
   "CHD",
   "CSO",
+  "FATX",
   "GCM",
   "ISO9660",
   "NCA",
   "NRG",
   "PFS0",
+  "QCOW2",
   "ROMFS",
   "RVZ",
   "WBFS",
@@ -841,11 +2033,14 @@
  ],
  "side_rules": {
   "ISCAB": {
-   "pattern": "^(.*?)\\d+\\.cab$",
+   "pattern": "^((?:(.*)\\(Disc \\d+(\\)[^#]*)#.*[:/])?(.*?))\\d+\\.cab$",
    "candidates": [
     [
      "\\g<1>1.hdr",
-     "../*/\\g<1>1.hdr"
+     "\\g<1>1.HDR",
+     "../*/\\g<1>1.hdr",
+     "\\g<2>(Disc *\\g<3>#ISO9660:\\g<4>1.hdr",
+     "\\g<2>(Disc *\\g<3>#CDSECTOR:data#ISO9660:\\g<4>1.hdr"
     ]
    ]
   },
@@ -858,7 +2053,7 @@
    ]
   },
   "VFS4A": {
-   "pattern": "\\.vfs\\d+$",
+   "pattern": "\\.(vfs|upk)\\d+$",
    "candidates": [
     [
      "content.vfx",
@@ -910,12 +2105,194 @@
      "/romfs/*#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:pack.zsdic"
     ]
    ]
+  },
+  "INNO": {
+   "pattern": "^(.*)-1\\.bin$",
+   "candidates": [
+    [
+     "\\g<1>.exe"
+    ]
+   ]
+  },
+  "DK2TEX": {
+   "pattern": "^(.*)\\.dat$",
+   "candidates": [
+    [
+     "\\g<1>.dir"
+    ]
+   ]
+  },
+  "FPDAT": {
+   "pattern": "^(.*)\\.dat$",
+   "candidates": [
+    [
+     "\\g<1>.idx"
+    ],
+    [
+     "\\g<1>.str"
+    ]
+   ]
+  },
+  "FPDATH": {
+   "pattern": "^(.*)\\.dat$",
+   "candidates": [
+    [
+     "\\g<1>.idx"
+    ]
+   ]
+  },
+  "FPDATRAW": {
+   "pattern": "^(.*)\\.dat$",
+   "candidates": [
+    [
+     "\\g<1>.idx"
+    ],
+    [
+     "\\g<1>.str"
+    ]
+   ]
+  },
+  "FPDATRAWH": {
+   "pattern": "^(.*)\\.dat$",
+   "candidates": [
+    [
+     "\\g<1>.idx"
+    ]
+   ]
+  },
+  "UBISTREAM": {
+   "pattern": "^(?!stream\\.ss0$).*\\.(l|s)s0$",
+   "candidates": [
+    [
+     "MAPS.\\g<1>M0",
+     "../MAPS.\\g<1>M0",
+     "../*/MAPS.\\g<1>M0"
+    ]
+   ]
+  },
+  "CASC": {
+   "pattern": "^data\\.\\d{3}$",
+   "candidates": [
+    [
+     "../config/*/*/*"
+    ],
+    [
+     "data.000",
+     "data.001"
+    ],
+    [
+     "data.001",
+     "data.000"
+    ]
+   ]
+  },
+  "DUNIA": {
+   "pattern": "^(.*)\\.dat$",
+   "candidates": [
+    [
+     "\\g<1>.fat"
+    ]
+   ],
+   "by_name": true
+  },
+  "GTAIMG1": {
+   "pattern": "^(.*)\\.img$",
+   "candidates": [
+    [
+     "\\g<1>.dir",
+     "\\g<1>.DIR"
+    ]
+   ],
+   "by_name": true
+  },
+  "GOWPAK": {
+   "pattern": "^PART\\d\\.PAK$",
+   "candidates": [
+    [
+     "GODOFWAR.TOC"
+    ]
+   ],
+   "by_name": true
+  },
+  "WOLFVGA": {
+   "pattern": "^VGAGRAPH\\.(\\w+)$",
+   "candidates": [
+    [
+     "VGAHEAD.\\g<1>"
+    ],
+    [
+     "VGADICT.\\g<1>"
+    ]
+   ],
+   "by_name": true
+  },
+  "WOLFAUD": {
+   "pattern": "^AUDIOT\\.(\\w+)$",
+   "candidates": [
+    [
+     "AUDIOHED.\\g<1>"
+    ]
+   ],
+   "by_name": true
+  },
+  "IOSTORE": {
+   "pattern": "^(.*)\\.ucas$",
+   "candidates": [
+    [
+     "\\g<1>.utoc"
+    ]
+   ],
+   "by_name": true
+  },
+  "UNITYRESS": {
+   "pattern": "^(.*)\\.resS$",
+   "candidates": [
+    [
+     "\\g<1>"
+    ]
+   ],
+   "by_name": true
+  },
+  "MUSYXSAMP": {
+   "pattern": "^(.*)\\.samp$",
+   "candidates": [
+    [
+     "\\g<1>.sdir",
+     "\\g<1>.info"
+    ]
+   ],
+   "by_name": true
+  },
+  "JAWAVE": {
+   "pattern": "\\.aw$",
+   "candidates": [
+    [
+     "../PSound.aaf",
+     "pikibank.bx",
+     "../Z2Sound.baa",
+     "../*.baa",
+     "AudioRes/SMR.szs",
+     "../AudioRes/SMR.szs"
+    ]
+   ],
+   "by_name": true
   }
  },
  "side_providers": [
   "(^|/)ZsDic\\.pack\\.zs$"
  ],
  "side_absent_none": [
+  "DK2TEX",
+  "DUNIA",
+  "FPDAT",
+  "FPDATH",
+  "FPDATRAW",
+  "FPDATRAWH",
+  "GTAIMG1",
+  "JAWAVE",
+  "MUSYXSAMP",
+  "UBISTREAM",
+  "UNITYRESS",
   "XCOMPCK"
  ]
 }

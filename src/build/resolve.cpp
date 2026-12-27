@@ -39,7 +39,9 @@ json ValueOfEntry(const StateEntry &E)
 StateRoot ApplyFiles(Table &Store, const StateRoot *Base, const json &Files, std::string *Error)
 {
     std::vector<std::pair<std::string, const json *>> Ed;
-    if (Files.is_object()) for (auto It = Files.begin(); It != Files.end(); ++It) Ed.emplace_back(It.key(), &It.value());
+    // (a key with a '#' is an edit, its value the op: the engine applies it at launch over the file the state holds. It
+    // names no bytes of its own, so the state, and the storage made from it, leave it out)
+    if (Files.is_object()) for (auto It = Files.begin(); It != Files.end(); ++It) if (It.key().find('#') == std::string::npos) Ed.emplace_back(It.key(), &It.value());
     std::sort(Ed.begin(), Ed.end(), [](const auto &A, const auto &B) { return A.first < B.first; });
     StateBuilder Out(Store);
     size_t I = 0;
@@ -55,11 +57,21 @@ StateRoot ApplyFiles(Table &Store, const StateRoot *Base, const json &Files, std
     };
     if (Base)
     {
+        // a null removes the path and, a folder, everything below it the base holds (a file the edits add inside it stays:
+        // the edits are emitted as they come); the folders removed so far, in path order, so a prefix check suffices
+        std::vector<std::string> Gone;
+        for (const auto &[P, V] : Ed) if (V->is_null()) Gone.push_back(P + "/");
+        std::sort(Gone.begin(), Gone.end());
+        auto Below = [&](const std::string &Path) {
+            auto It = std::upper_bound(Gone.begin(), Gone.end(), Path);
+            while (It != Gone.begin()) { --It; if (Path.compare(0, It->size(), *It) == 0) return true; if (Path.compare(0, 1, *It, 0, 1) != 0) break; }
+            return false;
+        };
         StateReader R(Store, *Base);
         R.ForEach([&](const StateEntry &E) {
             Flush(&E.Path);
             if (I < Ed.size() && Ed[I].first == E.Path) { Emit(E.Path, *Ed[I].second); ++I; }   // replaced, or removed by null
-            else Out.Add(E);
+            else if (!Below(E.Path)) Out.Add(E);
             return Ok;
         });
     }

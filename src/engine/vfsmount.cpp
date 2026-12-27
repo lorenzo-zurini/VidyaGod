@@ -1,3 +1,4 @@
+#include "delta3.h"
 #include "cidcache.h"
 #include "vfsmount.h"
 #include "binarypatch.h"   // PlanReadTime: patches the mount serves
@@ -506,6 +507,32 @@ bool VfsMount::MountVFS(struct ContainerParams &ContainerParams)
                "makes them (the first are logged above): the package is incomplete on this machine (`catalog validate` names them)");
         return false;
     }
+
+    //Gen 10 (decision 29): a node mounted from its tree's map reads every tree its map names; one missing is refused here,
+    //whole, not found as a game's missing files far from here
+    delta3::Reader GateReader;                                //(one for every layer: it opens a folder's deltas once)
+    if (const auto *Ls = ReadArray(Spec, "layers"))
+        for (const auto &L : *Ls)
+        {
+            std::string Why;
+            //(SPEC_DELTA3) a node's own files read from its delta: the delta, and every delta and file its entries name
+            if (ReadStr(L, "type") == "cids" && !ReadStr(L, "delta").empty())
+            {
+                if (!ReadStr(L, "error").empty()) { LogErr("VfsMount::MountVFS", "a listing of " + ReadStr(L, "node") + " did not read: " + ReadStr(L, "error")); return false; }
+                if (!delta3::Complete(GateReader, ReadStr(L, "delta"), ReadStr(L, "deltaNode"), Why))
+                {
+                    LogErr("VfsMount::MountVFS", "the files of " + ReadStr(L, "delta") + " do not read here: " + Why);
+                    return false;
+                }
+                continue;
+            }
+            if (ReadStr(L, "type") != "map") continue;
+            if (!delta3::Complete(GateReader, ReadStr(L, "source"), ReadStr(L, "cid"), Why))
+            {
+                LogErr("VfsMount::MountVFS", "the files of " + ReadStr(L, "source") + " do not read here: " + Why);
+                return false;
+            }
+        }
 
     //Zip layers are served zero-copy, which requires STORE (uncompressed). Block any compressed
     //archive up front with a re-zip dialog (GUI) / log (headless), before mounting.

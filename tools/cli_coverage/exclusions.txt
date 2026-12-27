@@ -241,3 +241,12 @@ UsableMemory                              # the memory a process may use (the cg
 
 # ---- the builder (spec 29) ----
 Build::Key::operator<        # the store's key order: every store command sorts and looks up by it
+delta3::EncodePieces        # writes the piece list of a delta over a file: no command writes such a delta yet (the builder side of file bases is not built; tests write them)
+delta3::List                # a version's listing in one call (flatten, then its files, folders and links): the tests' way in; commands flatten and list in two steps to time each
+delta3::Reader::openListed  # a file of such a listing read through its version's map: the tests' way in
+cidstore::Store::has       # whether the old trial format's store makes a CID: no command asks since read-bench reads through the run-time map (the store itself goes with the migration)
+
+# ---- the ARJ and RAR plugins' own coders (VidyaGodFS/src/plugins/arjlz.h, rar20.h, rar5lz.h): their internals ----
+arjlz_*                      # ARJ's LZ, inside the ARJ plugin: reached by `cids code`/`cids plugins` and `build10 repack` through that plugin
+r20_*                        # RAR 2's coder, inside the RAR plugin: reached the same way
+r5lz_*                       # RAR 5's LZ, inside the RAR plugin: reached the same way

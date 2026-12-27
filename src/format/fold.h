@@ -5,6 +5,7 @@
 
 #include <map>
 #include <optional>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -91,6 +92,12 @@ using Vars = std::map<std::string, std::string>;
 
 //Grafts: the parts applied onto the end, in order (ApplyGrafts). Selection: what a WHEN naming a node CID reads as
 //selected (default: Grafts) — parts are judged on the user's selection, so parts that exclude each other cannot loop.
+//GEN 10 (decision 29): whether a tree maps this node whole, its chain holding nothing but files, and the roots of its
+//files (Tree: the tree file beside the node's; Cid: the node's). Set by the application (delta3.h reads trees); unset,
+//a node is always composed through its chain.
+using MapProbeFn = std::function<bool(const std::string &Tree, const std::string &Cid, std::vector<std::string> &Roots)>;
+MapProbeFn &MapProbe();
+
 Plan Resolve(const Library &Lib, const std::string &Root, const Vars &Instance = {}, const Vars &Builtins = {},
              const std::vector<std::string> &Grafts = {}, const std::vector<std::string> *Selection = nullptr);
 

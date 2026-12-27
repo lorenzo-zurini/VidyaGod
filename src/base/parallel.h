@@ -1,6 +1,7 @@
 #ifndef PARALLEL_H
 #define PARALLEL_H
 
+#include "vgthreads.h"
 #include "commonutils.h"   // LogBuffer — what the items log comes out in item order, on the calling thread
 
 #include <algorithm>
@@ -26,7 +27,7 @@ namespace Parallel
 
 inline unsigned Threads(std::size_t N)
 {
-    const unsigned Hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned Hw = std::max(1u, vgthreads::Limit());
     return static_cast<unsigned>(std::min<std::size_t>({ N, std::size_t(Hw), std::size_t(16) }));
 }
 

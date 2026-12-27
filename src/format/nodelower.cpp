@@ -49,6 +49,7 @@ const char *VfsType(const std::string &T)
     if (T == "VIEW")  return "VFSViewLayer";
     if (T == "TREE")  return "VFSTreeLayer";
     if (T == "CIDS")  return "VFSCidsLayer";   // gen 10: files by CID, made from the library's storage (node10.h)
+    if (T == "MAP")   return "VFSMapLayer";    // gen 10: a node's whole files, read from its own tree (delta3.h)
     return nullptr;
 }
 
@@ -170,13 +171,13 @@ std::string CheckLayer(const ordered_json &L)
 {
     if (!L.is_object()) return "is not an object";
     const std::string T = Fold::TypeOf(L);
-    if (T.empty()) return "needs exactly one type key (ZIP FILE DELTA CODED VIEW TREE CIDS DIR NODE EDIT REG VARS ENV DLL EXEC KEEP INTO)";
+    if (T.empty()) return "needs exactly one type key (ZIP FILE DELTA CODED VIEW TREE CIDS MAP DIR NODE EDIT REG VARS ENV DLL EXEC KEEP INTO)";
     static const std::map<std::string, std::set<std::string>> Allowed = {
         {"ZIP",   {"SOURCE", "SIZE", "TARGET"}}, {"FILE",  {"SOURCE", "SIZE", "TARGET"}},
         {"DELTA", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"DIR",   {"TARGET"}},
         {"CODED", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "NAME", "SIDES", "DECODED"}},
         {"VIEW",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "SIDES"}},
-        {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"CIDS", {"TARGET", "SUB", "PART"}},
+        {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"CIDS", {"TARGET", "SUB", "PART"}}, {"MAP", {"TARGET", "PART"}},
         {"NODE",  {"TAKE", "TARGET", "LEAVE"}}, {"EDIT", {"TARGET"}}, {"REG", {"ARCH", "KEY"}},
         {"VARS", {}}, {"ENV", {}}, {"DLL", {}}, {"EXEC", {}}, {"KEEP", {}}, {"INTO", {"TAKE", "RECOMMENDED"}},
     };
@@ -285,6 +286,8 @@ std::string CheckLayer(const ordered_json &L)
     //the WHEN subtree it lists ("" its own FILES)
     if (T == "CIDS" && (!L.contains("SUB") || !L["SUB"].is_number_integer() || !L.contains("PART") || !L["PART"].is_number_integer()))
         return "CIDS names its list by SUB and PART (numbers)";
+    if (T == "MAP" && (!L.contains("PART") || !L["PART"].is_number_integer()))
+        return "MAP names its root by PART (a number)";
     if (VfsType(T))
     {
         if (!P.is_string() || P.get<std::string>().empty()) return T + " needs a file name";
@@ -692,7 +695,7 @@ std::string CheckNode(const nlohmann::ordered_json &J, const std::string &NodeId
         return Tag + ": SECTION must be a non-empty path";
     if (!J.contains("LAYERS") || !J["LAYERS"].is_array()) return Tag + ": LAYERS must be a list";
     if (!J.contains("GEN10"))                                              // CIDS: gen 10's, written only by its reader
-        for (const auto &L : J["LAYERS"]) if (L.is_object() && L.contains("CIDS")) return Tag + ": a CIDS layer is gen 10's (a node file never holds one)";
+        for (const auto &L : J["LAYERS"]) if (L.is_object() && (L.contains("CIDS") || L.contains("MAP"))) return Tag + ": a CIDS or MAP layer is gen 10's (a node file never holds one)";
     for (size_t I = 0; I < J["LAYERS"].size(); ++I)
     {
         const std::string Why = CheckLayer(J["LAYERS"][I]);
@@ -725,6 +728,7 @@ nlohmann::ordered_json LowerNode(const nlohmann::ordered_json &J, const std::str
                                     L.value("DESCRIPTION", ordered_json()), Str(L.value("NAME", ordered_json())), ordered_json(),
                                     L.contains("DECODED") && L["DECODED"].is_boolean() && L["DECODED"].get<bool>()));
             if (T == "CIDS") Ops.back()["CIDS"] = { {"SUB", L.value("SUB", -1)}, {"PART", L.value("PART", 0)}, {"NODE", NodeId} };
+            if (T == "MAP") Ops.back()["MAP"] = { {"PART", L.value("PART", 0)}, {"NODE", NodeId} };
         }
         else if (T == "EDIT")
             for (const auto &O : L["EDIT"]) Ops.push_back(EditOp(O, FilesPath(L)));
@@ -1082,6 +1086,7 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
         ordered_json L = ContentOp(I.Kind, Sh[J].Path, I.Target, I.Source, I.Size, Sh[J].Mounts ? *Sh[J].Mounts : ordered_json(),
                                    I.BaseSources, I.Description, I.Name, I.Sides, I.Decoded);
         if (I.Kind == "CIDS") { L["CIDS"] = I.Files; L["CIDS"]["NODE"] = I.From; L["CIDS"]["FOLDERS"] = P.Dirs; }   // gen 10: which of the node file's lists; where storage is
+        if (I.Kind == "MAP") { L["MAP"] = I.Files; L["MAP"]["NODE"] = I.From; }   // gen 10: which root of the node's map
         //A re-provided copy (05 §5.4): the places later layers of its composition rewrite stay with the layers below it.
         //Guest paths, like a submount's destination (substituted with it).
         //And what a LEAVE leaves out of it (gen 10's TAKE false): those places too show what is below.

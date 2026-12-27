@@ -37,6 +37,7 @@ public:
     std::string Name() const override { return Label; }
     bool List(std::vector<SourceEntry> *Out, std::string *Error) override;
     std::unique_ptr<Flat> Bytes(const SourceEntry &E, std::string *Error) override;
+    void WriteInto(Arena *A) override { Ar = A; }
     nlohmann::ordered_json Facts() const override { return F; }
     // How the entry's bytes are made (VidyaGodFS's recipe, 32 hex digits), "" when it cannot say.
     std::string Recipe(const SourceEntry &E) override;
@@ -49,6 +50,7 @@ private:
     std::unique_ptr<VfsState> S;
     nlohmann::ordered_json F;
     std::string Scratch, Label;
+    Arena *Ar = nullptr;                                     // the version's arena, when its build gave one
     std::vector<std::string> Skipped;
     std::map<std::string, std::string> Where;                // address -> its view path (as List found it)
     mutable std::mutex WhereMu;

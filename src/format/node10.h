@@ -3,6 +3,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -50,12 +51,19 @@ std::vector<std::string> Roots(const nlohmann::ordered_json &J, int Sub);
 //The files one CIDS layer lists ({"SUB": Sub, "PART": Part}: by number, never by a %variable% or condition, which a
 //launch substitutes): by their path under the folder as the mount serves it, {path: [size, CID, mode?] | {} |
 //{"LINK": target}}. False (Err) when the node has no such list.
-bool Listing(const nlohmann::ordered_json &J, int Sub, int Part, nlohmann::ordered_json &Out, std::string &Err);
+bool Listing(const nlohmann::ordered_json &J, int Sub, int Part, nlohmann::ordered_json &Out, std::string &Err, const std::map<std::string, uint64_t> *Numbers = nullptr);
 
 //A gen 10 path component's escapes undone into gen 9's spelling: %23 -> #, %3A -> :, %25 -> %% (a literal percent
 //sign, as gen 9 writes it); a %name% or %name:format% variable stays. False when it holds %2F (a '/' inside a name,
 //which no file system holds) or a bad escape.
 bool Unescape(const std::string &In, std::string &Out);
+//A FILES address as a listing serves it: its root (the folders up to the last one holding a variable, "" none) and its
+//path below the root as a file system shows it (escapes undone, "%%" a single '%'). False: a bad escape.
+bool ServedPath(const std::string &Address, std::string &Root, std::string &Rel);
+//SPEC_DELTA3: the address of a file a node lists (its key; "%WHEN<i>%/<key>" under the node's i-th WHEN branch, from 1),
+//and every listed file's number in the node's delta: its rank among those addresses, in byte order.
+std::string FileAddress(int Sub, const std::string &Key);
+std::map<std::string, uint64_t> EntryNumbers(const nlohmann::ordered_json &J);
 
 } // namespace Node10
 

@@ -69,7 +69,7 @@ struct Detection
 Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path, const SideFinder &Find = {},
                  const std::string &SelfCid = std::string(), bool Force = false);
 
-// A container decoded: its content and record (flat, in scratch files), its members, and the proof.
+// A container decoded: its content and record (flat, in the version's arena), its members, and the proof.
 struct Decoded
 {
     std::string Enc;
@@ -82,8 +82,23 @@ struct Decoded
 // container again from content + record, and those bytes must hash to Cid. False (*Error: the plugin's refusal, or
 // what the rebuild made instead) leaves the container whole. Cid empty: decoded without the proof, to read what is inside
 // (each file found is checked by its own CID by whoever keeps it), never to store the container by.
-bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, const std::string &Cid, const std::string &Scratch,
+// A container made again by its plugin's encoder from its content, its record and its side inputs (Args, in a closing's
+// order), into the arena. Null: this build has no such plugin, or it does not make Size bytes.
+std::shared_ptr<Flat> CloseAgain(const std::string &Enc, uint32_t Version, const std::vector<std::shared_ptr<Flat>> &Args,
+                                 uint64_t Size, Arena &Scratch);
+
+bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, const std::string &Cid, Arena &Scratch,
                   Decoded *Out, std::string *Error);
+
+// Whether a file is a picture, a sound, a film or a font: by its first bytes (H, N of them; decoders.json
+// media_magic_hex) or by its name (media_ext). Such a file is itself whatever wraps it: a container that holds one of
+// them and no other file is no archive, and stays whole (USER 12-18 and 12-27: only archives get decoded).
+bool Media(const unsigned char *H, size_t N, const std::string &Path);
+// Whether an encoding is, by what it is, one picture or one sound in a costume (decoders.json media_encs: a picture
+// codec, a head around a sound file): its files are recognised and left whole, without being decoded.
+bool MediaEnc(const std::string &Enc);
+// Whether an encoding is a disc image's (decoders.json image_encs): a disc is absorbed whatever it holds.
+bool DiscEnc(const std::string &Enc);
 
 // The rules' thresholds.
 uint64_t DecodeMin();

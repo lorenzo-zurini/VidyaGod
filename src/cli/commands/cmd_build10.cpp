@@ -2,6 +2,7 @@
 // A commit is one node and the unit that makes the CIDs it names that nothing made yet; the content store keeps what
 // is known (which unit makes a CID, every piece's digest) on the SSD.
 
+#include "vgthreads.h"
 #include "command.h"
 #include "cmdutil.h"
 #include "apppaths.h"
@@ -13,6 +14,10 @@
 #include "viewsource.h"
 #include "decoders.h"
 #include "parallel.h"
+#include <thread>
+#include <deque>
+#include <condition_variable>
+#include <future>
 #include "storedsource.h"
 #include "cidcache.h"
 #include "commonutils.h"
@@ -20,6 +25,11 @@
 #include "resolve.h"
 #include "state.h"
 #include "cidstore.h"
+#include "delta3.h"
+#include "treelayer.h"
+#include "d3proof.h"
+#include "anchor.h"
+#include "plan.h"
 #include "hasher.h"
 #include "sha256x8.h"
 #include "store.h"
@@ -29,6 +39,9 @@
 
 #include <chrono>
 #include <unistd.h>
+#include <fcntl.h>
+#include <csignal>
+#include <execinfo.h>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -39,6 +52,83 @@
 #include <unordered_set>
 #include <sstream>
 #include <vector>
+
+// The builder's heap on the SSD (src/cli/ssdheap.cpp, part of the program only: absent in the tests, which keep the C
+// library's heap). VG_NO_SSDHEAP=1 leaves it off.
+extern "C" bool vg_ssdheap_enable(const char *Dir, char *Why, size_t WhyLen) __attribute__((weak));
+extern "C" uint64_t vg_ssdheap_bytes(void) __attribute__((weak));
+extern "C" uint64_t vg_ssdheap_memory(void) __attribute__((weak));
+extern "C" uint64_t vg_ssdheap_kept(void) __attribute__((weak));
+namespace
+{
+// A fault in a mapping (a full disk under a sparse file written through its mapping, a mapped file cut short under a
+// reader) ended a build with a bare signal and nothing in its log: Bloodborne, eight hours in, 25 December. The fault
+// now says where: the address, the mapping of /proc/self/maps that holds it (so which file), the free space left, and
+// the stack. Then the signal's own action, so the exit is the same.
+void FaultReport(int Sig, siginfo_t *Info, void *)
+{
+    char B[512];
+    const unsigned long long A = reinterpret_cast<unsigned long long>(Info ? Info->si_addr : nullptr);
+    int N = std::snprintf(B, sizeof B, "\nfault: signal %d code %d at address %llx\n", Sig, Info ? Info->si_code : 0, A);
+    if (N > 0) (void)!::write(2, B, static_cast<size_t>(N));
+    const int Fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (Fd >= 0)
+    {
+        static char Buf[1 << 16];
+        char Line[1024]; size_t L = 0;
+        for (;;)
+        {
+            const ssize_t R = ::read(Fd, Buf, sizeof Buf);
+            if (R <= 0) break;
+            for (ssize_t I = 0; I < R; ++I)
+            {
+                if (Buf[I] != '\n') { if (L + 1 < sizeof Line) Line[L++] = Buf[I]; continue; }
+                Line[L] = 0;
+                unsigned long long Lo = 0, Hi = 0;
+                if (std::sscanf(Line, "%llx-%llx", &Lo, &Hi) == 2 && A >= Lo && A < Hi)
+                {
+                    (void)!::write(2, "fault: in the mapping ", 22); (void)!::write(2, Line, L); (void)!::write(2, "\n", 1);
+                    N = std::snprintf(B, sizeof B, "fault: %llu MiB into it\n", (A - Lo) >> 20);
+                    if (N > 0) (void)!::write(2, B, static_cast<size_t>(N));
+                }
+                L = 0;
+            }
+        }
+        ::close(Fd);
+    }
+    void *Stack[64];
+    const int Depth = ::backtrace(Stack, 64);
+    ::backtrace_symbols_fd(Stack, Depth, 2);
+    struct sigaction Def {};
+    Def.sa_handler = SIG_DFL;
+    ::sigaction(Sig, &Def, nullptr);
+    ::raise(Sig);
+}
+void ReportFaults()
+{
+    static bool Once = false;
+    if (Once) return;
+    Once = true;
+    void *Warm[2]; (void)::backtrace(Warm, 2);               // (loads what backtrace needs now, not inside the handler)
+    static char Alt[1 << 16];
+    stack_t Ss {}; Ss.ss_sp = Alt; Ss.ss_size = sizeof Alt;
+    ::sigaltstack(&Ss, nullptr);                              // (the first thread's; another thread's fault uses its own stack)
+    struct sigaction Act {};
+    Act.sa_sigaction = FaultReport;
+    Act.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    for (int S : { SIGBUS, SIGSEGV }) ::sigaction(S, &Act, nullptr);
+}
+// What a proof's reader keeps parsed: much when the heap is on the builder's disk (kept there, a record is written
+// once; let go and parsed again, it is written again and again), a gibibyte when the heap is memory.
+uint64_t ProofTables() { return vg_ssdheap_enable && !std::getenv("VG_NO_SSDHEAP") ? 32ull << 30 : 1ull << 30; }
+void HeapOnTheSsd(const std::string &Dir)
+{
+    ReportFaults();
+    if (!vg_ssdheap_enable || std::getenv("VG_NO_SSDHEAP")) return;
+    char Why[512] = "";
+    if (!vg_ssdheap_enable(Dir.c_str(), Why, sizeof Why)) std::fprintf(stderr, "the heap stays in memory: %s\n", Why);
+}
+}
 
 namespace fs = std::filesystem;
 using json = nlohmann::ordered_json;
@@ -89,54 +179,74 @@ VG_COMMANDS
         }, {} });
 
     Command::Register({
-        "build10 read-bench", "how fast a version's files read from the storage, against the same bytes read plain",
-        "Every file a node names (its TAKE chain resolved), made from the folder's storage as a launch would (recipes chosen, "
-        "pieces composed) and read whole, then the same bytes read again from memory: the storage's throughput, the time "
-        "to set up the reads and to first byte. Nothing is written. DECISION 27: a version deep in a chain must read at full speed.",
-        { AsPath(Pos("node", "a node file of the package")) },
+        "build10 read-bench", "how fast a version is flattened from its records and its files read through the map",
+        "What a launch does before the app starts (decision 39): the records down the node's chain folded into one map in "
+        "memory, then every file of the version read whole through it. Reports the time to flatten (by stage), the map's "
+        "size, the time to first byte and to read everything, and the memory held. Nothing is written.",
+        { AsPath(Pos("node", "a node file of the package")),
+          Flag("check", "hold every byte against the same file read by the walk down the records (slow on a deep chain)") },
         { "build10 read-bench ~/stage/VidyaGod/[320]\\ Minecraft/mc_15w32a.json" },
-        { "Build::NodeState" }, Command::Needs::Config, false,
+        { "delta3::IsDelta", "delta3::Reader::flatten", "delta3::Reader::flatList", "delta3::Reader::openFlat", "delta3::Reader::flatKeep", "delta3::Reader::flatSize",
+          "delta3::Reader::openByRecord", "delta3::Reader::lastReadError", "delta3::Reader::newsOf", "delta3::Reader::fileFor", "delta3::Reader::readByRecord" }, Command::Needs::Config, false,
         [](Command::Context &, const json &A) {
             const fs::path Node = Command::Str(A, "node");
             std::string Err;
-            auto Store = Build::Table::Open(StoreDir(), &Err);
-            if (!Store) throw std::runtime_error(Err);
-            Build::StateRoot Root{};
-            if (!Build::NodeState(*Store, Node.string(), &Root, &Err)) throw std::runtime_error(Err);
-            std::set<std::string> Need;
-            uint64_t Files = 0;
-            Build::StateReader(*Store, Root).ForEach([&](const Build::StateEntry &E) { if (E.K == Build::StateEntry::File && E.Size) { Need.insert(E.Cid); ++Files; } return true; });
+            std::string Stem = Node.stem().string();
+            while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
+            const fs::path Tree = Node.parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz");
+            const std::string NodeCid = Cid::OfFile(Node.string());
+            if (!delta3::IsDelta(Tree.string())) throw Command::BadArgs(Tree.string() + ": the node has no version 3 delta beside it");
+            // DECISION 39: the version flattened in memory from its records, as a launch does before the app starts; then
+            // every file read through the map
+            delta3::Reader Rd;
+            delta3::Reader::FlatStats Fs;
             const double T0 = Now();
-            std::set<std::string> Missing;
-            const nlohmann::json Rs = CidCache::Recipes({ Node.parent_path() }, Need, (AppPaths::DataRoot() / "CACHE" / "cids").string(), Missing);
-            std::map<std::string, cidstore::Recipe> M;
-            for (auto It = Rs.begin(); It != Rs.end(); ++It) { cidstore::Recipe X; std::string E; if (cidstore::ParseRecipe(It.value(), X, E)) M[It.key()] = std::move(X); }
-            cidstore::Store St(std::move(M));
+            const auto Fm = Rd.flatten(Tree.string(), Err, NodeCid, &Fs);
+            if (!Fm) throw std::runtime_error(Err);
             const double T1 = Now();
-            uint64_t Bytes = 0, Parts = 0, Deepest = 0;
+            std::vector<delta3::Listed> Es;
+            if (!Rd.flatList(Fm, Es, Err)) throw std::runtime_error(Err);
+            uint64_t KPaths = 0, KFrag = 0, KBytes = 0;
+            {   // (only the version's own files kept: what a launch holds)
+                std::vector<std::string> Keep;
+                for (const delta3::Listed &E : Es) if (E.kind == 0) Keep.push_back(E.path);
+                Rd.flatKeep(Fm, Keep);
+                Rd.flatSize(Fm, KPaths, KFrag, KBytes);
+            }
+            const double T2 = Now();
+            auto Peak = [] { long Rss = 0; std::ifstream St("/proc/self/status"); for (std::string L2; std::getline(St, L2);) if (L2.rfind("VmHWM:", 0) == 0) Rss = std::atol(L2.c_str() + 6) / 1024; return Rss; };
+            const long RssFlat = Peak();
+            const bool Check = Command::Bool(A, "check", false);
+            uint64_t Bytes = 0, Files = 0, Same = 0;
             double First = -1;
-            std::vector<char> Buf(1u << 20);
-            for (const std::string &C : Need)
+            std::vector<char> Buf(1u << 20), B2(1u << 20);
+            for (const delta3::Listed &E : Es)
             {
-                if (Missing.count(C)) continue;
-                auto B = St.get(C, Err);
-                if (!B) throw std::runtime_error(C + ": " + Err);
-                std::string PErr;
-                const uint64_t P = St.PartsOf(C, PErr);
-                Parts += P; Deepest = std::max(Deepest, P);
+                if (E.kind != 0) continue;
+                ++Files;
+                auto B = Rd.openFlat(Fm, E.path, Err);
+                if (!B) throw std::runtime_error(E.path + ": " + Err);
+                if (B->size() != E.size) throw std::runtime_error(E.path + ": the map makes " + std::to_string(B->size()) + " bytes, its listing says " + std::to_string(E.size));
+                std::shared_ptr<ByteSource> Other;
+                if (Check) { Other = Rd.openByRecord(Tree.string(), E.path, Err, NodeCid); if (!Other) throw std::runtime_error(E.path + ": " + Err); }
+                bool Eq = true;
                 for (uint64_t At = 0; At < B->size();)
                 {
                     const size_t N = static_cast<size_t>(std::min<uint64_t>(Buf.size(), B->size() - At));
-                    if (!B->preadAll(Buf.data(), N, At)) throw std::runtime_error(C + ": does not read");
-                    if (First < 0) First = Now() - T1;
+                    if (!B->preadAll(Buf.data(), N, At)) throw std::runtime_error(E.path + ": does not read through the map");
+                    if (Check && (!Other->preadAll(B2.data(), N, At) || std::memcmp(Buf.data(), B2.data(), N) != 0)) Eq = false;
+                    if (First < 0) First = Now() - T2;
                     At += N; Bytes += N;
                 }
+                Same += Eq;
             }
-            const double T2 = Now();
-            return json{ {"files", Files}, {"distinct", Need.size()}, {"missing", Missing.size()}, {"bytes", Bytes},
-                         {"setup_seconds", T1 - T0}, {"first_byte_seconds", First}, {"read_seconds", T2 - T1},
-                         {"mb_per_second", (T2 > T1) ? Bytes / 1048576.0 / (T2 - T1) : 0.0},
-                         {"composed_parts", Parts}, {"most_parts_in_a_file", Deepest} };
+            const double T3 = Now();
+            return json{ {"files", Files}, {"entries", Es.size()}, {"bytes", Bytes}, {"flatten_seconds", T1 - T0}, {"list_seconds", T2 - T1}, {"read_seconds", T3 - T2}, {"first_byte_seconds", First},
+                         {"mb_per_second", T3 > T2 ? Bytes / 1048576.0 / (T3 - T2) : 0.0},
+                         {"records", Fs.records}, {"record_bytes", Fs.recordBytes}, {"record_text_bytes", Fs.textBytes}, {"record_entries", Fs.entries}, {"record_pieces", Fs.pieces},
+                         {"map_paths", Fs.paths}, {"map_fragments", Fs.fragments}, {"kept_paths", KPaths}, {"kept_fragments", KFrag}, {"kept_bytes", KBytes},
+                         {"stages", { {"chain", Fs.chainS}, {"decompress", Fs.unzS}, {"index", Fs.indexS}, {"fold", Fs.foldS}, {"commit", Fs.commitS} }},
+                         {"checked_against_the_walk", Check}, {"files_same", Check ? json(Same) : json()}, {"peak_memory_after_flatten_mb", RssFlat}, {"peak_memory_mb", Peak()} };
         }, {} });
 
     Command::Register({
@@ -230,28 +340,6 @@ VG_COMMANDS
         }, {} });
 
     Command::Register({
-        "build10 patch-probe", "how big and how slow a seekable patch of one file over another is, at a frame size",
-        "Runs the unit writer's seekable zpatch on two files (each frame compressed over the stretch of the base its chunks "
-        "are found in) and reports the patch's size and the seconds it took; nothing is written. For measuring frame sizes "
-        "and stretches on real files.",
-        { AsPath(Pos("target", "the new file")), AsPath(Pos("base", "the file it is patched over")),
-          Opt("frame", "frame size in KiB (default 8192)", Type::Int), Opt("level", "zstd level (default 19)", Type::Int),
-          Opt("threads", "threads (default 16)", Type::Int) },
-        { "build10 patch-probe new.bin old.bin --frame 2048" },
-        { "Build::PatchProbe" }, Command::Needs::Config, false,
-        [](Command::Context &, const json &A) {
-            std::string E1, E2;
-            auto T = Build::MapFile(Command::Str(A, "target"), &E1), B = Build::MapFile(Command::Str(A, "base"), &E2);
-            if (!T || !B) throw std::runtime_error(!T ? E1 : E2);
-            const double T0 = Now();
-            uint64_t Bytes = 0;
-            std::string Err;
-            if (!Build::PatchProbe(T->P, T->N, B->P, B->N, A.value("level", 19), static_cast<unsigned>(A.value("threads", 16)),
-                                   static_cast<size_t>(A.value("frame", 8192)) << 10, &Bytes, &Err)) throw std::runtime_error(Err.empty() ? "the patch did not compress" : Err);
-            return json{ {"target_bytes", T->N}, {"base_bytes", B->N}, {"patch_bytes", Bytes}, {"seconds", Now() - T0} };
-        }, {} });
-
-    Command::Register({
         "build10 bench", "how fast this machine hashes: scalar SHA-256, eight AVX2 lanes, the stream hasher, CRC-32",
         "Hashes --mib MiB of generated bytes in memory four ways, one thread each: scalar SHA-256 (what Cid::OfContent "
         "used), the eight-lane kernel the builder uses (and whether this CPU runs it), the stream hasher (bytes fed in odd "
@@ -308,7 +396,15 @@ VG_COMMANDS
         { "Build::CommitFolder", "Build::EncName", "Build::UnitWriter::AddNew", "Build::UnitWriter::Finish", "Build::UnitWriter::Lines",
           "Build::UnitWriter::MemberBytes", "Build::Table::Open", "Build::Table::Put", "Build::Table::Get", "Build::Table::Flush",
           "Build::KeyOfCid", "Build::KeyOf", "Build::StateBuilder::Add", "Build::StateBuilder::Finish", "Build::StateId",
-          "Build::FilesDiff", "Build::ApplyFiles", "Build::EntryOfValue", "Build::UnitWriter::AddBest", "Build::Bases::Prepare", "Build::Bases::Flat",
+          "Build::FilesDiff", "Build::ApplyFiles", "Build::EntryOfValue",
+          // (the commit's steps, plan.h, and what they write with)
+          "Build::OpenBase", "Build::PackageKey", "Build::BaseOf::Holds", "Build::BaseOf::FlatP", "Build::BaseOf::FlatN", "Build::DecodeContainers",
+          "Build::Resolve", "Build::Plan::Add", "Build::Plan::SetPieces", "Build::StoreNew", "Build::MakeNode", "Build::WriteRecord",
+          "Build::KnownByRecipe", "Build::Forget", "Build::Arena::Take", "Build::Arena::Open", "Build::Arena::Writer::Write", "Build::Arena::Writer::Finish",
+          "Build::Arena::Where", "Build::Arena::Used", "Build::Arena::Keep", "Build::PlainScratch", "Build::WriteLayout", "Build::ReadLayout", "Build::BaseOf::Spans",
+          "Build::Source::WriteInto", "Build::BootId", "Build::AnchorId", "Build::Arena::Release", "Build::Arena::KeepOnly", "Build::Arena::OnDisk", "Build::CloseAgain", "Build::OpenFlat", "Build::CutRings", "Build::Media", "Build::MediaEnc", "Build::DiscEnc", "Build::SetPhase", "Build::PhaseNow", "Build::PhaseOwner::PhaseOwner", "Build::PhaseOwner::~PhaseOwner", "Build::Gather::Append", "Build::Gather::Finish", "Build::Gather::Size",
+          "Build::Anchor::Node", "Build::Anchor::Under", "Build::Anchor::Find", "Build::Anchor::FindCid", "Build::Anchor::Lower", "Build::Anchor::Laid", "Build::Anchor::LaidBefore", "Build::AnchorWriter::Add", "Build::AnchorWriter::Finish", "Build::StoreAnchor",
+          "Build::WriteDelta", "delta3::RecordHead", "delta3::AppendEntry",
           "Build::Commit", "Build::FolderSource::List", "Build::FolderSource::Bytes", "Build::FolderSource::Name", "Build::MapFile",
           "Build::HashBytes", "Build::Source::List", "Build::Source::Bytes", "Build::Source::Facts", "Build::Source::Name" }, Command::Needs::Config, false,
         [](Command::Context &, const json &A) {
@@ -395,6 +491,222 @@ VG_COMMANDS
             return Out;
         }, {} });
 
+    // ---- SPEC_DELTA3: a delta looked at, read and proven from the command line (its text members printed as they are)
+    Command::Register({
+        "build10 delta show", "a version 3 delta as text: its record, and with --map the version it makes, flattened",
+        "A delta (<name>.vgtz beside its node) makes one node from one base and its own new bytes (SPEC_DELTA3). Its RECORD "
+        "is printed as it is written: one line an entry, its bytes as pieces of `new`, of the base (/path) and of this "
+        "node's own anchor (./path), or a container closed from its content and record by whatever provides the capability "
+        "named; a folder, a link, an entry that is gone. --map: the version flattened as a launch flattens it (the records "
+        "down its chain folded into one map): every file, folder and link, and for each file where its bytes finally are.",
+        { AsPath(Pos("delta", "a .vgtz file")), Flag("map", "the flattened version too"),
+          Opt("limit", "at most this many map entries (default 200)", Type::Int) },
+        { "build10 delta show './pkg/Game 1.1.vgtz'", "build10 delta show './pkg/Game 1.1.vgtz' --map --limit 20" },
+        { "delta3::IsDelta", "delta3::HasMap", "delta3::Reader::record", "delta3::RecordText", "delta3::ParseRecord", "delta3::ParseHead", "delta3::Reader::head",
+          "delta3::Reader::flatParts", "delta3::Roots", "delta3::ServedPath" }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const std::string D = Command::Str(A, "delta");
+            if (!delta3::IsDelta(D)) throw Command::BadArgs(D + " is not a version 3 delta");
+            const uint64_t Limit = static_cast<uint64_t>(std::max<long long>(1, A.contains("limit") ? Command::Int(A, "limit", 200) : 200));
+            delta3::Reader Rd;
+            std::string Err;
+            const auto Rec = Rd.record(D, Err);
+            if (!Rec) throw std::runtime_error(Err);
+            json Out = { {"delta", D}, {"node", Rec->node}, {"base", Rec->base == 'n' ? json{ {"node", Rec->baseCid} }
+                                                             : Rec->base == 'f' ? json{ {"file", Rec->baseCid}, {"size", Rec->baseSize} } : json()},
+                         {"plain", Rec->plain}, {"roots", Rec->roots}, {"entries", Rec->entries.size()}, {"record", delta3::RecordText(*Rec)} };
+            if (Command::Bool(A, "map", false))
+            {
+                const auto Fm = Rd.flatten(D, Err, Rec->node);
+                if (!Fm) throw std::runtime_error(Err);
+                std::vector<delta3::Listed> Ls;
+                if (!Rd.flatList(Fm, Ls, Err)) throw std::runtime_error(Err);
+                json M = json::array();
+                for (size_t I = 0; I < Ls.size() && I < Limit; ++I)
+                {
+                    std::string Root, Rel;
+                    delta3::ServedPath(Ls[I].path, Root, Rel);
+                    json X = { {"path", Ls[I].path}, {"root", Root}, {"served", Rel} };
+                    if (Ls[I].kind == 1) X["folder"] = true;
+                    else if (Ls[I].kind == 2) X["link"] = Ls[I].target;
+                    else
+                    {
+                        X["size"] = Ls[I].size;
+                        std::vector<delta3::Reader::FlatPartInfo> Ps;
+                        Rd.flatParts(Fm, Ls[I].path, Ps);
+                        json Pj = json::array();
+                        for (const auto &P : Ps)
+                            Pj.push_back(P.kind == 'z' ? json{ {"zeros", P.len} } : P.kind == 'n' ? json{ {"new_bytes_of", fs::path(P.delta).filename().string()}, {"from", P.off}, {"to", P.off + P.len} }
+                                         : P.kind == 'f' ? json{ {"file", P.cid}, {"from", P.off}, {"to", P.off + P.len} } : json{ {"closed_by", P.cid} });
+                        X["parts"] = std::move(Pj);
+                    }
+                    M.push_back(std::move(X));
+                }
+                Out["files"] = Ls.size();
+                Out["map"] = std::move(M);
+            }
+            return Out;
+        }, {} });
+
+    Command::Register({
+        "build10 delta cat", "one entry of a version 3 delta written out: through the map of its records, or by the walk",
+        "The bytes of one anchor path of the delta's node (a file, or a part of a container: 'pak.zip#ZIP:a.png'), made by "
+        "the reader from the package folder: the version flattened from its records, as a launch reads it. --walk: by "
+        "the walk down the records instead (only the bytes read followed, nothing flattened). Its content CID is given, "
+        "to compare with the node's.",
+        { AsPath(Pos("delta", "a .vgtz file")), Opt("path", "an anchor path of its node", Type::String, true), Flag("walk", "by the walk down the records, not through the map"),
+          AsPath(Opt("out", "the file to write", Type::String, true)) },
+        { "build10 delta cat './pkg/Game 1.1.vgtz' --path data/big.bin --out /tmp/big.bin", "build10 delta cat './pkg/Game 1.1.vgtz' --path data/big.bin --walk --out /tmp/big.bin" },
+        { "delta3::Reader::openByRecord", "delta3::Reader::flatten", "delta3::Reader::openFlat", "plugins::Provider" }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const std::string D = Command::Str(A, "delta");
+            delta3::Reader Rd;
+            std::string Err;
+            std::shared_ptr<ByteSource> S;
+            std::shared_ptr<delta3::Reader::Flat> Fm;
+            size_t Parts = 0;
+            if (Command::Bool(A, "walk", false)) S = Rd.openByRecord(D, Command::Str(A, "path"), Err);
+            else
+            {
+                Fm = Rd.flatten(D, Err);
+                if (Fm) { S = Rd.openFlat(Fm, Command::Str(A, "path"), Err); std::vector<delta3::Reader::FlatPartInfo> Ps; if (Rd.flatParts(Fm, Command::Str(A, "path"), Ps)) Parts = Ps.size(); }
+            }
+            if (!S) throw std::runtime_error(Err);
+            std::ofstream O(Command::Str(A, "out"), std::ios::binary | std::ios::trunc);
+            std::vector<char> Buf(1u << 20);
+            uint64_t At = 0;
+            const std::string C = Cid::OfContent([&](char *B, size_t N) -> size_t {
+                const size_t K = static_cast<size_t>(std::min<uint64_t>(N, S->size() - At));
+                if (!K || !S->preadAll(B, K, At)) return 0;
+                O.write(B, static_cast<std::streamsize>(K));
+                At += K; return K; });
+            if (At != S->size() || !O) throw std::runtime_error(Command::Str(A, "out") + ": not all of it could be read and written");
+            return json{ {"bytes", At}, {"cid", C}, {"stored_pieces", Parts}, {"out", Command::Str(A, "out")} };
+        }, {} });
+
+    Command::Register({
+        "build10 delta prove", "a node proven from its package folder alone: every file made by the reader and hashed against its CID",
+        "The proof of SPEC_DELTA3, section 7, the one a repack runs for every node. The node's delta is beside it. Through its "
+        "map and located lines (what a launch reads): every file of the node's whole state. Through the records alone: every "
+        "file it lists and every part its record makes, each over its base's entries (found right when the base's own node is "
+        "proven: give the package folder to prove every node, parents first; --deep walks one node's whole chain). And its "
+        "record is its own node's, over a node it TAKEs. Nothing of the builder's is asked.",
+        { AsPath(Pos("node", "a gen 10 node file, or a package folder: every node of it, parents first")),
+          Flag("deep", "also make every listed file down its whole chain of records, to new bytes (an audit: slower the deeper the chain)"),
+          Opt("threads", "at most this many threads (default: the machine's)", Type::Int) },
+        { "build10 delta prove './pkg/Game 1.1.json'", "build10 delta prove ./pkg", "build10 delta prove ./pkg --deep --threads 8" },
+        { "Build::D3::Prover::Node", "delta3::Readable", "delta3::Complete", "Node10::FileAddress", "delta3::Reader::storageOf", "Build::Prepare", "Build::NewHashMemo", "delta3::Reader::baseFile", "delta3::Reader::pieces" }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const fs::path N = Command::Str(A, "node");
+            Build::D3::Prover P;
+            P.KeepTables = ProofTables();
+            P.Deep = Command::Bool(A, "deep", false);
+            if (A.contains("threads") && A.value("threads", 0) > 0) vgthreads::SetLimit(static_cast<unsigned>(A.value("threads", 0)));   // (a proof beside a build takes its share)
+            { std::error_code Hc; HeapOnTheSsd(fs::is_directory(N, Hc) ? N.string() : N.parent_path().empty() ? std::string(".") : N.parent_path().string()); }
+            Build::D3::Prover::Result R;
+            std::string Err, Why;
+            std::error_code Ec;
+            if (fs::is_directory(N, Ec))
+            {   // a package folder: every node of it, each after the node it takes (a chain is proven parent first, so
+                // what one prover keeps serves the next node), with the memory the process holds
+                struct Nd { std::string File, Parent; std::vector<size_t> Kids; };
+                std::vector<Nd> Ns;
+                std::map<std::string, size_t> ByCid;
+                std::vector<fs::path> Files;
+                for (const auto &E : fs::directory_iterator(N, Ec)) if (E.path().extension() == ".json") Files.push_back(E.path());
+                std::sort(Files.begin(), Files.end());
+                for (const fs::path &F : Files)
+                {
+                    std::ifstream In(F, std::ios::binary);
+                    const json J = json::parse(In, nullptr, false);
+                    if (!J.is_object()) continue;
+                    Nd X; X.File = F.string();
+                    if (J.contains("TAKE") && J["TAKE"].is_object()) for (auto It = J["TAKE"].begin(); It != J["TAKE"].end(); ++It) if (It.value().is_boolean() && It.value().get<bool>() && X.Parent.empty()) X.Parent = It.key();
+                    ByCid[Cid::OfFile(F.string())] = Ns.size();
+                    Ns.push_back(std::move(X));
+                }
+                std::vector<size_t> Stack, Order;
+                for (size_t I = Ns.size(); I-- > 0;)
+                    if (const auto It = ByCid.find(Ns[I].Parent); It != ByCid.end()) Ns[It->second].Kids.push_back(I);
+                    else Stack.push_back(I);
+                while (!Stack.empty())
+                {
+                    const size_t I = Stack.back(); Stack.pop_back();
+                    Order.push_back(I);
+                    for (const size_t K : Ns[I].Kids) Stack.push_back(K);
+                }
+                const auto T0 = std::chrono::steady_clock::now();
+                uint64_t Done = 0, Files2 = 0, Bytes = 0, ByRecord = 0;
+                long Peak = 0;
+                double Said = 0, Before = 0;
+                json Bad = json::array();
+                for (const size_t I : Order)
+                {
+                    Build::D3::Prover::Result R2;
+                    std::string E2;
+                    if (P.Node(Ns[I].File, &R2, E2)) { ++Done; Files2 += R2.Files; Bytes += R2.Bytes; ByRecord += R2.ByRecord; }
+                    else Bad.push_back({ {"node", Ns[I].File}, {"error", E2} });
+                    long Rss = 0;
+                    { std::ifstream St("/proc/self/statm"); long Vm = 0; St >> Vm >> Rss; }
+                    Rss = Rss * (::sysconf(_SC_PAGESIZE) / 1024) / 1024;
+                    Peak = std::max(Peak, Rss);
+                    // (said after every node that took a while, and every 25th: a package of twenty nodes, hours each, said nothing)
+                    const double Now2 = std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
+                    if ((Done + Bad.size()) % 25 == 0 || Now2 - Said >= 60)
+                    {
+                        std::fprintf(stderr, "prove %zu/%zu: %s in %.0f s; %.0f s in all, memory %ld MB\n", static_cast<size_t>(Done + Bad.size()), Order.size(),
+                                     fs::path(Ns[I].File).stem().string().c_str(), Now2 - Before, Now2, Rss);
+                        Said = Now2;
+                    }
+                    Before = Now2;
+                }
+                return json{ {"proven", Bad.empty() && Done == Ns.size()}, {"nodes", Ns.size()}, {"nodes_proven", Done}, {"not_proven", Bad}, {"files", Files2}, {"checked_through_records", ByRecord},
+                             {"bytes", Bytes}, {"seconds", std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count()}, {"peak_memory_mb", Peak} };
+            }
+            const bool Ok = P.Node(N.string(), &R, Err);
+            std::string Stem = N.stem().string();
+            while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
+            const bool Reads = delta3::Readable((N.parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz")).string(), std::string(), Why);
+            return json{ {"proven", Ok}, {"error", Ok ? json() : json(Err)}, {"files", R.Files}, {"checked_through_map", R.Checked}, {"checked_through_records", R.ByRecord}, {"parts_checked", R.Parts},
+                         {"bytes", R.Bytes}, {"its_sources_are_here", Reads}, {"missing", Reads ? json() : json(Why)} };
+        }, {} });
+
+    Command::Register({
+        "build10 delta anchor", "a node's anchor index, as the builder keeps it for the node's children: every entry, and where the flat anchor has it",
+        "What a child's build starts from (SPEC_DELTA3, section 9b): every addressable entry of the node (files, containers, "
+        "their contents, the bytes between members, records, members), with its CID, its size, and whether it is laid in the "
+        "flat anchor the matcher reads (and where). Kept in the content store; it can be made again from the package's deltas.",
+        { AsPath(Pos("node", "a gen 10 node file")), Opt("limit", "at most this many entries (default 50)", Type::Int), Flag("text", "the whole index as its text") },
+        { "build10 delta anchor './pkg/Game 1.1.json'", "build10 delta anchor './pkg/Game 1.1.json' --limit 5" },
+        { "Build::FetchAnchor", "Build::Anchor::Open", "Build::AnchorText", "Build::Anchor::Count", "Build::Anchor::At", "Build::Anchor::FlatSize", "Build::Anchor::LaidCount" }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            std::string Err;
+            auto T = Build::Table::Open(StoreDir(), &Err);
+            if (!T) throw std::runtime_error(Err);
+            const std::string C = Cid::OfFile(Command::Str(A, "node"));
+            if (C.empty()) throw std::runtime_error("the content store has no anchor index of " + Command::Str(A, "node"));
+            // (the store's copy, written out to be mapped, and removed when read)
+            const std::string Tmp = (fs::temp_directory_path() / ("vg-anchor-" + std::to_string(::getpid()) + ".idx")).string();
+            struct Gone { const std::string &P; ~Gone() { std::error_code Ec; fs::remove(P, Ec); } } Gone_{ Tmp };
+            // (kept under the node's CID and its delta's own mark: the anchor of the delta beside this node file)
+            const std::string Id = Build::AnchorId(C, Command::Str(A, "node"));
+            if (Id.empty()) throw std::runtime_error(Command::Str(A, "node") + ": its delta is not beside it");
+            if (!Build::FetchAnchor(*T, Id, Tmp, &Err)) throw std::runtime_error(Err);
+            const auto X = Build::Anchor::Open(Tmp, &Err);
+            if (!X) throw std::runtime_error(Err);
+            json Es = json::array();
+            const size_t Limit = static_cast<size_t>(std::max<long long>(1, A.contains("limit") ? Command::Int(A, "limit", 50) : 50));
+            for (size_t I = 0; I < X->Count() && Es.size() < Limit; ++I)
+            {
+                const Build::Anchor::Entry E = X->At(I);
+                Es.push_back({ {"address", std::string(E.Addr)}, {"cid", std::string(E.Cid)}, {"size", E.Size}, {"laid", E.Laid}, {"flat_at", E.Laid ? json(E.FlatAt) : json()} });
+            }
+            std::error_code Ec;
+            json Out = { {"node", std::string(X->Node())}, {"entries", X->Count()}, {"laid", X->LaidCount()}, {"flat_anchor_bytes", X->FlatSize()}, {"index_bytes", fs::file_size(Tmp, Ec)}, {"first", std::move(Es)} };
+            if (Command::Bool(A, "text", false)) Out["text"] = Build::AnchorText(*X);
+            return Out;
+        }, {} });
+
     Command::Register({
         "build10 state", "a node's resolved state: its files after TAKE and FILES, read from the content store",
         "A node's state is a Prolly tree in the content store, resolved once and kept under the node's CID (spec 29, "
@@ -463,9 +775,9 @@ VG_COMMANDS
           AsPath(Opt("flat-cache", "a flat cache other than the app's (<data root>/CACHE/flat)")) },
         { "build10 view-commit 'Quake - 2021-09-02 (Depot 2311, Manifest 947628010037664027)' --package ~/gen10/Quake --label 'Quake 2021-09-02'" },
         { "Build::ViewSource::Open", "Build::ViewSource::List", "Build::ViewSource::Bytes", "Build::ViewSource::Recipe", "Build::ViewSource::Facts",
-          "Build::ViewSource::Name", "Build::ViewSource::Unread", "Build::AddressOfViewPath", "Build::Source::Recipe",
-          "Build::Detect", "Build::DecodeProven", "Build::SideCandidates", "Build::SideProvider", "Build::DecodeMin", "Build::DecodeDepth", "Build::UnitWriter::AddEnc", "Build::UnitWriter::AddOpen",
-          "Build::UnitWriter::AddCoded", "Build::UnitWriter::AddPieces", "Build::UnitWriter::AddRange", "Build::UnitWriter::AddFlat", "Build::UnitWriter::LineTexts", "Node10::FieldOrder", "vgtree::IsSeekZPatch", "vgtree::SeekZPatchSource", "Build::UnitWriter::Makes" }, Command::Needs::Config, false,
+          "Build::ViewSource::Name", "Build::ViewSource::Unread", "Build::ViewSource::WriteInto", "Build::AddressOfViewPath", "Build::Source::Recipe",
+          "Build::Detect", "Build::DecodeProven", "Build::SideCandidates", "Build::SideProvider", "Build::DecodeMin", "Build::DecodeDepth", 
+          "Node10::FieldOrder", "vgtree::IsSeekZPatch", "vgtree::SeekZPatchSource", "vgdelta::MatchSegments", "vgdelta::IndexMax" }, Command::Needs::Config, false,
         [](Command::Context &C, const json &A) {
             const double T0 = Now();
             const auto I = Index(C);
@@ -499,9 +811,9 @@ VG_COMMANDS
                          {"files", R.Files}, {"bytes", R.Bytes}, {"known_by_recipe", R.KnownByRecipe}, {"new_files", R.NewFiles},
                          {"new_bytes", R.NewBytes}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"listed", R.Listed},
                          {"unread_ops", json(V->Unread())}, {"plan_facts", Facts}, {"resolve_seconds", TResolve}, {"seconds", S},
-                         {"decoded", R.Decoded}, {"opened", R.Opened}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing}, {"probed", R.Probed}, {"undecoded", R.Undecoded},
-                         {"refused_examples", R.RefusedExamples}, {"undecoded_examples", R.UndecodedExamples},
-                         {"phases", { {"list", R.ListS}, {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"write", R.WriteS} }},
+                         {"decoded", R.Decoded}, {"opened", R.Opened}, {"rejoined", R.Rejoined}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing}, {"probed", R.Probed}, {"undecoded", R.Undecoded},
+                         {"refused_examples", R.RefusedExamples}, {"undecoded_examples", R.UndecodedExamples}, {"media_whole", R.MediaWhole}, {"media_examples", R.MediaExamples},
+                         {"phases", { {"list", R.ListS}, {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"node", R.NodeS}, {"translate", R.TranslateS}, {"write", R.WriteS} }},
                          {"mb_per_s", S > 0 ? R.Bytes / S / 1e6 : 0.0} };
         }, {} });
 
@@ -520,13 +832,19 @@ VG_COMMANDS
           AsPath(Opt("flat-cache", "a flat cache other than the app's (<data root>/CACHE/flat)")),
           AsPath(Opt("from", "another folder whose storage may make the files the package's own does not (its original files; several between ':', as in PATH)")),
           Flag("resume", "go on where a run into the same --into stopped: a node already written there as it is is done"),
+          Opt("ahead", "how many versions after the one being committed are opened and hashed ahead, on other threads (0: none; default: half the cores, at most 8). What is written does not depend on it", Type::Int),
           Opt("nodes", "only the first N nodes in build order (a sample: the same nodes a whole run builds first)", Type::Int),
           AsPath(Opt("parents", "a file of lines <node> TAB <parent node> (labels): each node's parent, where its nodes do not TAKE it (a package's real version history)")),
           Flag("diff-nodes", "write each node that lists its files whole as a diff from its parent (TAKE it, list only what changed), every other node pointed at the new nodes' CIDs; proven before written"),
-          Flag("no-proof", "skip the engine's check of the new folder") },
+          Flag("no-proof", "skip the check of the new folder"),
+          Flag("no-reuse", "decode every container again, even one the old storage holds decoded by the same plugin version"), },
         { "build10 repack ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/repack/[777]\\ Quake" },
         { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
-          "Build::StoredSource::Cids", "Build::StoredSource::Name" }, Command::Needs::Config, false,
+          "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "delta3::Compress", "delta3::Seekable",
+          "Node10::ServedPath",
+          "Build::Source::BytesOfCid", "Build::Source::KnownDecode", "Build::StoredSource::BytesOfCid", "Build::StoredSource::KnownDecode", "Build::StoredSource::WriteInto",
+          "CidCache::Lookup::Open", "CidCache::Lookup::Of", "CidCache::RecipeInputs", "cidstore::Store::coded",
+          "delta3::Reader::letGo", "delta3::Reader::keepTables", "vgthreads::Limit", "vgthreads::SetLimit", "vgthreads::Slot", "vgthreads::Borrow", "vgthreads::Busy", "vgthreads::Helped", "vgthreads::Lent", "vgthreads::Return", "vgthreads::WideReads", "vgtree::SetFrameKeep", "vgtree::SetStandAloneFrameKeep" }, Command::Needs::Config, false,
         [](Command::Context &, const json &A) {
             const double T0 = Now();
             const fs::path Old = Command::Str(A, "package"), Into = Command::Str(A, "into");
@@ -554,35 +872,44 @@ VG_COMMANDS
                 *J = json::parse(*Bytes, nullptr, false);
                 return !J->is_discarded() && Node10::Is(*J);
             };
-            for (const fs::path &P : Files)
-            {
-                const std::string F = P.filename().string();
-                if (F.empty() || !fs::is_regular_file(P, Ec) || F.rfind(".vgbuild-", 0) == 0) continue;
-                if (P.extension() != ".json") { OldBytes += fs::file_size(P, Ec); continue; }
-                std::string Bytes;
-                json J;
-                if (!ReadNode(F, &Bytes, &J)) continue;
-                N X; X.File = F; X.Stem = P.stem().string();
-                size_t At = 0;
-                X.Cid = Cid::OfContent([&](char *B, size_t K) { const size_t Y = std::min(K, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, Y); At += Y; return Y; });
-                Ns.push_back(std::move(X));
+            {   // (read, parsed and hashed on every core: a thousand nodes of a few hundred KB each)
+                std::vector<fs::path> Js;
+                for (const fs::path &P : Files)
+                {
+                    const std::string F = P.filename().string();
+                    std::error_code E2;
+                    if (F.empty() || !fs::is_regular_file(P, E2) || F.rfind(".vgbuild-", 0) == 0) continue;
+                    if (P.extension() != ".json") { OldBytes += fs::file_size(P, E2); continue; }
+                    Js.push_back(P);
+                }
+                std::vector<N> Got(Js.size());
+                Parallel::Run<Parallel::NoState>(Js.size(), Parallel::Threads(Js.size()), [&](Parallel::NoState &, size_t I) {
+                    const std::string F = Js[I].filename().string();
+                    std::string Bytes;
+                    json J;
+                    if (!ReadNode(F, &Bytes, &J)) return;
+                    N &X = Got[I]; X.File = F; X.Stem = Js[I].stem().string();
+                    size_t At = 0;
+                    X.Cid = Cid::OfContent([&](char *B, size_t K) { const size_t Y = std::min(K, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, Y); At += Y; return Y; });
+                });
+                for (N &X : Got) if (!X.File.empty()) Ns.push_back(std::move(X));
             }
             if (Ns.empty()) throw Command::BadArgs(Old.string() + ": no gen 10 node");
             // what each node takes of the others (any key naming one of them, its WHEN subtrees' TAKEs too)
             std::map<std::string, size_t> ByCid;
             for (size_t I = 0; I < Ns.size(); ++I) ByCid[Ns[I].Cid] = I;
-            for (N &X : Ns)
-            {
+            Parallel::Run<Parallel::NoState>(Ns.size(), Parallel::Threads(Ns.size()), [&](Parallel::NoState &, size_t Ni) {
+                N &X = Ns[Ni];
                 std::string Bytes;
                 json J;
-                if (!ReadNode(X.File, &Bytes, &J)) continue;
+                if (!ReadNode(X.File, &Bytes, &J)) return;
                 std::function<void(const json &)> Walk = [&](const json &V) {
                     if (V.is_array()) { for (const auto &E : V) Walk(E); return; }
                     if (!V.is_object()) return;
                     for (auto It = V.begin(); It != V.end(); ++It) { if (ByCid.count(It.key()) && It.key() != X.Cid) X.Takes.insert(It.key()); Walk(It.value()); }
                 };
                 Walk(J);
-            }
+            });
             // each node's parent (decision 22: its bases, and with --diff-nodes what it is a diff from): --parents, else the
             // one package node it TAKEs
             std::map<std::string, std::string> ParentOf;
@@ -623,8 +950,8 @@ VG_COMMANDS
             O.Threads = static_cast<unsigned>(A.value("threads", 0));
             fs::create_directories(O.FlatCache, Ec);
             json Rows = json::array();
-            uint64_t Bytes = 0, Units = 0, Decoded = 0, Opened = 0, Members = 0, Refused = 0, SideMissing = 0, Undecoded = 0, Patched = 0;
-            std::vector<std::string> RefusedEx, UndecodedEx;
+            uint64_t Bytes = 0, Units = 0, Decoded = 0, Opened = 0, Members = 0, Refused = 0, SideMissing = 0, Undecoded = 0, Patched = 0, MediaWhole = 0;
+            std::vector<std::string> RefusedEx, UndecodedEx, MediaEx;
             // the proof, node by node, right after each is made: the engine's cache over the new folder alone makes and
             // hashes every file the node names (what nothing there makes, or makes wrong, is missing). Nothing is
             // gathered across nodes: a repack's memory is one node's, whatever the package's size.
@@ -633,7 +960,12 @@ VG_COMMANDS
             double ProofS = 0;
             std::vector<std::string> NotMade;
             std::string ProofErr;
-            auto ProveNode = [&](const json &J) {
+            // the proof (SPEC_DELTA3, section 7; d3proof.h): each node proven from the new folder alone, by the reader. Every
+            // file of its whole state made through its map and located lines, as a launch reads it, and every file it lists
+            // made through the records alone, each hashed against the CID its node lists. The builder is asked nothing.
+            Build::D3::Prover Prover3;
+            Prover3.KeepTables = ProofTables();
+            auto ProveNode = [&](const json &J, const std::string &NodeFile) {
                 std::set<std::string> Need;
                 std::function<void(const json &)> Walk = [&](const json &V) {
                     if (V.is_array()) { for (const auto &E : V) Walk(E); return; }
@@ -647,22 +979,122 @@ VG_COMMANDS
                 };
                 Walk(J);
                 Named += Need.size();
-                if (!Prove || Need.empty()) { Proven += Prove ? Need.size() : 0; return; }
+                if (!Prove) return;
                 const double T2 = Now();
-                std::set<std::string> Missing;
-                CidCache::Recipes({ Into }, Need, O.CacheDir, Missing, false);
-                Proven += Need.size() - Missing.size();
-                for (const std::string &C : Missing) if (NotMade.size() < 10) NotMade.push_back(C);
+                Build::D3::Prover::Result Pr;
+                std::string PErr;
+                if (Prover3.Node(NodeFile, &Pr, PErr)) Proven += Need.size();
+                else { if (ProofErr.empty()) ProofErr = NodeFile + ": " + PErr; if (NotMade.size() < 10) NotMade.push_back(NodeFile); }
                 ProofS += Now() - T2;
             };
             size_t Resumed = 0;
+            uint64_t ReusedAll = 0;
+            uint64_t RejoinedAll = 0;
+            if (A.contains("threads") && A.value("threads", 0) > 0) vgthreads::SetLimit(static_cast<unsigned>(A.value("threads", 0)));   // (every pool of the process, not only the commit's)
+            std::mutex ElseMu;
+            bool ElseRead = false;
+            uint64_t ElseSeq = 0;
+            std::map<std::string, std::tuple<std::string, std::string, uint64_t, std::string>> Elsewhere;   // a file's address, lowered -> (address, CID, size)
+            vgtree::SetFrameKeep(256ull << 20);                    // (the old storage's frames: a fixed quarter GiB, not the app's 1 GiB)
             const bool DiffNodes = Command::Bool(A, "diff-nodes", false);
+            std::vector<std::string> ParentStemOf(Ns.size());              // (each node's parent in the package, as below)
+            for (size_t I = 0; I < Ns.size(); ++I)
+            {
+                // (a parent given from outside is for a node that takes nothing: one that takes already says what it is over)
+                if (const auto P = ParentOf.find(Ns[I].Stem); P != ParentOf.end() && ByStem.count(P->second) && P->second != Ns[I].Stem && Ns[I].Takes.empty()) ParentStemOf[I] = P->second;
+                else if (Ns[I].Takes.size() == 1 && ByCid.count(*Ns[I].Takes.begin())) ParentStemOf[I] = Ns[ByCid[*Ns[I].Takes.begin()]].Stem;
+            }
+            std::map<std::string, std::string> WrittenCid;              // a node's stem -> its CID as written (its anchor's name)
             std::map<std::string, std::string> Renamed;              // a node's CID -> its CID as written (a diff, or pointed anew)
             uint64_t NodeBytesBefore = 0, NodeBytesAfter = 0;
+            // AHEAD: the versions after the one being committed are opened, listed and hashed on other threads (the half
+            // of a commit that needs nothing of the versions before it); BEHIND: each version written is proven on a
+            // thread of its own, in order, while the next is committed. What is written is what one version at a time writes.
+            std::vector<std::string> FromAll{ Old.string() };
+            if (A.contains("from"))
+            {
+                std::stringstream Fs(Command::Str(A, "from"));
+                for (std::string F; std::getline(Fs, F, ':');) if (!F.empty()) FromAll.push_back(F);
+            }
+            if (Store->RunCount() > 48) { std::string CErr; if (!Store->Compact(&CErr)) throw std::runtime_error("the store does not compact: " + CErr); }
+            const std::string ScratchRoot = Into.string() + "/.vgbuild-repack-" + std::to_string(::getpid());
+            HeapOnTheSsd(Into.string());
+            const size_t Window = static_cast<size_t>(std::max(0, A.value("ahead", static_cast<int>(std::clamp(vgthreads::Limit() / 2, 1u, 8u)))));
+            struct AheadOf { std::unique_ptr<Build::StoredSource> Src; std::shared_ptr<Build::Prepared> P; std::string Err; };
+            const auto Memo = Build::NewHashMemo();
+            std::mutex OpenMu;                                        // (a source's recipes come through the app's cache: one at a time)
+            std::set<size_t> Started;
+            struct Behind
+            {   // (one thread, the proofs in the order given; at most four waiting)
+                std::mutex Mu; std::condition_variable Cv; std::deque<std::function<void()>> Q; bool End = false, Busy = false; std::thread T;
+                Behind() : T([this] { for (;;) { std::function<void()> F; { std::unique_lock<std::mutex> L(Mu); Cv.wait(L, [&] { return End || !Q.empty(); }); if (Q.empty()) return; F = std::move(Q.front()); Q.pop_front(); Busy = true; } F(); { std::lock_guard<std::mutex> L(Mu); Busy = false; } Cv.notify_all(); } }) {}
+                void Post(std::function<void()> F) { std::unique_lock<std::mutex> L(Mu); Cv.wait(L, [&] { return Q.size() < 4; }); Q.push_back(std::move(F)); Cv.notify_all(); }
+                void Drain() { std::unique_lock<std::mutex> L(Mu); Cv.wait(L, [&] { return Q.empty() && !Busy; }); }
+                ~Behind() { { std::lock_guard<std::mutex> L(Mu); End = true; } Cv.notify_all(); if (T.joinable()) T.join(); }
+            };
+            std::map<size_t, std::future<AheadOf>> InHand;            // (declared before the proofs' thread: it ends first)
+            Behind Proofs;
+            // A version is prepared ahead only while what it has to read is little: what is read ahead lies in its arena
+            // until its turn, and three large versions prepared ahead were three versions' files on the builder's disk at
+            // once (Fallout 3, 26 December: 36 GB of them). A large one is read at its turn, once.
+            const uint64_t AheadOne = 2ull << 30, AheadAll = 4ull << 30;
+            std::map<size_t, uint64_t> AheadBytes, UnreadOf;
+            uint64_t InHandBytes = 0;
+            auto Unread = [&](size_t J) -> uint64_t {
+                if (const auto It = UnreadOf.find(J); It != UnreadOf.end()) return It->second;
+                std::string B2; json J2;
+                uint64_t U = 0;
+                if (ReadNode(Ns[Order[J]].File, &B2, &J2))
+                {
+                    std::function<void(const json &)> Walk = [&](const json &V) {
+                        if (V.is_array()) { for (const auto &E : V) Walk(E); return; }
+                        if (!V.is_object()) return;
+                        for (auto It = V.begin(); It != V.end(); ++It)
+                        {
+                            if (It.key() == "FILES" && It.value().is_object())
+                            {
+                                for (const auto &[P2, E] : It.value().items())
+                                    if (E.is_array() && E.size() >= 2 && E[0].is_number_unsigned() && E[1].is_string())
+                                    { Build::Hashed H; if (!Build::KnownByRecipe(*Store, "cid:" + E[1].get<std::string>(), E[0].get<uint64_t>(), &H)) U += E[0].get<uint64_t>(); }
+                            }
+                            else Walk(It.value());
+                        }
+                    };
+                    Walk(J2);
+                }
+                return UnreadOf[J] = U;
+            };
+            auto Start = [&](size_t J) {
+                if (Started.count(J)) return;
+                const N &Y = Ns[Order[J]];
+                std::error_code E3;
+                if (Resume && fs::exists(Into / (Y.Stem + ".json"), E3)) { Started.insert(J); return; }   // (written already: nothing to make)
+                const uint64_t U = Unread(J);
+                if (U > AheadOne) { Started.insert(J); return; }           // (read at its turn)
+                if (InHandBytes + U > AheadAll) return;                     // (asked again when one in hand is taken)
+                Started.insert(J);
+                AheadBytes[J] = U; InHandBytes += U;
+                InHand.emplace(J, std::async(std::launch::async, [&, J] {
+                    AheadOf R2;
+                    const N &Z = Ns[Order[J]];
+                    std::string B2;
+                    json J2;
+                    if (!ReadNode(Z.File, &B2, &J2)) { R2.Err = Z.File + ": no longer reads as a gen 10 node"; return R2; }
+                    {
+                        std::lock_guard<std::mutex> G(OpenMu);
+                        R2.Src = Build::StoredSource::Open(J2, FromAll, O.CacheDir, ScratchRoot + "-" + std::to_string(J), Z.Stem, &R2.Err);
+                    }
+                    if (!R2.Src) return R2;
+                    Build::CommitOptions Po;
+                    Po.Threads = std::min(4u, std::max(1u, vgthreads::Limit() / 2)); Po.Memo = Memo.get(); Po.FlatCache = O.FlatCache;
+                    R2.P = Build::Prepare(*R2.Src, Store.get(), &R2.Err, Po);
+                    return R2; }));
+            };
             for (size_t K = 0; K < Order.size(); ++K)
             {
                 const N &X = Ns[Order[K]];
                 const double T1 = Now();
+                for (size_t J = K + 1; J <= K + Window && J < Order.size(); ++J) Start(J);
                 std::string XBytes;
                 json XJ;
                 if (!ReadNode(X.File, &XBytes, &XJ)) throw std::runtime_error(X.File + ": no longer reads as a gen 10 node");
@@ -728,71 +1160,180 @@ VG_COMMANDS
                     std::ifstream In(Nf, std::ios::binary);
                     if (In && std::string(std::istreambuf_iterator<char>(In), {}) == XBytes)
                     {
-                        ProveNode(Whole);
                         ++Resumed;
                         size_t Na = 0;
                         const std::string NewCid = Cid::OfContent([&](char *B, size_t N2) { const size_t K2 = std::min(N2, XBytes.size() - Na); std::memcpy(B, XBytes.data() + Na, K2); Na += K2; return K2; });
+                        (void)Uf;
+                        Proofs.Post([&ProveNode, Whole, F = Nf.string()] { ProveNode(Whole, F); });
                         if (NewCid != X.Cid) Renamed[X.Cid] = NewCid;
+                        WrittenCid[X.Stem] = NewCid;
                         continue;
                     }
                     if (!fs::exists(Nf, Ec)) fs::remove(Uf, Ec);
                 }
-                const std::string Scratch = Into.string() + "/.vgbuild-repack-" + std::to_string(::getpid());
-                std::vector<std::string> From{ Old.string() };
-                if (A.contains("from"))
-                {
-                    std::stringstream Fs(Command::Str(A, "from"));
-                    for (std::string F; std::getline(Fs, F, ':');) if (!F.empty()) From.push_back(F);
+                std::unique_ptr<Build::StoredSource> Src;
+                O.Ready.reset();
+                if (const auto Ih = InHand.find(K); Ih != InHand.end())
+                {   // (prepared ahead; one that failed there is made here, and says here why)
+                    AheadOf Got = Ih->second.get();
+                    InHand.erase(Ih);
+                    if (const auto Ab = AheadBytes.find(K); Ab != AheadBytes.end()) { InHandBytes -= Ab->second; AheadBytes.erase(Ab); }
+                    if (Got.Src && Got.P) { Src = std::move(Got.Src); O.Ready = std::move(Got.P); }
                 }
-                auto Src = Build::StoredSource::Open(Whole, From, O.CacheDir, Scratch, X.Stem, &Err);
+                if (!Src)
+                {
+                    std::lock_guard<std::mutex> G(OpenMu);
+                    Src = Build::StoredSource::Open(Whole, FromAll, O.CacheDir, ScratchRoot + "-" + std::to_string(K), X.Stem, &Err);
+                }
                 if (!Src) throw std::runtime_error(Err);
+                O.Memo = Memo.get();
                 O.NodeBytes = XBytes;
                 // its parent, for its bases (decision 22: a version's bytes are patched over its ancestors only): the one
                 // node of the package it TAKEs, already written into the new folder (a node taking none, or several, has none)
                 O.Parent = ParentStem.empty() ? std::string() : (Into / (ParentStem + ".json")).string();
+                O.KeepAnchors.clear();                                // (the anchors of nodes whose children come later)
+                for (size_t J = K; J < Order.size(); ++J)
+                    if (const std::string &Ps = ParentStemOf[Order[J]]; !Ps.empty())
+                        if (const auto W = WrittenCid.find(Ps); W != WrittenCid.end()) O.KeepAnchors.insert(W->second);
+                // (its own anchor is laid flat only when a node still to come is built over it: for the last version of
+                // a chain it was a whole copy of the version written for nobody, 12% of the migration's time)
+                O.ReuseDecodes = !Command::Bool(A, "no-reuse", false);
+                O.ElsewhereSide = [&](const std::string &Path, std::string *Cid, uint64_t *Size, std::string *Real, std::shared_ptr<Build::Flat> *Bytes) {
+                    // (every file every node of the package lists, by its address in any case: read once, when first asked)
+                    std::lock_guard<std::mutex> G(ElseMu);
+                    if (!ElseRead)
+                    {
+                        ElseRead = true;
+                        for (const N &Y : Ns)
+                        {
+                            std::string Yb; json Yj;
+                            if (!ReadNode(Y.File, &Yb, &Yj) || !Yj.contains("FILES") || !Yj["FILES"].is_object()) continue;
+                            for (const auto &[Fp, Fv] : Yj["FILES"].items())
+                                if (Fp.find('#') == std::string::npos && Fv.is_array() && Fv.size() >= 2 && Fv[0].is_number_unsigned() && Fv[1].is_string())
+                                {
+                                    std::string Lo = Fp; std::transform(Lo.begin(), Lo.end(), Lo.begin(), [](unsigned char C) { return std::tolower(C); });
+                                    Elsewhere.emplace(Lo, std::make_tuple(Fp, Fv[1].get<std::string>(), Fv[0].get<uint64_t>(), Y.File));
+                                }
+                        }
+                    }
+                    std::string Lo = Path; std::transform(Lo.begin(), Lo.end(), Lo.begin(), [](unsigned char C) { return std::tolower(C); });
+                    const auto It = Elsewhere.find(Lo);
+                    if (It == Elsewhere.end()) return false;
+                    *Real = std::get<0>(It->second); *Cid = std::get<1>(It->second); *Size = std::get<2>(It->second);
+                    // (its bytes, made by the old storage of the node that lists it: this node's source knows only its own files)
+                    std::string Yb, YErr; json Yj;
+                    if (!ReadNode(std::get<3>(It->second), &Yb, &Yj)) return false;
+                    auto Ys = Build::StoredSource::Open(Yj, FromAll, O.CacheDir, ScratchRoot + "-side-" + std::to_string(ElseSeq++), "side", &YErr);
+                    if (!Ys) return false;
+                    std::vector<Build::SourceEntry> Ye;
+                    if (!Ys->List(&Ye, &YErr)) return false;
+                    for (const Build::SourceEntry &E2 : Ye)
+                        if (E2.Path == *Real) { *Bytes = std::shared_ptr<Build::Flat>(Ys->Bytes(E2, &YErr)); return *Bytes != nullptr; }
+                    return false;
+                };
+                O.WriteAnchor = false;
+                for (size_t J = K + 1; J < Order.size() && !O.WriteAnchor; ++J) O.WriteAnchor = ParentStemOf[Order[J]] == X.Stem;
                 Build::CommitResult R;
+                const double PrepS = Now() - T1;                      // (the node read, its diff worked out, its source opened)
+                const bool Ahead = O.Ready != nullptr;
+                const double Tc0 = Now();
+                // (a step that lasts is said while it lasts, every two minutes: which step, for how long)
+                std::atomic<bool> Done{ false };
+                std::thread Ticker([&Done, K, Total = Order.size(), Stem = X.Stem] {
+                    double Said = 0;
+                    const char *Was = nullptr;
+                    while (!Done.load())
+                    {
+                        for (int I = 0; I < 50 && !Done.load(); ++I) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        double S = 0;
+                        const char *W = Build::PhaseNow(&S);
+                        if (W != Was) { Was = W; Said = 0; }
+                        if (W && S >= Said + 120) { Said = S; std::fprintf(stderr, "\nrepack %zu/%zu %s: %s, for %.0f s now\n", K + 1, Total, Stem.c_str(), W, S); }
+                    }
+                });
                 const bool Ok = Build::Commit(*Src, Into.string(), X.Stem, Store.get(), &R, &Err, O);
+                Done.store(true);
+                Ticker.join();
+                // (what the commit took beyond its phases: what it lets go of when it ends; then the version's source and
+                // what was prepared of it let go; then the store's runs merged. Each said when it is over a second: Deus
+                // Ex's last version took 277 s of which its phases were 17, 26 December)
+                const double CommitS = Now() - Tc0, EndS = CommitS - (R.DecodeS + R.BasesS + R.StoreS + R.NodeS + R.TranslateS + R.WriteS + (Ahead ? 0 : R.ListS + R.HashS));
+                const double Tl0 = Now();
+                O.Ready.reset();
                 Src.reset();
+                const double LetGoS = Now() - Tl0;
+                const double Tm0 = Now();
+                // (the store's runs merged as they pile up: a read looks at every run, so a long repack would slow with
+                // each version it writes)
+                if (Ok && Store->RunCount() > 48) { std::string CErr; if (!Store->Compact(&CErr)) throw std::runtime_error("the store does not compact: " + CErr); }
                 if (!Ok) throw std::runtime_error(X.Stem + ": " + Err);
+                const double CompactS = Now() - Tm0;
                 const double S = Now() - T1;
-                const uint64_t NotBefore = Named - Proven;
-                ProveNode(Whole);                                     // (every file of the version, as before: a diff names fewer)
+                std::string Extra;
+                { char B2[160]; B2[0] = 0; if (EndS > 1 || LetGoS > 1 || CompactS > 1) std::snprintf(B2, sizeof B2, " [beyond its phases: ending %.1f, letting go %.1f, the store %.1f]", EndS, LetGoS, CompactS); Extra = B2; }
                 {
                     size_t Na = 0;
                     const std::string NewCid = Cid::OfContent([&](char *B, size_t N2) { const size_t K2 = std::min(N2, XBytes.size() - Na); std::memcpy(B, XBytes.data() + Na, K2); Na += K2; return K2; });
                     if (NewCid != X.Cid) Renamed[X.Cid] = NewCid;
+                    WrittenCid[X.Stem] = NewCid;
                 }
+                ReusedAll += R.ReusedDecodes;
+                RejoinedAll += R.Rejoined;
                 Bytes += R.Bytes; Units += R.UnitBytes; Decoded += R.Decoded; Opened += R.Opened; Members += R.Members;
                 Refused += R.Refused; SideMissing += R.SideMissing; Undecoded += R.Undecoded; Patched += R.Patched;
                 for (const auto &E : R.RefusedExamples) if (RefusedEx.size() < 10) RefusedEx.push_back(E);
                 for (const auto &E : R.UndecodedExamples) if (UndecodedEx.size() < 10) UndecodedEx.push_back(E);
+                MediaWhole += R.MediaWhole;
+                for (const auto &E : R.MediaExamples) if (MediaEx.size() < 10) MediaEx.push_back(E);
                 Rows.push_back({ {"node", X.Stem}, {"seconds", S}, {"files", R.Files}, {"bytes", R.Bytes}, {"known_by_recipe", R.KnownByRecipe},
-                                 {"new_files", R.NewFiles}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"decoded", R.Decoded},
-                                 {"opened", R.Opened}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing},
-                                 {"undecoded", R.Undecoded},
-                                 {"phases", { {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"write", R.WriteS} }} });
-                {   // (progress on stderr, with the memory the process holds: a repack must stay small)
-                    long Rss = 0;
-                    { std::ifstream St("/proc/self/statm"); long Vm = 0; St >> Vm >> Rss; }
-                    std::fprintf(stderr, "repack %zu/%zu %s: %.1f s, %llu files, unit %llu MB, %s, memory %ld MB\n", K + 1, Order.size(), X.Stem.c_str(), S,
-                                 static_cast<unsigned long long>(R.Files), static_cast<unsigned long long>(R.UnitBytes >> 20),
-                                 !Prove ? "not proven" : Named - Proven == NotBefore ? "proven" : "NOT PROVEN", Rss * (::sysconf(_SC_PAGESIZE) / 1024) / 1024);
-                }
+                                 {"new_files", R.NewFiles}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"scratch_bytes", R.ScratchBytes}, {"scratch_peak", R.ScratchPeak}, {"decoded", R.Decoded},
+                                 {"opened", R.Opened}, {"rejoined", R.Rejoined}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing},
+                                 {"undecoded", R.Undecoded}, {"media_whole", R.MediaWhole}, {"prepared_ahead", Ahead},
+                                 {"phases", { {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"node", R.NodeS}, {"translate", R.TranslateS}, {"write", R.WriteS} }} });
+                // (proven behind, on the proofs' thread: every file of the version, its map's whole state; then its line
+                // of progress on stderr, with the memory the process holds: a repack must stay small)
+                Proofs.Post([&, Whole, R, S, PrepS, Ahead, K, Extra, Stem = X.Stem, Count = Order.size()] {
+                    const uint64_t NotBefore = Named - Proven;
+                    const double T3 = Now();
+                    ProveNode(Whole, R.Node);
+                    // (memory that is the process's own, and pages of mapped files, its scratch and the bases it reads, which
+                    // the kernel takes back whenever it wants memory: the two were one number, and read as all its own)
+                    unsigned long long RssOwn = 0, RssFiles = 0;
+                    { std::ifstream St("/proc/self/status"); for (std::string Kx; St >> Kx;) { if (Kx == "RssAnon:") St >> RssOwn; else if (Kx == "RssFile:" || Kx == "RssShmem:") { unsigned long long V = 0; St >> V; RssFiles += V; } } }
+                    // (what the whole run has sent to the disk so far, the kernel's count: a build that writes its data more
+                    // than once shows here)
+                    unsigned long long Wrote = 0;
+                    { std::ifstream Io("/proc/self/io"); for (std::string Kx; Io >> Kx;) { unsigned long long V = 0; Io >> V; if (Kx == "write_bytes:") Wrote = V; } }
+                    std::fprintf(stderr, "repack %zu/%zu %s: %.1f s [prep %.1f list %.1f hash %.1f%s decode %.1f bases %.1f store %.1f node %.1f translate %.1f write %.1f; prove %.1f behind], %llu files (%llu decoded, %llu read in place, %llu looked into, %llu known), unit %llu MB, scratch %llu MB (at most %llu MB at once), %s, memory %llu MB of its own and %llu MB of mapped files, heap %llu MB in memory and %llu MB on the SSD, tables kept there %llu MB, written in all %llu MB%s\n", K + 1, Count, Stem.c_str(), S,
+                                 PrepS, R.ListS, R.HashS, Ahead ? " (ahead)" : "", R.DecodeS, R.BasesS, R.StoreS, R.NodeS, R.TranslateS, R.WriteS, Now() - T3,
+                                 static_cast<unsigned long long>(R.Files), static_cast<unsigned long long>(R.Decoded), static_cast<unsigned long long>(R.Opened),
+                                 static_cast<unsigned long long>(R.Probed), static_cast<unsigned long long>(R.KnownByRecipe),
+                                 static_cast<unsigned long long>(R.UnitBytes >> 20), static_cast<unsigned long long>(R.ScratchBytes >> 20),
+                                 static_cast<unsigned long long>(R.ScratchPeak >> 20),
+                                 !Prove ? "not proven" : Named - Proven == NotBefore ? "proven" : "NOT PROVEN", RssOwn >> 10, RssFiles >> 10,
+                                 static_cast<unsigned long long>(vg_ssdheap_memory ? vg_ssdheap_memory() >> 20 : 0),
+                                 static_cast<unsigned long long>(vg_ssdheap_bytes ? vg_ssdheap_bytes() >> 20 : 0),
+                                 static_cast<unsigned long long>(vg_ssdheap_kept ? vg_ssdheap_kept() >> 20 : 0), Wrote >> 20,
+                                 (Extra + std::string(R.AnchorMissing.empty() ? "" : ", NO ANCHOR for its parent " + R.AnchorMissing) +
+                                  (R.AnchorNotWritten.empty() ? "" : ", ITS ANCHOR NOT WRITTEN: " + R.AnchorNotWritten) +
+                                  (R.MapNotWritten.empty() ? "" : ", NO MAP: " + R.MapNotWritten)).c_str());
+                });
                 LogOut("build10 repack", std::to_string(K + 1) + "/" + std::to_string(Order.size()) + " " + X.Stem + ": " + std::to_string(static_cast<int>(S)) +
                        " s, " + std::to_string(R.Bytes >> 20) + " MB, unit " + std::to_string(R.UnitBytes >> 20) + " MB, " + std::to_string(R.Decoded) + " decoded");
             }
             const double Built = Now() - T0;
             json Proof;
+            Proofs.Drain();
             if (Prove) Proof = { {"named", Named}, {"made_and_checked", Proven}, {"not", NotMade}, {"error", ProofErr.empty() ? json() : json(ProofErr)}, {"seconds", ProofS} };
             // every line of the new folder's units checked once (made and hashed): a stronger proof than the nodes' files
             // alone, and the CID cache left complete, so a later scan on this machine checks nothing again
             double ScanS = 0;
             std::string ScanErr;
-            if (Prove) { const double T3 = Now(); CidCache::Folder(Into, O.CacheDir, &ScanErr, true); ScanS = Now() - T3; }
+
             return json{ {"package", Old.string()}, {"into", Into.string()}, {"nodes", Order.size()}, {"scan_seconds", ScanS}, {"scan_error", ScanErr}, {"node_bytes_before", NodeBytesBefore}, {"node_bytes", NodeBytesAfter}, {"resumed", Resumed}, {"seconds", Now() - T0}, {"build_seconds", Built},
-                         {"bytes", Bytes}, {"old_storage_bytes", OldBytes}, {"unit_bytes", Units}, {"decoded", Decoded}, {"opened", Opened},
+                         {"bytes", Bytes}, {"old_storage_bytes", OldBytes}, {"unit_bytes", Units}, {"decoded", Decoded}, {"decodes_reused", ReusedAll}, {"opened", Opened}, {"rejoined", RejoinedAll},
                          {"members", Members}, {"patched", Patched}, {"refused", Refused}, {"side_missing", SideMissing}, {"undecoded", Undecoded},
-                         {"refused_examples", RefusedEx}, {"undecoded_examples", UndecodedEx}, {"proof", Proof}, {"by_node", Rows} };
+                         {"refused_examples", RefusedEx}, {"undecoded_examples", UndecodedEx}, {"media_whole", MediaWhole}, {"media_examples", MediaEx}, {"proof", Proof}, {"by_node", Rows} };
         }, {} });
 
     Command::Register({
@@ -850,9 +1391,10 @@ VG_COMMANDS
                 if (D.K != Build::Detection::Container) return;
                 for (const Build::Candidate &Cd : D.Ok)
                 {
+                    Build::Arena Ar(Scratch);                // (this container's own: gone when its members were looked at)
                     Build::Decoded Dd;
                     std::string E;
-                    if (!Cd.ListOnly && !Build::DecodeProven(Cd, P, N, std::string(), Scratch, &Dd, &E)) continue;
+                    if (!Cd.ListOnly && !Build::DecodeProven(Cd, P, N, std::string(), Ar, &Dd, &E)) continue;
                     { std::lock_guard<std::mutex> G(Mu); ++Opened; }
                     for (const plugins::Member &M : Cd.ListOnly ? Cd.Members : Dd.Members)
                     {
@@ -918,8 +1460,8 @@ VG_COMMANDS
             std::string Err;
             std::shared_ptr<Build::Flat> Cur(Build::MapFile(Command::Str(A, "file"), &Err).release());
             if (!Cur) throw std::runtime_error(Err);
+            Build::Arena Scratch(fs::path(Command::Str(A, "out")).parent_path().string());   // (before what looks into it)
             std::vector<std::shared_ptr<Build::Flat>> Keep{ Cur };
-            const std::string Scratch = fs::path(Command::Str(A, "out")).parent_path().string();
             std::string Where = fs::path(Command::Str(A, "file")).filename().string();
             std::stringstream Ps(Command::Str(A, "path"));
             json Steps = json::array();

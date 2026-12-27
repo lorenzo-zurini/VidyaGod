@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <queue>
 
 namespace Build
 {
@@ -343,17 +344,26 @@ struct RunWriter
         Ok = Idx >= 0 && HeapFd >= 0;
     }
     ~RunWriter() { if (Idx >= 0) ::close(Idx); if (HeapFd >= 0) ::close(HeapFd); ::unlink(IdxPath.c_str()); ::unlink(HeapPath.c_str()); }
+    // (gathered a MiB at a time: an entry was two writes to the kernel, and a store of a few million entries took two
+    // minutes to merge its runs: Deus Ex, 26 December)
+    std::string IdxBuf, HeapBuf;
+    void Out(int Fd, std::string &B) { if (!B.empty()) { Ok = Ok && WriteAll(Fd, B.data(), B.size()); B.clear(); } }
     void Add(const Key &K, bool Live, std::string_view V)
     {
         if (!Ok) return;
         Entry E{};
         std::memcpy(E.Key, K.B.data(), 33);
         E.Live = Live ? 1 : 0; E.Len = static_cast<uint32_t>(V.size()); E.Off = HeapSize;
-        Ok = WriteAll(Idx, &E, sizeof E) && WriteAll(HeapFd, V.data(), V.size());
+        IdxBuf.append(reinterpret_cast<const char *>(&E), sizeof E);
+        if (V.size() >= (1u << 20)) { Out(HeapFd, HeapBuf); Ok = Ok && WriteAll(HeapFd, V.data(), V.size()); }
+        else HeapBuf.append(V);
+        if (IdxBuf.size() >= (1u << 20)) Out(Idx, IdxBuf);
+        if (HeapBuf.size() >= (1u << 20)) Out(HeapFd, HeapBuf);
         HeapSize += V.size(); ++N;
     }
     bool Finish(std::string *Error)
     {
+        Out(Idx, IdxBuf); Out(HeapFd, HeapBuf);
         const uint64_t BloomBytes = ((std::max<uint64_t>(N, 1) * BloomBitsPerKey + 63) / 64) * 8;
         std::vector<unsigned char> Bloom(BloomBytes, 0);
         if (Ok && N)
@@ -469,18 +479,27 @@ bool Table::Compact(std::string *Error)
     RunWriter W(Dir, Seq);
     {
         // merge exactly the runs in Old (not ones flushed later), newest winning, tombstones dropped
+        // (a heap over the runs' next keys, the newest run first among equal keys: a thousand runs are merged in
+        // one pass, each key costing the heap's depth and not the run count)
         std::vector<uint64_t> At(Old->size(), 0);
-        for (;;)
+        auto KeyAt = [&](size_t I) { return (*Old)[I]->Entries[At[I]].Key; };
+        auto After = [&](size_t A, size_t B) { const int C = std::memcmp(KeyAt(A), KeyAt(B), 33); return C != 0 ? C > 0 : A > B; };
+        std::priority_queue<size_t, std::vector<size_t>, decltype(After)> Heap(After);
+        for (size_t I = 0; I < Old->size(); ++I) if ((*Old)[I]->N) Heap.push(I);
+        Key Last;
+        bool Any = false;
+        while (!Heap.empty())
         {
-            size_t Best = Old->size();
-            for (size_t I = 0; I < Old->size(); ++I)
-                if (At[I] < (*Old)[I]->N && (Best == Old->size() || std::memcmp((*Old)[I]->Entries[At[I]].Key, (*Old)[Best]->Entries[At[Best]].Key, 33) < 0)) Best = I;
-            if (Best == Old->size()) break;
+            const size_t Best = Heap.top();
+            Heap.pop();
             const Run &R = *(*Old)[Best];
-            Key K; std::memcpy(K.B.data(), R.Entries[At[Best]].Key, 33);
-            if (R.Entries[At[Best]].Live) W.Add(K, true, R.Value(At[Best]));
-            for (size_t I = 0; I < Old->size(); ++I)
-                if (At[I] < (*Old)[I]->N && std::memcmp((*Old)[I]->Entries[At[I]].Key, K.B.data(), 33) == 0) ++At[I];
+            if (!Any || std::memcmp(Last.B.data(), R.Entries[At[Best]].Key, 33) != 0)
+            {   // (the first of a key is its newest: the rest of it is skipped)
+                std::memcpy(Last.B.data(), R.Entries[At[Best]].Key, 33);
+                Any = true;
+                if (R.Entries[At[Best]].Live) W.Add(Last, true, R.Value(At[Best]));
+            }
+            if (++At[Best] < R.N) Heap.push(Best);
         }
     }
     if (!W.Finish(Error)) return false;

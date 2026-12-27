@@ -297,13 +297,14 @@ VG_COMMANDS
         { Opt("name", "only this encoding"), AsPath(Opt("file", "a container to list with the plugin that recognises it")),
           Opt("sides", "its side inputs, comma-separated paths, in the plugin's order") },
         { "cids plugins", "cids plugins --file disc.iso", "cids plugins --name INNO --file setup-1.bin --sides setup.exe" },
-        { "vg_plugin_find", "plugins::Find", "plugins::List", "plugins::CodedSource" }, Needs::Config, false,
+        { "vg_plugin_find", "plugins::Find", "plugins::List", "plugins::CodedSource", "plugins::CapabilityOf" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             json Out = json::array();
             for (const vg_plugin *const *P = vg_plugins; *P; ++P)
             {
                 if (A.contains("name") && Command::Str(A, "name") != (*P)->name) continue;
-                json X = { {"name", (*P)->name}, {"version", (*P)->version}, {"summary", (*P)->summary ? (*P)->summary : ""},
+                //(decision 33: a delta names what a record is, "<ENC>/<layout>", never a plugin: the capability this plugin provides)
+                json X = { {"name", (*P)->name}, {"version", (*P)->version}, {"capability", (*P)->encode ? json(plugins::CapabilityOf(**P)) : json()}, {"summary", (*P)->summary ? (*P)->summary : ""},
                            {"codes", (*P)->nsides ? (*P)->decode_sides != nullptr : (*P)->decode != nullptr}, {"sides", (*P)->nsides}, {"found", plugins::Find((*P)->name, (*P)->version) == *P} };
                 if (A.contains("file"))
                 {

@@ -4,14 +4,17 @@
 // to exactly the folder.
 #include "vgtest.h"
 #include "cid.h"
-#include "cidcache.h"
+#include "d3proof.h"
+#include "delta3.h"
 #include "commit.h"
+#include "source.h"
 #include "hasher.h"
 #include "node10.h"
 #include "resolve.h"
 #include "state.h"
 #include "store.h"
 
+#include <thread>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -58,6 +61,24 @@ Build::StateRoot BuildOf(Build::Table &S, const std::map<std::string, Build::Sta
 
 void Put(const std::string &Path, const std::string &Bytes) { fs::create_directories(fs::path(Path).parent_path()); std::ofstream(Path, std::ios::binary) << Bytes; }
 std::string Read(const std::string &P) { std::ifstream I(P, std::ios::binary); return std::string(std::istreambuf_iterator<char>(I), {}); }
+
+// A node proven from its package folder alone (d3proof.h): every file of its state made through its map, every file it
+// lists made through the records alone, each hashed against its CID. The builder is asked nothing.
+bool Proven(const std::string &Node)
+{
+    Build::D3::Prover P;
+    std::string Err;
+    const bool Ok = P.Node(Node, nullptr, Err);
+    if (!Ok) std::fprintf(stderr, "    proof of %s: %s\n", Node.c_str(), Err.c_str());
+    return Ok;
+}
+std::string RecordOf(const std::string &Unit)
+{
+    delta3::Reader Rd;
+    std::string Err;
+    const auto R = Rd.record(Unit, Err);
+    return R ? delta3::RecordText(*R) : "<" + Err + ">";
+}
 
 } // namespace
 
@@ -197,20 +218,21 @@ TEST(a_child_commit_lists_only_what_its_build_changed)
     CHECK(Build::StateId(Rs) == Whole.State);
     CHECK(B.State == Whole.State);
 
-    // the engine's cache makes every CID the two nodes name, from the two units
-    std::set<std::string> Need;
-    for (const char *F : { "Game 1.0.json", "Game 1.1.json" })
-        for (const auto &[K, V] : nlohmann::ordered_json::parse(Read(R + "/pkg/" + F))["FILES"].items()) if (V.is_array()) Need.insert(V[1].get<std::string>());
-    std::string CErr;
-    std::set<std::string> Made;
-    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
-    for (const std::string &C : Need) CHECK(Made.count(C) == 1);
+    // both versions are made from the two deltas alone; the child's record has an entry for what changed, a line for
+    // what is gone, and f7 (a mode only) is its parent's bytes by path
+    CHECK(Proven(A.Node));
+    CHECK(Proven(B.Node));
+    const std::string Rec = RecordOf(B.Unit);
+    CHECK(Rec.find("data/f7.txt\t=\t/data/f7.txt\t0..") != std::string::npos);
+    CHECK(Rec.find("new.cfg\t=\tnew\t") != std::string::npos);
+    CHECK(Rec.find("\nold.cfg\t-\n") != std::string::npos);                // (gone: the record says so, as the node does)
+    CHECK(Rec.find("data/f8.txt") == std::string::npos);
     fs::remove_all(R);
 }
 
-// Teeth: a changed file stored whole when a patch over its parent's version is far smaller, a patch the engine cannot
-// make back, or a chain of patches past the read-cost bound: each fails here.
-TEST(a_changed_file_is_a_patch_over_its_parent_and_chains_stay_shallow)
+// Teeth: a changed file stored whole when its change is a byte, a delta the reader cannot make back, or a file that
+// reads through as many steps as it has versions (its located pieces must be final: a few per version): each fails here.
+TEST(a_changed_file_costs_its_change_and_reads_in_one_step_however_deep_its_chain)
 {
     const std::string R = Root("zpatch");
     auto S = Build::Table::Open(R + "/store");
@@ -218,8 +240,7 @@ TEST(a_changed_file_is_a_patch_over_its_parent_and_chains_stay_shallow)
     std::string Big(3u << 20, '\0');
     uint32_t X = 7;
     for (auto &C : Big) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; C = static_cast<char>(X); }
-    std::string Prev;
-    int Patches = 0, Whole = 0;
+    std::string Prev, LastUnit, LastCid;
     for (int V = 0; V < 7; ++V)
     {
         Big[static_cast<size_t>(V) * 100003 + 17] ^= 0x5a;                      // one byte changes each build
@@ -227,25 +248,23 @@ TEST(a_changed_file_is_a_patch_over_its_parent_and_chains_stay_shallow)
         Put(F + "/game.dat", Big);
         Put(F + "/readme.txt", "build " + std::to_string(V) + "\n");
         Build::CommitOptions O;
-        O.Parent = Prev; O.CacheDir = R + "/cache"; O.MaxDepth = 3;
+        O.Parent = Prev;                                                          // (no flat cache: the parent's anchor is made from the package)
         Build::CommitResult Res;
         std::string Err;
         CHECK(Build::CommitFolder(F, R + "/pkg", "Build " + std::to_string(V), S.get(), &Res, &Err, O));
         CHECK(Err.empty());
-        if (V > 0) { if (Res.Patched == 1) ++Patches; else ++Whole; }
-        if (V > 0 && Res.Patched == 1) CHECK(Res.UnitBytes < 100000);           // a byte's patch, not 3 MiB again
-        Prev = Res.Node;
+        if (V > 0) CHECK(Res.UnitBytes < 100000);                                 // a byte's change, not 3 MiB again, at any depth
+        CHECK(Proven(Res.Node));
+        Prev = Res.Node; LastUnit = Res.Unit; LastCid = Res.NodeCid;
     }
-    CHECK(Patches == 5);                                                          // depths 1 2 3, whole, 1 2... (bound 3)
-    CHECK(Whole == 1);
-    std::set<std::string> Need;
-    for (int V = 0; V < 7; ++V)
-        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/Build " + std::to_string(V) + ".json"))["FILES"].items())
-            if (Vv.is_array()) Need.insert(Vv[1].get<std::string>());
-    std::string CErr;
-    std::set<std::string> Made;
-    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
-    for (const std::string &C : Need) CHECK(Made.count(C) == 1);
+    // the file changed in each of seven versions: its pieces are final (bytes of the versions' new bytes), a few a
+    // version, never a chain of seven reads
+    std::string LErr;
+    delta3::Reader Rd;
+    const auto Fm = Rd.flatten(LastUnit, LErr, LastCid);
+    CHECK(Fm != nullptr);
+    std::vector<delta3::Reader::FlatPartInfo> Ps;
+    if (Fm) { CHECK(Rd.flatParts(Fm, "game.dat", Ps)); CHECK(Ps.size() >= 7 && Ps.size() <= 40); }
     fs::remove_all(R);
 }
 
@@ -277,6 +296,26 @@ TEST(a_states_shape_depends_on_its_paths_only_and_is_pinned)
 
 // Teeth: edits applied in the order a node lists them (case folded) rather than by path drop entries; a resolved state
 // cached by the file's path rather than its bytes' CID returns a stale state for an edited node.
+// A null on a folder removes the folder's files the base holds (gen 10 25.3: what the node removes from what its parents
+// gave), and a file the node adds inside it stays; a file beside it named like it ("a.txt" by "a/") stays. Teeth (the
+// adversary's 12-21 review: a map kept every Movies/* file of a removed Movies): match a null only on its own path.
+TEST(a_null_folder_removes_what_the_base_holds_under_it)
+{
+    const std::string R = Root("nullfolder");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    const nlohmann::ordered_json Base = { { "a/x.bin", nlohmann::ordered_json::array({ 1, Cid1(1) }) }, { "a/sub/y.bin", nlohmann::ordered_json::array({ 2, Cid1(2) }) },
+                                          { "a.txt", nlohmann::ordered_json::array({ 3, Cid1(3) }) }, { "b.bin", nlohmann::ordered_json::array({ 4, Cid1(4) }) } };
+    std::string Err;
+    const Build::StateRoot B = Build::ApplyFiles(*S, nullptr, Base, &Err);
+    const nlohmann::ordered_json Ed = { { "a", nullptr }, { "a/z.bin", nlohmann::ordered_json::array({ 5, Cid1(5) }) } };
+    const Build::StateRoot After = Build::ApplyFiles(*S, &B, Ed, &Err);
+    CHECK(Err.empty());
+    std::set<std::string> Paths;
+    Build::StateReader(*S, After).ForEach([&](const Build::StateEntry &E) { Paths.insert(E.Path); return true; });
+    CHECK(Paths == std::set<std::string>({ "a.txt", "a/z.bin", "b.bin" }));
+    fs::remove_all(R);
+}
 TEST(applying_files_sorts_them_and_states_are_cached_by_cid)
 {
     const std::string R = Root("order");
@@ -329,9 +368,9 @@ TEST(diff_and_prefix_reads_touch_only_what_they_need)
     fs::remove_all(R);
 }
 
-// Teeth: a file moved and renamed between builds (no counterpart at its path) stored whole again instead of as a patch
-// over the CID it shares its chunks with, or chunk fingerprints that do not survive an insertion.
-TEST(a_moved_file_is_patched_over_the_file_it_shares_chunks_with)
+// Teeth: a file moved, renamed and changed between builds (no counterpart at its path) stored whole again instead of
+// as its old bytes wherever they were, or a record that does not say which file of the parent they are.
+TEST(a_moved_file_is_its_old_bytes_found_under_any_name)
 {
     const std::string R = Root("moved");
     auto S = Build::Table::Open(R + "/store");
@@ -347,29 +386,23 @@ TEST(a_moved_file_is_patched_over_the_file_it_shares_chunks_with)
     Put(R + "/v2/readme.txt", "2\n");
     Build::CommitResult A, B;
     std::string Err;
-    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    Build::CommitOptions O;
     CHECK(Build::CommitFolder(R + "/v1", R + "/pkg", "One", S.get(), &A, &Err, O));
     O.Parent = A.Node;
     CHECK(Build::CommitFolder(R + "/v2", R + "/pkg", "Two", S.get(), &B, &Err, O));
     CHECK(Err.empty());
-    CHECK(B.Patched == 1);
     CHECK(B.UnitBytes < 100000);
-    std::vector<uint64_t> Fa, Fb;
-    Build::SampleFingerprints(reinterpret_cast<const unsigned char *>(Data.data()), Cid::PieceBytes, Fa);
-    Build::SampleFingerprints(reinterpret_cast<const unsigned char *>(Moved.data()), Cid::PieceBytes, Fb);
-    CHECK(Fa == Fb);                                           // the first piece, before the insertion: the same chunks
-    std::set<std::string> Made;
-    std::string CErr;
-    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
-    for (const auto &[K, V] : nlohmann::ordered_json::parse(Read(B.Node))["FILES"].items()) if (V.is_array()) CHECK(Made.count(V[1].get<std::string>()) == 1);
+    CHECK(Proven(B.Node));
+    // the record says it in words: the new file is the parent's file by its old path, around a few new bytes
+    const std::string Rec = RecordOf(B.Unit);
+    CHECK(Rec.find("content/levels/first.pak\t=\t/data/level1.pak\t0..") != std::string::npos);
+    CHECK(Rec.find("\tnew\t") != std::string::npos);
     fs::remove_all(R);
 }
 
-// Teeth: a patch that is one frame over its whole base (a read of any byte decodes the whole file), a frame given the
-// wrong stretch of its base (a frame after an insertion keeps its old place: it finds nothing, the patch loses to the
-// whole file), or a seek table the engine reads wrong: the patch is not taken, is not in frames, or does not make the
-// file back, and this fails.
-TEST(a_big_file_is_patched_frame_by_frame_each_over_its_own_stretch_of_the_base)
+// Teeth: a big file laid out again (its halves swapped, new bytes between them) stored whole because its bytes are no
+// longer where they were, or new bytes in frames a read of a few bytes must decode whole: each fails here.
+TEST(a_big_file_laid_out_again_costs_only_its_new_bytes)
 {
     const std::string R = Root("seekzpatch");
     auto S = Build::Table::Open(R + "/store");
@@ -392,43 +425,27 @@ TEST(a_big_file_is_patched_frame_by_frame_each_over_its_own_stretch_of_the_base)
         const std::string F = R + "/v" + std::to_string(V);
         Put(F + "/data.pak", Big);
         Build::CommitOptions O;
-        O.Parent = Prev; O.CacheDir = R + "/cache";   // (no flat cache: no anchor, the per-file seekable patch this tests)
+        O.Parent = Prev;
         std::string Err;
         CHECK(Build::CommitFolder(F, R + "/pkg", "Build " + std::to_string(V), S.get(), &Rs[V], &Err, O));
         CHECK(Err.empty());
         Prev = Rs[V].Node;
         fs::remove_all(F);
     }
-    CHECK(Rs[1].Patched == 1);
     CHECK(Rs[1].UnitBytes < (512u << 10));                    // the new 64 KiB, little else
-    // the patch member: frames (one per 8 MiB), its table naming different stretches of the base
-    const std::string U = Read(Rs[1].Unit);
-    const size_t M = U.find("patch/");
-    CHECK(M != std::string::npos);
-    std::vector<uint64_t> Starts;
-    {
-        const size_t End = U.find("PK\x01\x02");                // (the zip's directory: the stored members end before it)
-        auto Rd = [&](size_t At) { uint64_t V = 0; for (int I = 7; I >= 0; --I) V = V << 8 | static_cast<unsigned char>(U[At + I]); return V; };
-        const size_t Foot = End == std::string::npos ? 0 : End - 9;
-        const uint32_t Frames = static_cast<uint32_t>(Rd(Foot) & 0xFFFFFFFF);
-        CHECK(static_cast<uint32_t>(Rd(Foot + 5) & 0xFFFFFFFF) == 0x8F92EAB3);
-        CHECK(Frames == 11);                                   // 80 MiB and 64 KiB in 8 MiB frames
-        for (uint32_t K = 0; Frames == 11 && K < Frames; ++K) Starts.push_back(Rd(Foot - size_t(Frames) * 24 + size_t(K) * 24 + 8));
-    }
-    CHECK(Starts.size() == 11 && Starts.front() > Starts.back());      // (the first frame's bytes are the base's second half)
-    std::string CErr;
-    std::set<std::string> Made;
-    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
-    CHECK(CErr.empty());
-    for (int V = 0; V < 2; ++V)
-        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/Build " + std::to_string(V) + ".json"))["FILES"].items())
-            if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
+    CHECK(Proven(Rs[0].Node));
+    CHECK(Proven(Rs[1].Node));
+    // its record: the file is its parent's file, second half first (from 40 MiB on), then the first half, around the
+    // new 64 KiB and the eight bytes that changed
+    const std::string Rec = RecordOf(Rs[1].Unit);
+    const size_t Second = Rec.find("\t/data.pak\t4194304"), FirstHalf = Rec.find("\t/data.pak\t0..");
+    CHECK(Rec.find("\ndata.pak\t=\t") != std::string::npos && Second != std::string::npos && FirstHalf != std::string::npos && Second < FirstHalf);
     fs::remove_all(R);
 }
 
-// Teeth: the solid stream patched over the last stream only (it holds only the files new in its build: the files
-// changed here were last new two builds ago, in an older stream) stores them almost whole, and this fails.
-TEST(a_solid_stream_is_patched_over_the_packages_recent_streams_joined)
+// Teeth: small files changed two builds after they were new (their old bytes are not among the parent's NEW bytes, but
+// they are in the parent's anchor) stored almost whole, and this fails.
+TEST(small_files_changed_long_after_they_were_new_cost_their_change)
 {
     const std::string R = Root("solidjoin");
     auto S = Build::Table::Open(R + "/store");
@@ -444,28 +461,183 @@ TEST(a_solid_stream_is_patched_over_the_packages_recent_streams_joined)
         if (V == 2) for (int I = 0; I < 40; ++I) Files["a/file" + std::to_string(I) + ".dat"][777] ^= 0x5A;
         const std::string F = R + "/v" + std::to_string(V);
         for (const auto &[K, B] : Files) Put(F + "/" + K, B);
-        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitOptions O; O.Parent = Prev; O.FlatCache = R + "/flat";
         std::string Err;
         CHECK(Build::CommitFolder(F, R + "/pkg", "Build " + std::to_string(V), S.get(), &Rs[V], &Err, O));
         CHECK(Err.empty());
         Prev = Rs[V].Node;
     }
-    // build 2's stream: 40 files of 20,000 bytes each changed by a byte, patched over builds 0 and 1's streams joined
+    // build 2: 40 files of 20,000 bytes each changed by a byte, each its parent's file by path around that byte
     CHECK(Rs[2].UnitBytes < 60000);
-    std::string CErr;
-    std::set<std::string> Made;
-    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
-    CHECK(CErr.empty());
-    for (int V = 0; V < 3; ++V)
-        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/Build " + std::to_string(V) + ".json"))["FILES"].items())
-            if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
+    for (int V = 0; V < 3; ++V) CHECK(Proven(Rs[V].Node));
+    CHECK(RecordOf(Rs[2].Unit).find("a/file7.dat\t=\t/a/file7.dat\t0..") != std::string::npos);
     fs::remove_all(R);
 }
 
-// Teeth (decision 22, "the deltas have to reflect the actual version structure"): a base taken from a sibling branch
-// (whatever was built last: v1b over v1a's stream) makes v1b's unit small, and this fails; a base not followed up the
-// chain (v2's changed files last new in its grandparent v0) makes v2's unit big, and this fails.
-TEST(bases_come_from_a_versions_ancestors_only)
+// Teeth (decision 22 and SPEC_DELTA3's closure): bytes taken from a sibling branch (whatever was built last: v1b over
+// v1a's new bytes, or a file v1a happens to store) make v1b's delta small, or leave it leaning on v1a's delta, and this
+// fails; bytes of the parent's anchor not found because they were last new in the grandparent make v2's delta big, and
+// this fails.
+// A chain whose versions are prepared ahead (listed and hashed before the versions before them are committed, all at
+// once, sharing what they hash) is, byte for byte, the chain built one version at a time; and each commit knows by
+// recipe exactly the files it would have known in its turn.
+TEST(a_chain_prepared_ahead_is_the_chain_built_in_turn)
+{
+    struct Recipes : Build::FolderSource
+    {   // (a folder whose files say how they are made: by their bytes)
+        std::string Dir;
+        explicit Recipes(std::string F) : Build::FolderSource(F), Dir(std::move(F)) {}
+        std::string Recipe(const Build::SourceEntry &E) override { return "test:" + Read(Dir + "/" + E.Path); }
+    };
+    auto Noise = [](size_t N, uint32_t X) { std::string B(N, '\0'); for (auto &C : B) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; C = static_cast<char>(X); } return B; };
+    std::vector<std::map<std::string, std::string>> Vs(4);
+    for (int I = 0; I < 30; ++I) Vs[0]["a/f" + std::to_string(I) + ".dat"] = Noise(70000, 100 + I);
+    Vs[1] = Vs[0];
+    for (int I = 0; I < 12; ++I) Vs[1]["b/n" + std::to_string(I) + ".dat"] = Noise(70000, 500 + I);   // new in v1
+    Vs[2] = Vs[1];
+    for (int I = 0; I < 5; ++I) Vs[2]["a/f" + std::to_string(I) + ".dat"][999] ^= 0x41;              // changed in v2
+    Vs[2]["c/copy.dat"] = Vs[1]["b/n3.dat"];                                                         // v1's bytes, a new name
+    Vs[3] = Vs[2];
+    Vs[3].erase("b/n7.dat");
+    Vs[3]["d/back.dat"] = Vs[0]["a/f2.dat"];                                                         // v0's bytes again
+    auto Build2 = [&](const std::string &R, bool Ahead, std::vector<uint64_t> &Known) {
+        auto S = Build::Table::Open(R + "/store");
+        if (!S) { CHECK(false); return; }
+        std::vector<std::unique_ptr<Recipes>> Srcs;
+        for (size_t I = 0; I < Vs.size(); ++I)
+        {
+            const std::string F = R + "/src-" + std::to_string(I);
+            for (const auto &[K, V] : Vs[I]) Put(F + "/" + K, V);
+            Srcs.push_back(std::make_unique<Recipes>(F));
+        }
+        const auto Memo = Build::NewHashMemo();
+        std::vector<std::shared_ptr<Build::Prepared>> Ready(Vs.size());
+        if (Ahead)
+        {   // every version prepared before the first is committed, all at once
+            std::vector<std::thread> Ts;
+            for (size_t I = 0; I < Vs.size(); ++I)
+                Ts.emplace_back([&, I] { Build::CommitOptions Po; Po.Memo = Memo.get(); std::string E; Ready[I] = Build::Prepare(*Srcs[I], S.get(), &E, Po); });
+            for (auto &T : Ts) T.join();
+            for (const auto &P : Ready) CHECK(P != nullptr);
+        }
+        std::string Parent;
+        for (size_t I = 0; I < Vs.size(); ++I)
+        {
+            Build::CommitOptions O; O.Parent = Parent; O.FlatCache = R + "/flat"; O.Ready = Ready[I]; O.Memo = Ahead ? Memo.get() : nullptr;
+            Build::CommitResult Res;
+            std::string Err;
+            CHECK(Build::Commit(*Srcs[I], R + "/pkg", "v" + std::to_string(I), S.get(), &Res, &Err, O));
+            CHECK(Err.empty());
+            CHECK(Proven(Res.Node));
+            Known.push_back(Res.KnownByRecipe);
+            Parent = Res.Node;
+        }
+    };
+    const std::string Ra = Root("ahead-turn"), Rb = Root("ahead-ahead");
+    std::vector<uint64_t> Ka, Kb;
+    Build2(Ra, false, Ka);
+    Build2(Rb, true, Kb);
+    CHECK(Ka == Kb);
+    CHECK(Ka.size() == 4 && Ka[1] == 30 && Ka[2] == 38);   // (v1 knows v0's thirty; v2 all of v1's but the five it changed, and the copy)
+    size_t Files = 0;
+    for (const auto &X : fs::directory_iterator(Ra + "/pkg"))
+    {
+        if (!X.is_regular_file()) continue;
+        ++Files;
+        CHECK(Read(X.path().string()) == Read(Rb + "/pkg/" + X.path().filename().string()));
+    }
+    CHECK_EQ(Files, size_t(8));
+    fs::remove_all(Ra); fs::remove_all(Rb);
+}
+
+// Decision 30: a record names its base by the node's CID and nothing else. So the deltas below a version may go by
+// any file name: every file of the version is still made through the records alone, each base found by the node its
+// delta says it is of. (Teeth: a record that names its parent's file, or a reader that looks for one by name, fails
+// the moment the files are renamed.)
+TEST(a_record_names_its_base_node_and_no_file)
+{
+    const std::string R = Root("nameless");
+    auto S = Build::Table::Open(R + "/store");
+    if (!S) { CHECK(false); return; }
+    auto Noise = [](size_t N, uint32_t X) { std::string B(N, '\0'); for (auto &C : B) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; C = static_cast<char>(X); } return B; };
+    std::vector<std::map<std::string, std::string>> Vs(3);
+    for (int I = 0; I < 12; ++I) Vs[0]["a/f" + std::to_string(I) + ".dat"] = Noise(30000, 40 + I);
+    Vs[1] = Vs[0];
+    for (int I = 0; I < 4; ++I) Vs[1]["a/f" + std::to_string(I) + ".dat"][100] ^= 0x11;
+    Vs[2] = Vs[1];
+    for (int I = 2; I < 8; ++I) Vs[2]["a/f" + std::to_string(I) + ".dat"][20000] ^= 0x22;
+    std::vector<Build::CommitResult> Rs;
+    std::string Parent;
+    for (size_t I = 0; I < Vs.size(); ++I)
+    {
+        const std::string F = R + "/src-" + std::to_string(I);
+        for (const auto &[K, V] : Vs[I]) Put(F + "/" + K, V);
+        Build::CommitOptions O; O.Parent = Parent; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", "v" + std::to_string(I), S.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        Parent = Res.Node;
+        Rs.push_back(Res);
+    }
+    if (Rs.size() != 3) return;
+    for (const auto &X : Rs) CHECK(RecordOf(X.Unit).find(".vgtz") == std::string::npos);
+    CHECK(RecordOf(Rs[2].Unit).find("\nbase\tnode\t" + Rs[1].NodeCid + "\n") != std::string::npos);
+    fs::rename(Rs[0].Unit, R + "/pkg/zz-moved.vgtz");
+    fs::rename(Rs[1].Unit, R + "/pkg/aa-other.vgtz");
+    delta3::Reader Rd;
+    {   // DECISION 39: the version flattened at run time, from its records down the renamed chain: every file its bytes,
+        // each in parts of the deltas' new bytes alone (three deltas: three sources at most), and only its own files kept
+        std::string FE;
+        delta3::Reader::FlatStats Fs;
+        const auto Fm = Rd.flatten(Rs[2].Unit, FE, Rs[2].NodeCid, &Fs);
+        CHECK(Fm != nullptr);
+        CHECK_EQ(FE, std::string());
+        if (Fm)
+        {
+            CHECK_EQ(Fs.records, uint64_t(3));
+            size_t Flat = 0;
+            for (const auto &[K, V] : Vs[2])
+            {
+                const auto B = Rd.openFlat(Fm, K, FE);
+                if (!B) { CHECK(false); continue; }
+                std::string Got(static_cast<size_t>(B->size()), '\0');
+                if (B->preadAll(Got.data(), Got.size(), 0) && Got == V) ++Flat;
+            }
+            CHECK_EQ(Flat, Vs[2].size());
+            uint64_t P0 = 0, F0 = 0, B0 = 0, P1 = 0, F1 = 0, B1 = 0;
+            Rd.flatSize(Fm, P0, F0, B0);
+            Rd.flatKeep(Fm, { "a/f0.dat", "a/f5.dat" });
+            Rd.flatSize(Fm, P1, F1, B1);
+            CHECK(P0 >= Vs[2].size() && P1 == 2 && F1 < F0);
+            // a/f5 changed in v2 only (one byte): its old bytes before, one new byte, its old bytes after
+            CHECK(F1 >= 3 && F1 <= 8);
+            CHECK(Rd.openFlat(Fm, "a/f9.dat", FE) == nullptr);                 // (let go with the rest)
+        }
+        // another node's CID asked for: refused
+        CHECK(Rd.flatten(Rs[2].Unit, FE, Rs[1].NodeCid) == nullptr && FE.find(Rs[1].NodeCid) != std::string::npos);
+    }
+    size_t Right = 0;
+    for (const auto &[K, V] : Vs[2])
+    {
+        std::string Err;
+        const auto B = Rd.openByRecord(Rs[2].Unit, K, Err, Rs[2].NodeCid);
+        CHECK(B != nullptr);
+        if (!B) { CHECK_EQ(Err, std::string()); continue; }
+        std::string Got(static_cast<size_t>(B->size()), '\0');
+        if (B->preadAll(Got.data(), Got.size(), 0) && Got == V) ++Right;
+    }
+    CHECK_EQ(Right, Vs[2].size());
+    // ... and with the storage of a base gone, a read says which node has none
+    fs::remove(R + "/pkg/aa-other.vgtz");
+    delta3::Reader Rd2;
+    std::string Err;
+    CHECK(Rd2.openByRecord(Rs[2].Unit, "a/f9.dat", Err, Rs[2].NodeCid) == nullptr);
+    CHECK(Err.find("no storage of node " + Rs[1].NodeCid) != std::string::npos);
+    fs::remove_all(R);
+}
+
+TEST(a_delta_holds_everything_its_parent_does_not_and_nothing_of_a_sibling)
 {
     const std::string R = Root("ancestry");
     auto S = Build::Table::Open(R + "/store");
@@ -477,7 +649,7 @@ TEST(bases_come_from_a_versions_ancestors_only)
     auto Commit = [&](const std::map<std::string, std::string> &Files, const std::string &Label, const std::string &Parent) {
         const std::string F = R + "/src-" + Label;
         for (const auto &[K, V] : Files) Put(F + "/" + K, V);
-        Build::CommitOptions O; O.Parent = Parent; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitOptions O; O.Parent = Parent; O.FlatCache = R + "/flat";
         Build::CommitResult Res;
         std::string Err;
         CHECK(Build::CommitFolder(F, R + "/pkg", Label, S.get(), &Res, &Err, O));
@@ -495,12 +667,14 @@ TEST(bases_come_from_a_versions_ancestors_only)
     for (auto &[K, V] : A2) V[777] ^= 0x5A;
     const auto V2 = Commit(Join(A2, B), "v2", V1a.Node);           // A last new in v0, its grandparent
     CHECK(V2.UnitBytes < 60000);
-    std::string CErr;
-    std::set<std::string> Made;
-    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (P.State == 1) Made.insert(P.Cid);
-    CHECK(CErr.empty());
-    for (const char *L : { "v0", "v1a", "v1b", "v2" })
-        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/" + L + ".json"))["FILES"].items())
-            if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
+    // a third child of v0 with exactly v1a's files: the package stores every one of them already, in v1a's delta, a
+    // sibling's. It stores them again (findings A1, A2: a delta is closed over its base)
+    const auto V1c = Commit(Join(A, B), "v1c", V0.Node);
+    CHECK(V1c.UnitBytes > 700000);
+    for (const auto &N : { V0.Node, V1a.Node, V1b.Node, V1c.Node, V2.Node }) CHECK(Proven(N));
+    // ... so it stands without its siblings: their deltas gone, v1c is still made whole from v0's and its own
+    fs::remove(V1a.Unit); fs::remove(V1b.Unit); fs::remove(V2.Unit);
+    CHECK(Proven(V1c.Node));
+    CHECK(Proven(V0.Node));
     fs::remove_all(R);
 }

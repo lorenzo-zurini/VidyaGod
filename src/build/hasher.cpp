@@ -1,3 +1,4 @@
+#include "vgthreads.h"
 #include "hasher.h"
 #include "sha256x8.h"
 #include "cid.h"
@@ -106,7 +107,7 @@ Hashed HashBytes(const unsigned char *Base, uint64_t Size, unsigned Threads, std
     // piece (short, or the only one) is hashed alone. A file's mapped pages are dropped behind each batch.
     const size_t Whole = R.Size % Piece ? N - 1 : N;
     const size_t Batches = (Whole + Lanes - 1) / Lanes;
-    unsigned T = Threads ? Threads : std::max(1u, std::thread::hardware_concurrency());
+    unsigned T = Threads ? Threads : std::max(1u, vgthreads::Limit());
     T = static_cast<unsigned>(std::min<size_t>(T, std::max<size_t>(1, Batches)));
     std::atomic<size_t> Next{ 0 };
     std::vector<std::vector<uint64_t>> PieceFp(Fingerprints ? N : 0);

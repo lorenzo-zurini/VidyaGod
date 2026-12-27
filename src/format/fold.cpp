@@ -12,17 +12,19 @@
 namespace Fold
 {
 
+MapProbeFn &MapProbe() { static MapProbeFn F; return F; }
+
 namespace
 {
 
 const std::vector<std::string> &TypeKeys()
 {
-    static const std::vector<std::string> K = { "ZIP", "FILE", "DELTA", "CODED", "VIEW", "TREE", "CIDS", "DIR", "NODE", "EDIT", "REG", "VARS", "ENV",
+    static const std::vector<std::string> K = { "ZIP", "FILE", "DELTA", "CODED", "VIEW", "TREE", "CIDS", "MAP", "DIR", "NODE", "EDIT", "REG", "VARS", "ENV",
                                                 "DLL", "EXEC", "KEEP", "INTO" };
     return K;
 }
 
-bool IsContent(const std::string &T) { return T == "ZIP" || T == "FILE" || T == "DELTA" || T == "CODED" || T == "VIEW" || T == "TREE" || T == "CIDS" || T == "DIR"; }
+bool IsContent(const std::string &T) { return T == "ZIP" || T == "FILE" || T == "DELTA" || T == "CODED" || T == "VIEW" || T == "TREE" || T == "CIDS" || T == "MAP" || T == "DIR"; }
 
 std::string Lower(std::string S)
 {
@@ -378,9 +380,60 @@ json RegTree(const json &L)
     return Out;
 }
 
+//The TAKE graph of one launch (its end and its parts), for decision 29's maps: a node's chain may be mounted as its map
+//only when it is PRIVATE, the node reached from one parent and every node below it reached only from inside it (a node another path also reaches is composed
+//as before: the history rule, a carried value never overriding a newer version of itself, needs its slots). Every NODE
+//layer counts, whatever its WHEN (more sharing, fewer maps: never a wrong one).
+struct ChainGraph
+{
+    std::unordered_map<std::string, std::vector<std::string>> Kids;
+    std::unordered_map<std::string, std::set<std::string>> Parents;
+    std::unordered_map<std::string, std::vector<std::string>> Below;     // a node's private chain (nodes below it); absent: not private
+    std::unordered_set<std::string> Shared;
+    ChainGraph(const Library &Lib, const std::vector<std::string> &Roots)
+    {
+        std::vector<std::string> Todo = Roots;
+        std::unordered_set<std::string> Seen(Roots.begin(), Roots.end());
+        while (!Todo.empty())
+        {
+            const std::string C = std::move(Todo.back()); Todo.pop_back();
+            const Library::Entry *E = Lib.Find(C);
+            if (!E || !E->Node || !E->Node->contains("LAYERS")) continue;
+            for (const auto &L : (*E->Node)["LAYERS"])
+            {
+                if (!L.is_object() || !L.contains("NODE") || !L["NODE"].is_string()) continue;
+                const std::string K = L["NODE"].get<std::string>();
+                Kids[C].push_back(K);
+                Parents[K].insert(C);
+                if (Seen.insert(K).second) Todo.push_back(K);
+            }
+        }
+    }
+    //The nodes below Cid when its chain is private (else null)
+    const std::vector<std::string> *Private(const std::string &Cid)
+    {
+        if (const auto B = Below.find(Cid); B != Below.end()) return &B->second;
+        if (Shared.count(Cid)) return nullptr;
+        if (const auto Ps = Parents.find(Cid); Ps != Parents.end() && Ps->second.size() > 1) { Shared.insert(Cid); return nullptr; }   // (itself reached two ways)
+        std::vector<std::string> Sub;
+        std::unordered_set<std::string> In{ Cid };
+        std::vector<std::string> Todo{ Cid };
+        while (!Todo.empty())
+        {
+            const std::string C = std::move(Todo.back()); Todo.pop_back();
+            if (const auto K = Kids.find(C); K != Kids.end())
+                for (const std::string &X : K->second) if (In.insert(X).second) { Sub.push_back(X); Todo.push_back(X); }
+        }
+        for (const std::string &X : Sub)
+            for (const std::string &P : Parents[X]) if (!In.count(P)) { Shared.insert(Cid); return nullptr; }
+        return &(Below[Cid] = std::move(Sub));
+    }
+};
+
 class Composer
 {
 public:
+    ChainGraph *Graph = nullptr;                                            // (decision 29: set by the resolve)
     Composer(const Library &L, const Vars &Wv, bool ExecOnly, const std::set<std::string> *Members, const std::set<std::string> *Selected)
         : Lib(L), Wv(Wv), ExecOnly(ExecOnly), Members(Members), Selected(Selected) {}
 
@@ -606,6 +659,41 @@ public:
         ++OnPath[Cid];
         struct Leave { std::unordered_map<std::string, int> &M; const std::string &C; ~Leave() { if (--M[C] == 0) M.erase(C); } } L_{ OnPath, Cid };
         std::vector<Slot> Res;
+        //GEN 10 (PLAN_REBUILD 4d, decision 29): a node whose tree carries its whole map, its chain holding nothing but files
+        //and private to it (ChainGraph), is one MAP layer per root of it: its chain is not composed nor its lists read from its
+        //nodes' files (a thousand versions deep: a thousand layers otherwise); the library's nodes are still walked in
+        //memory (Phase1Walk, ChainGraph), and its chain's nodes counted as in the launch
+        const std::vector<std::string> *Chain = Graph ? Graph->Private(Cid) : nullptr;
+        //(a map's own word that its chain is plain is a peer's: the chain's nodes are here, in the library, and are asked.
+        //A chain with anything but files in it, REG, VARS, ENV, EXEC, a condition, is composed node by node, or those
+        //would be dropped without a word)
+        const auto PlainNode = [&](const std::string &C) {
+            const Library::Entry *N = Lib.Find(C);
+            if (!N || !N->Node || !N->Node->contains("LAYERS") || !(*N->Node)["LAYERS"].is_array()) return false;   // (not here: not known plain)
+            for (const json &L : (*N->Node)["LAYERS"])
+            {
+                // what LABEL, TAKE and FILES lower to, and nothing else: a NODE taken whole (with what the node's own
+                // FILES remove of it), the node's own files (not a WHEN branch's), a file its FILES remove
+                const std::string T = TypeOf(L);
+                if (L.contains("WHEN")) return false;
+                if (T == "NODE" && !L.contains("TAKE") && !L.contains("TARGET")) continue;
+                if (T == "CIDS" && !(L.contains("SUB") && L["SUB"].is_number_integer() && L["SUB"].get<int64_t>() >= 0)) continue;
+                if (T == "EDIT" && L["EDIT"].is_array() && L["EDIT"].size() == 1 && L["EDIT"][0].is_object() && L["EDIT"][0].size() == 1 && L["EDIT"][0].value("MODE", std::string()) == "Delete"
+                    && L.contains("TARGET") && L["TARGET"].is_string() && L["TARGET"].get<std::string>().rfind("FILES/", 0) == 0) continue;
+                return false;
+            }
+            return true;
+        };
+        const bool PlainChain = Chain && PlainNode(Cid) && std::all_of(Chain->begin(), Chain->end(), PlainNode);
+        if (const std::vector<json> *Ms = PlainChain ? MapLayers(*E, Cid) : nullptr)
+        {
+            for (const std::string &A : *Chain) ++Count[A];                  // (its chain's nodes are in the launch: WHEN, INTO)
+            if (!ExecOnly)
+                for (size_t I = 0; I < Ms->size(); ++I)
+                    Res = Combine(std::move(Res), { Slot{ "MAP", &(*Ms)[I], static_cast<int>(I), Key, Cid, E->Dir, Prefix, Through, Depth, {}, {} } }, Key, true);
+            Memo[Key] = Res;
+            return Res;
+        }
         for (int I = 0; I < static_cast<int>(Layers.size()); ++I)
         {
             const json &L = Layers[I];
@@ -640,9 +728,28 @@ public:
         return Res;
     }
 
+    //A gen 10 node's MAP layers, when its tree (its file's name, the leading dots dropped, .vgtz, beside it) maps this very
+    //node whole and files only (MapProbe: the application's, delta3.h), else null. Made once per node.
+    const std::vector<json> *MapLayers(const Library::Entry &E, const std::string &Cid)
+    {
+        if (const auto M = Maps.find(Cid); M != Maps.end()) return M->second.empty() ? nullptr : &M->second;
+        std::vector<json> &Out = Maps[Cid];
+        if (!E.Node || !E.Node->contains("GEN10") || !(*E.Node)["GEN10"].contains("FILE") || E.Dir.empty()) return nullptr;
+        const std::string File = Str((*E.Node)["GEN10"]["FILE"]);
+        std::string Stem = File.size() > 5 && File.compare(File.size() - 5, 5, ".json") == 0 ? File.substr(0, File.size() - 5) : File;
+        while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
+        std::vector<std::string> Roots;
+        if (Stem.empty() || !MapProbe() || !MapProbe()(E.Dir + "/" + Stem + ".vgtz", Cid, Roots)) return nullptr;
+        for (size_t I = 0; I < Roots.size(); ++I)
+            Out.push_back({ {"MAP", File}, {"PART", static_cast<int64_t>(I)}, {"TARGET", Roots[I].empty() ? std::string("FILES") : "FILES/" + Roots[I]} });
+        if (Out.empty()) Out.push_back({ {"MAP", File}, {"PART", 0}, {"TARGET", "FILES"} });   // (no file at all: an empty layer)
+        return &Out;
+    }
+
     const Library &Lib;
     const Vars &Wv;
     const bool ExecOnly;
+    std::unordered_map<std::string, std::vector<json>> Maps;                 // a node's MAP layers (empty: none)
     const std::set<std::string> *Members;                                   // phase 0: the composition's nodes
     const std::set<std::string> *Selected;                                  // the parts selected for the launch (WHEN presence)
     std::unordered_map<std::string, int> Count;                             // compositions per node
@@ -1011,6 +1118,9 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
     //variable a layer WHEN read has another value there, it is composed again with those. Values that never settle (a
     //declaration that is on only while its own condition is off) are refused, naming the variables.
     std::vector<Vars> VarsBefore;
+    std::vector<std::string> GraphRoots{ Root };
+    GraphRoots.insert(GraphRoots.end(), Grafts.begin(), Grafts.end());
+    ChainGraph Chains(Lib, GraphRoots);
     for (int VarRound = 0;; ++VarRound)
     {
         Members.clear(); Before.clear();
@@ -1018,6 +1128,7 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
         for (int Round = 0; Round < MembershipRounds; ++Round)
         {
             X = std::make_unique<Composer>(Lib, Wv, ExecOnly, &Members, &Selected);
+            X->Graph = &Chains;
             Res = X->Compose(Root, nullptr, std::string());
             //Parts follow the end, each after what it goes into (ApplyGrafts' order: a part after its target, siblings by CID).
             for (const auto &G : Grafts) Res = X->Combine(std::move(Res), X->Compose(G, nullptr, std::string()), OccKey(G, nullptr, std::string()), true);
@@ -1086,6 +1197,7 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
             if ((S.Kind == "DELTA" || S.Kind == "CODED" || S.Kind == "VIEW" || S.Kind == "TREE") && L.contains("BASE_SOURCES")) It.BaseSources = L["BASE_SOURCES"];
             if ((S.Kind == "CODED" || S.Kind == "VIEW") && L.contains("SIDES")) It.Sides = L["SIDES"];
             if (S.Kind == "CIDS") It.Files = { {"SUB", L.value("SUB", -1)}, {"PART", L.value("PART", 0)} };   // gen 10: which list of its node's file
+            if (S.Kind == "MAP") It.Files = { {"PART", L.value("PART", 0)} };   // gen 10: which root of its node's map
             if (S.Kind == "CODED")
             {   //a coded stream: its format's description (the layer's own) and the name it appears by
                 It.Description = L.contains("DESCRIPTION") ? L["DESCRIPTION"] : json();

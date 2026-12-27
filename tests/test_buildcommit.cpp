@@ -2,10 +2,13 @@
 // The engine's own CID cache, which knows nothing of the builder, must find every file the node names made by the unit
 // and checked (made and hashed); a second commit of the same bytes must need no storage at all; and the same folder
 // must give the same bytes twice.
+#include "d3proof.h"
+#include "delta3.h"
 #include "vgtest.h"
+#include <functional>
 #include "cid.h"
-#include "cidcache.h"
 #include "commit.h"
+#include "plan.h"
 #include "node10.h"
 #include "store.h"
 #include "source.h"
@@ -14,6 +17,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -88,23 +93,37 @@ std::vector<ZipMember> Members(const std::string &Zip)
         const std::string Name = Zip.substr(At + 30, NameLen);
         const size_t Data = At + 30 + NameLen + Extra;
         Out.push_back({ Name, Crc, Zip.substr(Data, Size) });
-        if (Name == "TREE.txt.zst")
-        {   // (the table, compressed: given back as the text, first, by the name a reader asks for)
+        if (Name == "RECORD.txt.zst")
+        {   // (the record, compressed: given back as its text, by the name a reader asks for)
             const std::string &C = Out.back().Data;
             std::string T(ZSTD_getFrameContentSize(C.data(), C.size()), '\0');
             T.resize(ZSTD_decompress(T.data(), T.size(), C.data(), C.size()));
-            Out.back() = { "TREE.txt", Build::Crc32(0, T.data(), T.size()), T };
+            Out.back() = { "RECORD.txt", Build::Crc32(0, T.data(), T.size()), T };
         }
         At = Data + Size;
     }
     return Out;
 }
 
+// The proof (d3proof.h): from the package folder alone, the node's state worked out again from the node files and held
+// against the delta's map (paths, kinds, sizes, links, owners), every file made by the reader through WHERE and through
+// the records alone and hashed against its CID. It is the builder's own judge of its own output, read back by another
+// path (the reader), not the launch: the numbering a launch uses is held against the delta in the repack test below.
+bool EngineMakesEveryFile(const std::string &Node, const std::string &, const std::string &)
+{
+    Build::D3::Prover P;
+    Build::D3::Prover::Result Res;
+    std::string Err;
+    const bool Ok = P.Node(Node, &Res, Err);
+    if (!Ok) std::fprintf(stderr, "    proof: %s\n", Err.c_str());
+    return Ok;
+}
+
 } // namespace
 
 // Teeth: a node naming a CID its unit does not make (a skipped line, a wrong add member, a seek table or zip CRC
 // off by a byte), an escape missed in an address, a mode, folder or link dropped, or a node not in canonical bytes:
-// each fails here, because the engine's cache, not the builder, is the judge.
+// each fails here: the delta is read back by the reader and held against the node files (d3proof.h).
 TEST(commit_folder_makes_every_file_the_engine_can_produce_and_check)
 {
     const std::string R = Root("make");
@@ -130,36 +149,52 @@ TEST(commit_folder_makes_every_file_the_engine_can_produce_and_check)
     CHECK(Files["data/readme-link"]["LINK"] == "../readme.txt");
     CHECK(Files["data/big.bin"][1] == Cid::OfFile(F + "/data/big.bin"));
 
-    std::set<std::string> Need;
-    for (const auto &[K, V] : Files.items()) if (V.is_array()) Need.insert(V[1].get<std::string>());
-    std::string CErr;
-    const auto Produced = CidCache::Folder(R + "/pkg", R + "/cache", &CErr, true);
-    CHECK(CErr.empty());
-    std::map<std::string, int> State;
-    for (const auto &P : Produced) State[P.Cid] = std::max(State[P.Cid], P.State);
-    for (const std::string &C : Need) CHECK(State.count(C) && State[C] == 1);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache"));
 
-    // The unit itself, read independently: TREE.txt first, its lines in bytewise address order, every member's CRC.
+    // The delta itself, read independently: its two members in the format's order (decision 38: its record and its new
+    // bytes, nothing that names another delta), every member's CRC, the record's entries in bytewise path order: one for
+    // each file, and a line for the folder and for the link (the record is the whole of the version's change).
     const auto Ms = Members(Read(Res.Unit));
-    CHECK(!Ms.empty() && Ms[0].Name == "TREE.txt");
-    for (const auto &M : Ms) CHECK(Build::Crc32(0, M.Data.data(), M.Data.size()) == M.Crc);
+    CHECK(Ms.size() == 2 && Ms[0].Name == "RECORD.txt" && Ms[1].Name == "NEW.zst");
+    for (const auto &M : Ms) if (M.Name != "RECORD.txt") CHECK(Build::Crc32(0, M.Data.data(), M.Data.size()) == M.Crc);
     if (!Ms.empty())
     {
-        std::vector<std::string> Addr;
-        size_t P = Ms[0].Data.find('\n') + 1;
-        CHECK(Ms[0].Data.substr(0, P) == "VGTREE 2\n");
-        while (P < Ms[0].Data.size()) { const size_t E = Ms[0].Data.find('\n', P); const std::string L = Ms[0].Data.substr(P, E - P); const size_t T1 = L.find('\t'); Addr.push_back(L.substr(T1 + 1, L.find('\t', T1 + 1) - T1 - 1)); P = E + 1; }
-        CHECK(Addr.size() == 7);                             // (six small files, each a range of the one solid stream)
-        CHECK(std::is_sorted(Addr.begin(), Addr.end()));
-        CHECK(Ms[0].Data.find("\nnew\t#solid\t") != std::string::npos && std::count(Ms[0].Data.begin(), Ms[0].Data.end(), '\n') == 8);
+        const std::string &T = Ms[0].Data;
+        CHECK(T.rfind("VGDELTA 3\nnode\t" + Res.NodeCid + "\nplain\nroot\n\n", 0) == 0);   // (its head: files only, all under one root)
+        CHECK(T.find("\nbase\t") == std::string::npos);                     // (a root: everything it has is its own)
+        delta3::Record Rec;
+        std::string PErr;
+        CHECK(delta3::ParseRecord(T, Rec, PErr));                            // (which refuses entries out of path order)
+        CHECK(Rec.entries.size() == 9);
+        CHECK(T.find("\ndata/copy.bin\t=\t./data/big.bin\t0.." + std::to_string(3 * Cid::PieceBytes + 1234) + "\n") != std::string::npos);   // the same bytes: stored once
+        CHECK(T.find("\nempty.dat\t=\n") != std::string::npos);
+        CHECK(T.find("\nodd/a%23b%3Ac%25d.txt\t=\tnew\t") != std::string::npos);
+        CHECK(T.find("\nsaves/\n") != std::string::npos && T.find("\ndata/readme-link\t->\t../readme.txt\n") != std::string::npos);
+        CHECK(T.find("bafk") == T.rfind("bafk") && T.find("Qm") == std::string::npos);   // (no CID but its node's: a file's is in the node)
     }
 
-    // A second commit of the same bytes: the store knows they are made, so no unit at all.
+    // A second commit of the same bytes with no parent: a root stands alone, so it stores them again (SPEC_DELTA3: a
+    // delta is closed over its base, and a root has none), and is made whole from its own delta.
     Build::CommitResult Again;
     CHECK(Build::CommitFolder(F, R + "/pkg", "Game 1.0 again", Store.get(), &Again, &Err));
-    CHECK(Again.Unit.empty());
-    CHECK(Again.NewFiles == 0);
-    CHECK(!fs::exists(R + "/pkg/Game 1.0 again.vgtz"));
+    CHECK(!Again.Unit.empty());
+    CHECK(Again.NewFiles == 6);
+    CHECK(EngineMakesEveryFile(Again.Node, R + "/pkg", R + "/cache"));
+    {
+        std::vector<delta3::Listed> Es;
+        std::string LErr;
+        CHECK(delta3::List(Again.Unit, Again.NodeCid, Es, LErr) && !Es.empty());
+        delta3::Reader Rd2;
+        const auto Fm2 = Rd2.flatten(Again.Unit, LErr, Again.NodeCid);
+        CHECK(Fm2 != nullptr);
+        for (const delta3::Listed &E : Es)
+            if (E.kind == 0 && Fm2)
+            {   // (every part of every file its own new bytes)
+                std::vector<delta3::Reader::FlatPartInfo> Ps;
+                CHECK(Rd2.flatParts(Fm2, E.path, Ps));
+                for (const auto &P2 : Ps) CHECK(P2.kind == 'n' && P2.delta == Again.Unit);
+            }
+    }
     CHECK(Build::CommitFolder(F, R + "/pkg", "Game 1.0", Store.get(), &Again, &Err) == false);   // never overwrites
     // Another package is whole on its own: the same bytes are made again there, not borrowed from this one.
     Build::CommitResult Other;
@@ -290,19 +325,18 @@ TEST(a_container_is_decoded_proven_and_its_members_stored_as_files)
     CHECK(Res.Members == Files.size());
     const auto Ms = Members(Read(Res.Unit));
     std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    CHECK(Tree.find("\nenc\tZIP\tZIP\t") != std::string::npos);
-    CHECK(Tree.find("\ncoded\tgame.pk3\t") != std::string::npos);
-    CHECK(Tree.find("\npieces\tgame.pk3#ZIP\t") != std::string::npos);
-    CHECK(Tree.find("\nrange\tgame.pk3#ZIP:data/level3.txt\t") != std::string::npos);
-    CHECK(Tree.find("\nrange\tgame.pk3#ZIP:maps/a%23b.txt\t") != std::string::npos);
-    CHECK(Tree.find("zcopy.pk3") == std::string::npos);
-    // the engine makes the zip back, bit for bit, from what the unit holds
-    const std::string ZipCid = nlohmann::ordered_json::parse(Read(Res.Node))["FILES"]["game.pk3"][1].get<std::string>();
-    std::string CErr;
-    std::map<std::string, int> State;
-    for (const auto &P : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) State[P.Cid] = std::max(State[P.Cid], P.State);
-    CHECK(CErr.empty());
-    CHECK(State.count(ZipCid) && State[ZipCid] == 1);
+    // the record says it as it is: the zip is closed from its content and its record by whatever closes ZIP records of
+    // that layout (never a plugin's name); the content is the bytes between members and the members; each member is
+    // new bytes; the second copy is the first, part by part
+    CHECK(Tree.find("\ngame.pk3\t=\tZIP/") != std::string::npos && Tree.find("\tgame.pk3#ZIP\tgame.pk3#ZIP#rec\n") != std::string::npos);
+    CHECK(Tree.find("\nplugin\t") == std::string::npos && Tree.find("\nenc\t") == std::string::npos);
+    CHECK(Tree.find("\ngame.pk3#ZIP\t") != std::string::npos && Tree.find("\t./game.pk3#ZIP#gap\t0..") != std::string::npos && Tree.find("\t./game.pk3#ZIP:data/level3.txt\t0..") != std::string::npos);
+    CHECK(Tree.find("\ngame.pk3#ZIP:data/level3.txt\t") != std::string::npos);
+    CHECK(Tree.find("\ngame.pk3#ZIP:maps/a%23b.txt\t5000\t") != std::string::npos);
+    CHECK(Tree.find("\nzcopy.pk3\t=\t./game.pk3\t0..") != std::string::npos);
+    CHECK(Tree.find("\nzcopy.pk3#ZIP:readme.txt\t10\t") != std::string::npos && Tree.find("\t=\t./game.pk3#ZIP:readme.txt\t0..10\n") != std::string::npos);
+    // the reader makes both zips back, bit for bit, from what the delta holds (through its map, and through its record)
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
 
@@ -316,7 +350,8 @@ TEST(side_inputs_are_looked_for_where_the_rules_say)
 {
     using V = std::vector<std::vector<std::string>>;
     const auto Is = Build::SideCandidates("ISCAB", "disk1/data2.cab");
-    CHECK(Is && *Is == V({ { "disk1/data1.hdr", "*/data1.hdr" } }));
+    // (beside it first, then in a sibling folder; the rules of the archive round add more places after these)
+    CHECK(Is && Is->size() == 1 && !(*Is)[0].empty() && (*Is)[0][0] == "disk1/data1.hdr" && std::find((*Is)[0].begin(), (*Is)[0].end(), "*/data1.hdr") != (*Is)[0].end());
     const auto Bx = Build::SideCandidates("BXF", "chr/c1000.tpfbdt.patch");
     CHECK(Bx && *Bx == V({ { "chr/c1000.tpfbhd.patch" } }));
     const auto Bi = Build::SideCandidates("BIFFKEY", "data/AREA.BIF");                 // (any case: the rule's own)
@@ -368,6 +403,7 @@ void MakePck(unsigned N, std::string *Pck, std::string *Tab)
         W(*Tab, Pck->size(), 2, false);
         const unsigned Seed = K * 13 + 1;
         *Pck += static_cast<char>(K % 5);
+        for (int J = 0; J < 5; ++J) { *Pck += '\xFE'; *Pck += '\xD2'; }   // (drawn down past its 32nd row, as X-COM's frames are: the plugin asks it)
         for (unsigned I = 0; I < 20 + Seed % 30; ++I)
         {
             if (I % 7 == 3) { *Pck += '\xFE'; *Pck += static_cast<char>(1 + (Seed + I) % 40); }
@@ -419,18 +455,6 @@ std::string Zstd(const std::string &In, const std::string &Dict = std::string())
     return Out;
 }
 
-// Every CID the node's FILES name, made by the package's storage and checked by the engine's own cache
-bool EngineMakesEveryFile(const std::string &Node, const std::string &Pkg, const std::string &Cache)
-{
-    std::string CErr;
-    std::map<std::string, int> State;
-    for (const auto &X : CidCache::Folder(Pkg, Cache, &CErr, true)) State[X.Cid] = std::max(State[X.Cid], X.State);
-    if (!CErr.empty()) return false;
-    for (const auto &[Path, V] : nlohmann::ordered_json::parse(Read(Node))["FILES"].items())
-        if (V.is_array() && V.size() > 1 && V[1].is_string() && !(State.count(V[1].get<std::string>()) && State[V[1].get<std::string>()] == 1))
-            return false;
-    return true;
-}
 }
 
 // Teeth: a format with a side input decoded without it (refused), its side found in the wrong folder or case, a coded or
@@ -460,30 +484,86 @@ TEST(a_container_reads_its_side_input_and_its_line_names_it)
     const Build::Hashed HBhd = Build::HashBytes(reinterpret_cast<const unsigned char *>(Bhd.data()), Bhd.size(), 1);
     const Build::Hashed HTab = Build::HashBytes(reinterpret_cast<const unsigned char *>(Tab.data()), Tab.size(), 1);
     const Build::Hashed HPck = Build::HashBytes(reinterpret_cast<const unsigned char *>(Pck.data()), Pck.size(), 1);
-    const size_t Coded = Tree.find("\ncoded\tchr/c1000.tpfbdt\t");
-    CHECK(Coded != std::string::npos && Tree.substr(Coded, Tree.find('\n', Coded + 1) - Coded).ends_with("," + HBhd.Cid));
-    // the pack read in place with its index: its members' lines written (ranges of it, named by the index), no open
-    // line left for a reader to list and hash again; its encoding declared before the lines
-    CHECK(Tree.find("\nopen\t") == std::string::npos);
-    CHECK(Tree.find("\nenc\tXCOMPCK\t") != std::string::npos);
-    CHECK(Tree.find("\nrange\tunits/XCOM.PCK#XCOMPCK:") != std::string::npos && Tree.find("\t" + HPck.Cid + "\t") != std::string::npos);
-    CHECK(Tree.find("\nenc\tXCOMPCK\t") < std::min(Tree.find("\ncoded\t"), Tree.find("\nnew\t")));   // (declarations first)
-    (void)HTab;
-    {   // every member line made by the engine from the unit alone (a range off by a byte makes another CID: refused)
-        std::set<std::string> Want;
-        for (size_t At = Tree.find("\nrange\tunits/XCOM.PCK#XCOMPCK:"); At != std::string::npos; At = Tree.find("\nrange\tunits/XCOM.PCK#XCOMPCK:", At + 1))
-        {
-            size_t F = At + 1;
-            for (int K = 0; K < 3; ++K) F = Tree.find('\t', F) + 1;
-            Want.insert(Tree.substr(F, Tree.find('\t', F) - F));
-        }
-        CHECK(Want.size() > 100);
-        std::string CErr;
-        std::set<std::string> Made;
-        for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache3", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
-        for (const std::string &C : Want) CHECK(Made.count(C) == 1);
+    // the container's line names its side input, by its path, after its content and record
+    CHECK(Tree.find("\nchr/c1000.tpfbdt\t=\tBXF/") != std::string::npos && Tree.find("\tchr/c1000.tpfbdt#BXF\tchr/c1000.tpfbdt#BXF#rec\tchr/c1000.tpfbhd\n") != std::string::npos);
+    // the pack read in place with its index: it stays a file of new bytes, each member (named by the index) a range of
+    // it, by its path: nothing for a reader to list again
+    {   // (one stretch of the new bytes, wherever the version's stream put it)
+        const size_t Q = Tree.find("\nunits/XCOM.PCK\t=\tnew\t");
+        CHECK(Q != std::string::npos);
+        unsigned long long Ra = 0, Rb = 0;
+        CHECK(Q != std::string::npos && std::sscanf(Tree.c_str() + Q + 22, "%llu..%llu", &Ra, &Rb) == 2 && Rb - Ra == Pck.size());
+        CHECK(Q != std::string::npos && Tree.substr(Q, Tree.find('\n', Q + 1) - Q) == "\nunits/XCOM.PCK\t=\tnew\t" + std::to_string(Ra) + ".." + std::to_string(Rb));
     }
-    CHECK(Tree.find("\nrange\tchr/c1000.tpfbdt#BXF:") != std::string::npos);
+    CHECK(Tree.find("\t" + HPck.Cid) == std::string::npos);                 // (the pack's CID is its node's to say)
+    (void)HTab; (void)HBhd;
+    {   // every member a range of the pack, each made by the reader from the delta alone and hashed to the CID its line says
+        size_t N = 0;
+        delta3::Reader Rd;
+        for (size_t At = Tree.find("\nunits/XCOM.PCK#XCOMPCK:"); At != std::string::npos; At = Tree.find("\nunits/XCOM.PCK#XCOMPCK:", At + 1))
+        {
+            const size_t E = Tree.find('\n', At + 1);
+            const std::string L = Tree.substr(At + 1, E - At - 1);
+            const size_t T1 = L.find('\t'), T2 = L.find('\t', T1 + 1), T3 = L.find('\t', T2 + 1);
+            CHECK(L.find("\t=\t./units/XCOM.PCK\t", T3) == T3);
+            std::string OErr;
+            const auto S = Rd.openByRecord(Res.Unit, L.substr(0, T1), OErr, Res.NodeCid);
+            std::string B(S ? static_cast<size_t>(S->size()) : 0, '\0');
+            CHECK(S && S->preadAll(B.data(), B.size(), 0) && Build::HashBytes(reinterpret_cast<const unsigned char *>(B.data()), B.size(), 1).Cid == L.substr(T2 + 1, T3 - T2 - 1));
+            ++N;
+        }
+        CHECK(N > 100);
+    }
+    CHECK(Tree.find("\nchr/c1000.tpfbdt#BXF:") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: a side input found in another version of the package (Metro 2033: the header of one depot's archives is a
+// file of the other depot) stored at its bare path, where the version's records then show a file its node never
+// listed; or not stored at all, so nothing makes the container.
+TEST(a_side_input_from_another_version_is_a_part_and_no_file_of_this_one)
+{
+    const std::string R = Root("sideelse");
+    std::string Bhd, Bdt;
+    MakeBxf({ { "chr\\c1000.flver", Noise(5000, 1) }, { "chr\\c1000.tpf", Noise(70000, 2) }, { "chr\\c1000.hkx", "x" } }, &Bhd, &Bdt);
+    Put(R + "/src/chr/c1000.tpfbdt", Bdt);
+    Put(R + "/src/readme.txt", "hello");
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    const Build::Hashed HBhd = Build::HashBytes(reinterpret_cast<const unsigned char *>(Bhd.data()), Bhd.size(), 1);
+    int Asked = 0;
+    O.ElsewhereSide = [&](const std::string &Path, std::string *Cid, uint64_t *Size, std::string *Real, std::shared_ptr<Build::Flat> *Bytes) {
+        if (Path != "chr/c1000.tpfbhd") return false;
+        ++Asked;
+        *Cid = HBhd.Cid; *Size = Bhd.size(); *Real = "chr/c1000.tpfbhd";
+        *Bytes = std::make_shared<Build::Flat>(reinterpret_cast<const unsigned char *>(Bhd.data()), Bhd.size(), -1, false);
+        return true; };
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Elsewhere", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty());
+    CHECK(Asked == 1 && Res.SidesElsewhere == 1 && Res.Decoded == 1 && Res.SideMissing == 0 && Res.Refused == 0);
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    // the container's line names the header as a part; the header has a line of its own there, with its size and CID
+    CHECK(Tree.find("\tchr/c1000.tpfbdt#BXF\tchr/c1000.tpfbdt#BXF#rec\tchr/c1000.tpfbhd#side\n") != std::string::npos);
+    CHECK(Tree.find("\nchr/c1000.tpfbhd#side\t" + std::to_string(Bhd.size()) + "\t" + HBhd.Cid + "\t=\t") != std::string::npos);
+    CHECK(Tree.find("\nchr/c1000.tpfbhd\t") == std::string::npos);
+    {   // the version, as its records list it, has the two files its node lists and nothing else
+        delta3::Reader Rd;
+        std::string FErr;
+        const auto Fm = Rd.flatten(Res.Unit, FErr, Res.NodeCid);
+        std::vector<delta3::Listed> Ls;
+        CHECK(Fm && Rd.flatList(Fm, Ls, FErr));
+        std::vector<std::string> Files;
+        for (const delta3::Listed &L : Ls) if (L.kind == 0) Files.push_back(L.path);
+        CHECK(Files == std::vector<std::string>({ "chr/c1000.tpfbdt", "readme.txt" }));
+        // and the header is made from the delta alone
+        const auto S = Rd.openByRecord(Res.Unit, "chr/c1000.tpfbhd#side", FErr, Res.NodeCid);
+        std::string B(S ? static_cast<size_t>(S->size()) : 0, '\0');
+        CHECK(S && S->preadAll(B.data(), B.size(), 0) && B == Bhd);
+    }
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -513,10 +593,11 @@ TEST(a_side_inside_a_container_decoded_later_is_waited_for)
     const auto Ms = Members(Read(Res.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
     const Build::Hashed HDict = Build::HashBytes(reinterpret_cast<const unsigned char *>(Dict.data()), Dict.size(), 1);
-    const size_t C1 = Tree.find("\ncoded\tModel/a.bfres.zs\t");
-    CHECK(C1 != std::string::npos && Tree.find("\tZSTDDICT\t", C1) < Tree.find('\n', C1 + 1) && Tree.substr(C1, Tree.find('\n', C1 + 1) - C1).ends_with("," + HDict.Cid));
-    const size_t C0 = Tree.find("\ncoded\tPack/ZsDic.pack.zs\t");
-    CHECK(C0 != std::string::npos && Tree.find("\tZSTD\t", C0) < Tree.find('\n', C0 + 1));
+    (void)HDict;
+    // the file's line names the dictionary where it is: a member of a container inside a container
+    CHECK(Tree.find("\nModel/a.bfres.zs\t=\tZSTDDICT/") != std::string::npos && Tree.find("\tModel/a.bfres.zs#ZSTDDICT#rec\tPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\n") != std::string::npos);
+    CHECK(Tree.find("\nPack/ZsDic.pack.zs\t=\tZSTD/") != std::string::npos);
+    CHECK(Tree.find("\nPack/ZsDic.pack.zs#ZSTD:data\t") != std::string::npos && Tree.find("\t=\tSARC/") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     // the next build: the dictionary's container unchanged (made already), the file that needs it changed
     Put(R + "/b2/Pack/ZsDic.pack.zs", Zstd(Sarc));
@@ -528,9 +609,10 @@ TEST(a_side_inside_a_container_decoded_later_is_waited_for)
     CHECK(Res2.Decoded == 1 && Res2.Probed == 2 && Res2.SideMissing == 0);
     const auto Ms2 = Members(Read(Res2.Unit));
     const std::string Tree2 = Ms2.empty() ? std::string() : Ms2[0].Data;
-    const size_t C2 = Tree2.find("\ncoded\tModel/a.bfres.zs\t");
-    CHECK(C2 != std::string::npos && Tree2.substr(C2, Tree2.find('\n', C2 + 1) - C2).ends_with("," + HDict.Cid));
-    CHECK(Tree2.find("ZsDic.pack.zs") == std::string::npos);   // (nothing of the provider made twice)
+    CHECK(Tree2.find("\nModel/a.bfres.zs\t=\tZSTDDICT/") != std::string::npos && Tree2.find("\tPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\n") != std::string::npos);
+    CHECK(Tree2.find("\nPack/") == std::string::npos);        // (nothing of the provider made twice: it is its base's)
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree2.c_str());
+    CHECK(Tree2.find("\t=\t/Model/a.bfres.zs#ZSTDDICT") != std::string::npos);   // (the changed file's content: its parent's, and a few new bytes)
     CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg", R + "/cache3"));
     fs::remove_all(R);
 }
@@ -573,10 +655,11 @@ TEST(decoding_keeps_to_its_rules_and_its_proof)
     Build::Decoded Out;
     std::string E;
     const std::string ZipCid = Build::HashBytes(U8(Zip), Zip.size(), 1).Cid;
-    CHECK(!D.Ok.empty() && Build::DecodeProven(D.Ok[0], U8(Zip), Zip.size(), ZipCid, R, &Out, &E));
+    Build::Arena Ar(R);
+    CHECK(!D.Ok.empty() && Build::DecodeProven(D.Ok[0], U8(Zip), Zip.size(), ZipCid, Ar, &Out, &E));
     std::string Other2 = Zip; Other2[Other2.size() / 2] ^= 1;
     const std::string WrongCid = Build::HashBytes(U8(Other2), Other2.size(), 1).Cid;
-    CHECK(!D.Ok.empty() && !Build::DecodeProven(D.Ok[0], U8(Zip), Zip.size(), WrongCid, R, &Out, &E) && E.find("made other bytes") != std::string::npos);
+    CHECK(!D.Ok.empty() && !Build::DecodeProven(D.Ok[0], U8(Zip), Zip.size(), WrongCid, Ar, &Out, &E) && E.find("made other bytes") != std::string::npos);
     // nested past the depth limit: the innermost containers are kept whole
     CHECK(Build::DecodeDepth() == 8);
     std::string Inner = Noise(6000, 5);
@@ -646,7 +729,7 @@ TEST(side_files_are_tried_in_order_never_the_container_and_wildcards_stay_in_the
     CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Wild", Store.get(), &Res1, &Err, O));
     const auto Ms = Members(Read(Res1.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    CHECK(Res1.Opened == 1 && Tree.find("BIFFKEY") == std::string::npos && Tree.find("\nrange\tdata/AREA.BIF#BIFF:") != std::string::npos);
+    CHECK(Res1.Opened == 1 && Tree.find("BIFFKEY") == std::string::npos && Tree.find("\ndata/AREA.BIF#BIFF:000000.2da\t1000\t") != std::string::npos && Tree.find("\t=\t./data/AREA.BIF\t116..1116\n") != std::string::npos);
     // the same key in data/ is the BIF's side input
     Put(R + "/src2/data/AREA.BIF", Bif);
     Put(R + "/src2/data/chitin.key", MakeKey(static_cast<uint32_t>(Bif.size()), Res.size()));
@@ -654,7 +737,7 @@ TEST(side_files_are_tried_in_order_never_the_container_and_wildcards_stay_in_the
     CHECK(Build::CommitFolder(R + "/src2", R + "/pkg2", "Wild", Store.get(), &Res2, &Err, O));
     const auto Ms2 = Members(Read(Res2.Unit));
     const std::string Tree2 = Ms2.empty() ? std::string() : Ms2[0].Data;
-    CHECK(Tree2.find("\nrange\tdata/AREA.BIF#BIFFKEY:") != std::string::npos && Tree2.find("\nenc\tBIFFKEY\t") != std::string::npos);
+    CHECK(Tree2.find("\ndata/AREA.BIF#BIFFKEY:RES0.2da\t1000\t") != std::string::npos && Tree2.find("#BIFF:") == std::string::npos);
     CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg2", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -677,6 +760,8 @@ TEST(a_probed_member_named_as_a_side_input_is_stored)
     Build::CommitOptions O; O.CacheDir = R + "/cache";
     CHECK(Build::CommitFolder(R + "/b1", R + "/pkg", "One", Store.get(), &Res, &Err, O));
     const std::string DictCid0 = Build::HashBytes(reinterpret_cast<const unsigned char *>(Dict.data()), Dict.size(), 1).Cid;
+    // (the next builds follow build one: what it holds is their base's)
+    O.Parent = Res.Node;
     // a probed member no line names as a side is not made: a node naming it is refused
     Put(R + "/b3/Pack/ZsDic.pack.zs", Packed);
     Build::FolderSource S3(R + "/b3");
@@ -696,7 +781,11 @@ TEST(a_probed_member_named_as_a_side_input_is_stored)
     const auto Ms = Members(Read(Res2.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
     const std::string DictCid = Build::HashBytes(reinterpret_cast<const unsigned char *>(Dict.data()), Dict.size(), 1).Cid;
-    CHECK(Tree.find("\nrange\tPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\t" + std::to_string(Dict.size()) + "\t" + DictCid) != std::string::npos);
+    // the provider is its base's bytes under their old name; the dictionary inside it, which the base never opened, is
+    // an entry of this delta because a line reads it
+    CHECK(Tree.find("\nPack/ZsDic.pack.zs\t=\t/Pack/ZsDic.pack.bin\t0.." + std::to_string(Packed.size()) + "\n") != std::string::npos);
+    CHECK(Tree.find("\nPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\t" + std::to_string(Dict.size()) + "\t" + DictCid + "\t=\tnew\t") != std::string::npos);
+    CHECK(Tree.find("\tPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\n") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -718,8 +807,15 @@ TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
     auto CidOf = [](const std::string &X) { return Build::HashBytes(reinterpret_cast<const unsigned char *>(X.data()), X.size(), 1).Cid; };
     nlohmann::ordered_json N;
     N["LABEL"] = "Game 1.0";
-    N["FILES"] = { { "%GameDir%/game.pk3", { Zip.size(), CidOf(Zip) } }, { "%GameDir%/game.cfg", { Cfg.size(), CidOf(Cfg) } } };
-    N["WHEN"] = { { "wide", { { "FILES", { { "%GameDir%/game.cfg", { Cfg2.size(), CidOf(Cfg2) } } } } } } };
+    // (the review of 22 December: a TAKE entry with its own WHEN must not shift the WHEN branches' numbers; a name with
+    // an escape in it must not be escaped twice; a second branch has its own number)
+    const std::string Odd = "odd name\n", Cfg3 = "fov 70\n";
+    Put(R + "/old/odd.cfg", Odd);
+    Put(R + "/old/c.cfg", Cfg3);
+    N["TAKE"] = { { "bafkreigm4sxd7fbkaeqv6tbnvmcwpgu3fwwh2yb6jeqqu6eyxrb5whw7sq", { { "WHEN", "dlc" } } } };
+    N["FILES"] = { { "%GameDir%/game.pk3", { Zip.size(), CidOf(Zip) } }, { "%GameDir%/game.cfg", { Cfg.size(), CidOf(Cfg) } }, { "%GameDir%/a%23b%3Ac.cfg", { Odd.size(), CidOf(Odd) } } };
+    N["WHEN"] = { { "wide", { { "FILES", { { "%GameDir%/game.cfg", { Cfg2.size(), CidOf(Cfg2) } } } } } },
+                  { "tall", { { "FILES", { { "%GameDir%/game.cfg", { Cfg3.size(), CidOf(Cfg3) } } } } } } };
     const std::string NodeBytes = N.dump(1);                // (indented: not what the canonical dump would write)
     Put(R + "/old/Game 1.0.json", NodeBytes);
     std::string OErr;
@@ -727,7 +823,9 @@ TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
     CHECK(Src != nullptr && OErr.empty() && Zip.size() > 4096);
     if (!Src) { fs::remove_all(R); return; }
     std::vector<Build::SourceEntry> L;
-    CHECK(Src->List(&L, nullptr) && L.size() == 3);
+    CHECK(Src->List(&L, nullptr) && L.size() == 5);
+    CHECK(std::any_of(L.begin(), L.end(), [](const Build::SourceEntry &E) { return E.Path == "%WHEN2%/%GameDir%/game.cfg"; }));
+    CHECK(std::any_of(L.begin(), L.end(), [](const Build::SourceEntry &E) { return E.Path == "%GameDir%/a%23b%3Ac.cfg"; }));
     CHECK(std::any_of(L.begin(), L.end(), [](const Build::SourceEntry &E) { return E.Path == "%WHEN1%/%GameDir%/game.cfg"; }));
     auto Store = Build::Table::Open(R + "/store");
     Build::CommitResult Res;
@@ -744,14 +842,38 @@ TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
         CHECK(fs::exists(R + "/newdot/Game.vgtz") && EngineMakesEveryFile(R + "/newdot/.Game.json", R + "/newdot", R + "/cachedot"));   // (a unit the engine's cache sees)
     }
     CHECK(EngineMakesEveryFile(R + "/new/Game 1.0.json", R + "/new", R + "/cache2"));
-    std::string WhenCfg;
-    { std::string CErr; for (const auto &X : CidCache::Folder(R + "/new", R + "/cache2", &CErr, true)) if (X.Cid == CidOf(Cfg2) && X.State == 1) WhenCfg = X.Cid; }
-    CHECK(!WhenCfg.empty());
+    {   // every file the node lists, at its address (Node10::EntryNumbers' keys: WHEN branches and escaped names
+        // included), is an entry of the flattened version: what a launch that lays nodes over one another asks for
+        const std::map<std::string, uint64_t> Nums = Node10::EntryNumbers(N);
+        CHECK_EQ(Nums.size(), size_t(5));
+        const std::map<std::string, std::string> Want = { { "%GameDir%/game.pk3", Zip }, { "%GameDir%/game.cfg", Cfg }, { "%GameDir%/a%23b%3Ac.cfg", Odd },
+                                                           { "%WHEN1%/%GameDir%/game.cfg", Cfg2 }, { "%WHEN2%/%GameDir%/game.cfg", Cfg3 } };
+        delta3::Reader Rd;
+        std::string FErr;
+        const auto Fm = Rd.flatten(Res.Unit, FErr, Res.NodeCid);
+        CHECK(Fm != nullptr);
+        for (const auto &[Addr, I] : Nums)
+        {
+            std::string WErr;
+            const auto S = Fm ? Rd.openFlat(Fm, Addr, WErr) : nullptr;
+            std::string B(S ? static_cast<size_t>(S->size()) : 0, '\0');
+            CHECK(Want.count(Addr) && S && (B.empty() || S->preadAll(B.data(), B.size(), 0)) && B == Want.at(Addr));
+        }
+        CHECK(Members(Read(Res.Unit))[0].Data.find("\n%GameDir%/a%23b%3Ac.cfg\t=\tnew\t") != std::string::npos);
+        CHECK(Members(Read(Res.Unit))[0].Data.find("%2523") == std::string::npos);
+    }
+    {   // the file listed under a condition is made too, at the address the source gives it
+        delta3::Reader Rd;
+        std::string WErr;
+        const auto S = Rd.openByRecord(Res.Unit, "%WHEN1%/%GameDir%/game.cfg", WErr, Res.NodeCid);
+        std::string B(S ? static_cast<size_t>(S->size()) : 0, '\0');
+        CHECK(S && S->preadAll(B.data(), B.size(), 0) && B == Cfg2);
+    }
     // the same files again into another package: every one known by its recipe, nothing read
     {
         auto Again = Build::StoredSource::Open(N, { R + "/old" }, R + "/cache", R + "/scratch3", "Game 1.0", nullptr);
         Build::CommitResult Res3;
-        CHECK(Again && Build::Commit(*Again, R + "/new2", "Game 1.0", Store.get(), &Res3, &Err, O) && Res3.KnownByRecipe == 3);
+        CHECK(Again && Build::Commit(*Again, R + "/new2", "Game 1.0", Store.get(), &Res3, &Err, O) && Res3.KnownByRecipe == 5);
     }
     // a node whose size for a file is not what its storage makes: no bytes
     {
@@ -800,10 +922,11 @@ void MakeMixedZip(const std::string &Path, const std::vector<std::tuple<std::str
 }
 }
 
-// Teeth: a zip with stored members kept whole (its stored members are ranges of the archive, not of its content); a
-// stored member stored twice (in the content's in-between bytes and again as a file); a stored member with the same
-// bytes as a deflated one made by a range line the content is assembled from (a ring the engine cannot follow).
-TEST(a_zip_with_stored_members_is_decoded_and_they_are_ranges_of_it)
+// Teeth: a zip with stored members kept whole; a stored member stored twice (in the content's in-between bytes and
+// again as a file); a stored member with the same bytes as a deflated one made by a range line the content is
+// assembled from (a ring the engine cannot follow).
+// (25 December: a stored member is a member of the content, a file of its own, where it was a range of the zip.)
+TEST(a_zip_with_stored_members_is_decoded_and_they_are_stored_once)
 {
     const std::string R = Root("stored");
     const std::string Png = Noise(20000, 61), Cls = std::string(9000, 'c') + Noise(3000, 62), Dup = std::string(8000, 'd') + Noise(2000, 63);
@@ -822,15 +945,259 @@ TEST(a_zip_with_stored_members_is_decoded_and_they_are_ranges_of_it)
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
     auto CidOf = [](const std::string &X) { return Build::HashBytes(reinterpret_cast<const unsigned char *>(X.data()), X.size(), 1).Cid; };
     const std::string Jar = Read(R + "/src/lib.jar");
-    // the stored image: a range of the jar, no bytes of its own
-    CHECK(Tree.find("\npieces\tlib.jar#ZIP:art/logo.png\t" + std::to_string(Png.size()) + "\t" + CidOf(Png) + "\t-\t" + CidOf(Jar) + " ") != std::string::npos);
-    CHECK(Tree.find("\nnew\tlib.jar#ZIP:art/logo.png\t") == std::string::npos);
-    // the duplicate: stored once as a file (its deflated copy's), no range line
-    CHECK(Tree.find("\tlib.jar#ZIP:x/dup.bin\t") == std::string::npos || Tree.find("\npieces\tlib.jar#ZIP:x/dup.bin\t") == std::string::npos);
-    CHECK(Tree.find("\nrange\tlib.jar#ZIP:y/dup.bin\t") != std::string::npos || Tree.find("\nrange\tlib.jar#ZIP:x/dup.bin\t") != std::string::npos);
+    (void)Jar; (void)Cls;
+    // the stored image: a member like the others, no range of the jar, its bytes in the unit once
+    CHECK(Tree.find("\nlib.jar#ZIP:art/logo.png\t" + std::to_string(Png.size()) + "\t" + CidOf(Png) + "\t=\t") != std::string::npos);
+    CHECK(Tree.find("\t=\t./lib.jar\t") == std::string::npos);
+    uint64_t Stored = 0;
+    for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
+    CHECK(Stored < Png.size() + 3000 + 2000 + 4000);
+    // the duplicate: stored once (its deflated copy's bytes), the other the first by its path
+    // (22 December: the first is whatever the version's stream found for it, new bytes or bytes the version already
+    // holds; what matters is that the second costs nothing)
+    CHECK(Tree.find("\nlib.jar#ZIP:x/dup.bin\t" + std::to_string(Dup.size()) + "\t" + CidOf(Dup) + "\t=\t") != std::string::npos);
+    CHECK(Tree.find("\nlib.jar#ZIP:y/dup.bin\t" + std::to_string(Dup.size()) + "\t" + CidOf(Dup) + "\t=\t./lib.jar#ZIP:x/dup.bin\t0.." + std::to_string(Dup.size()) + "\n") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
-    { std::string CErr; std::map<std::string, int> St; for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) St[X.Cid] = std::max(St[X.Cid], X.State);
-      CHECK(St[CidOf(Png)] == 1 && St[CidOf(Dup)] == 1 && St[CidOf(Cls)] == 1); }
+    fs::remove_all(R);
+}
+
+// Teeth: a container read in place kept whole when one of its members is decoded (the member's bytes stored twice: in
+// the container and as its content), or its join left naming a member by a line that reads through the container.
+TEST(a_container_read_in_place_is_made_of_its_members_once_one_of_them_is_decoded)
+{
+    const std::string R = Root("rejoin");
+    std::string Txt;
+    for (int I = 0; I < 3000; ++I) Txt += "line " + std::to_string(I * 7919 % 100003) + " of the readme, said once\n";
+    fs::create_directories(R + "/src/data");
+    MakeMixedZip(R + "/in.zip", { { "a/readme.txt", Txt, false } });
+    std::vector<std::string> Rs;
+    for (int I = 0; I < 3; ++I) Rs.push_back(Noise(1000, 40 + I));
+    Rs.push_back(Read(R + "/in.zip"));
+    for (int I = 0; I < 2; ++I) Rs.push_back(Noise(1000, 50 + I));
+    const std::string Bif = MakeBif(Rs);
+    Put(R + "/src/data/AREA.BIF", Bif);
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Rejoin", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty() && Res.Opened == 1 && Res.Decoded == 1 && Res.Refused == 0 && Res.Rejoined == 1);
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    // no line is a range of the archive any more: it is made of its members, the zip by its own closed line
+    CHECK(Tree.find("\t=\t./data/AREA.BIF\t") == std::string::npos);
+    CHECK(Tree.find("\ndata/AREA.BIF#BIFF:000003.2da\t") != std::string::npos && Tree.find("\t=\tZIP/") != std::string::npos);
+    // the zip's deflated bytes are nowhere in the unit: it holds the text once, and that is smaller than the zip
+    uint64_t Stored = 0;
+    for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
+    CHECK(Stored < Bif.size());
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: a zip of stored members only (World of Goo 2's res.goo, 914 MB) taken for a closed container: its content is
+// the zip itself, so nothing closes it, yet its members' ranges hung from it as from a closed root and no member decoded
+// inside could take its bytes out of it. Every decoded member was stored twice (12.8 GB for a package staged at 1.8).
+TEST(a_zip_of_stored_members_is_read_in_place_and_rejoined)
+{
+    const std::string R = Root("storedzip");
+    std::string Txt;
+    for (int I = 0; I < 3000; ++I) Txt += "line " + std::to_string(I * 7919 % 100003) + " of the manual, said once\n";
+    fs::create_directories(R + "/src/game");
+    MakeMixedZip(R + "/in.zip", { { "a/manual.txt", Txt, false } });
+    const std::string Inner = Read(R + "/in.zip");
+    MakeMixedZip(R + "/src/game/res.goo", { { "res/one.bin", Noise(3000, 71), true }, { "res/manual.zip", Inner, true }, { "res/two.bin", Noise(3000, 72), true } });
+    const std::string Zip = Read(R + "/src/game/res.goo");
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Stored", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Err.empty() && Res.Refused == 0 && Res.Rejoined == 1);
+    // no line is a range of the zip: it is made of its members and the bytes between them, the inner zip by its closed line
+    CHECK(Tree.find("\t=\t./game/res.goo\t") == std::string::npos);
+    CHECK(Tree.find("\ngame/res.goo\t=\t./game/res.goo#ZIP#gap\t0..") != std::string::npos);
+    CHECK(Tree.find("\ngame/res.goo#ZIP:res/manual.zip\t" + std::to_string(Inner.size()) + "\t" + Build::HashBytes(reinterpret_cast<const unsigned char *>(Inner.data()), Inner.size(), 1).Cid + "\t=\tZIP/") != std::string::npos);
+    // the inner zip's deflated bytes are nowhere in the unit: the noise, the text once, and little else
+    uint64_t Stored = 0;
+    for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
+    CHECK(Stored < Zip.size());
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: a stored member of a zip that also has deflated members left a range of the zip: its bytes stay in the file of
+// the bytes between members, and when it is a container itself (decoded, its content stored) they are stored twice.
+TEST(a_stored_member_of_a_closed_zip_is_a_member_of_its_content)
+{
+    const std::string R = Root("storedinclosed");
+    std::string Txt;
+    for (int I = 0; I < 3000; ++I) Txt += "line " + std::to_string(I * 7919 % 100003) + " of the manual, said once\n";
+    fs::create_directories(R + "/src/game");
+    MakeMixedZip(R + "/in.zip", { { "a/manual.txt", Txt, false } });
+    const std::string Inner = Read(R + "/in.zip");
+    MakeMixedZip(R + "/src/game/data.zip", { { "res/one.bin", std::string(9000, 'x') + Noise(3000, 71), false }, { "res/manual.zip", Inner, true }, { "res/two.bin", Noise(3000, 72), true } });
+    const std::string Zip = Read(R + "/src/game/data.zip");
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Mixed", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Err.empty() && Res.Refused == 0);
+    // the zip is closed, and no member is a range of it: the inner zip is closed too, the stored noise a file
+    CHECK(Tree.find("\ngame/data.zip\t=\tZIP/") != std::string::npos);
+    CHECK(Tree.find("\t=\t./game/data.zip\t") == std::string::npos);
+    CHECK(Tree.find("\ngame/data.zip#ZIP:res/manual.zip\t" + std::to_string(Inner.size()) + "\t" + Build::HashBytes(reinterpret_cast<const unsigned char *>(Inner.data()), Inner.size(), 1).Cid + "\t=\tZIP/") != std::string::npos);
+    // the inner zip's deflated bytes are nowhere in the unit
+    uint64_t Stored = 0;
+    for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
+    CHECK(Stored < 6000 + Inner.size() * 3 / 2);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: the same two levels down (World of Goo 2: a zip of stored images, each a head and a zstd stream; the image is
+// read in place too, so the archive's member is a range and that member's member is the one decoded): the archive
+// kept whole, with every stream's bytes in it and decoded beside it.
+TEST(a_container_read_in_place_is_rejoined_through_a_member_read_in_place)
+{
+    const std::string R = Root("rejoin2");
+    std::string Txt;
+    for (int I = 0; I < 3000; ++I) Txt += "pixel row " + std::to_string(I * 7919 % 100003) + " of the picture, said once\n";
+    fs::create_directories(R + "/src/data");
+    std::vector<std::string> Rs;
+    for (int I = 0; I < 3; ++I) Rs.push_back(Noise(1000, 40 + I));
+    const std::string Image = std::string("IMG1 a head of thirty-two bytes.", 32) + Zstd(Txt);
+    Rs.push_back(Image);
+    for (int I = 0; I < 2; ++I) Rs.push_back(Noise(1000, 50 + I));
+    const std::string Bif = MakeBif(Rs);
+    Put(R + "/src/data/AREA.BIF", Bif);
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Rejoin2", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Err.empty() && Res.Opened == 2 && Res.Decoded == 1 && Res.Refused == 0 && Res.Rejoined == 2);
+    CHECK(Tree.find("\t=\t./data/AREA.BIF\t") == std::string::npos);
+    CHECK(Tree.find("#ZSTWRAP:data.zst\t") != std::string::npos && Tree.find("\t=\tZSTD/") != std::string::npos);
+    uint64_t Stored = 0;
+    for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
+    CHECK(Tree.find("\t=\t./data/AREA.BIF#BIFF:000003.2da#ZSTWRAP#gap\t0..32\t./data/AREA.BIF#BIFF:000003.2da#ZSTWRAP:data.zst\t0..") != std::string::npos);
+    (void)Stored;
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: a zip of stored members none of which is decoded (a zip of pictures) marked made while no line makes it: its
+// members are ranges of a CID nothing in the delta makes, and the commit fails. (25 December, the review's finding.)
+TEST(a_zip_of_stored_plain_members_is_stored_as_the_file_it_is)
+{
+    const std::string R = Root("storedplain");
+    fs::create_directories(R + "/src");
+    MakeMixedZip(R + "/src/art.zip", { { "a.png", Noise(9000, 81), true }, { "b.png", Noise(7000, 82), true }, { "c.png", Noise(5000, 83), true } });
+    const std::string Zip = Read(R + "/src/art.zip");
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Plain", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty() && Res.Refused == 0 && Res.Rejoined == 0);
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Tree.find("\nart.zip\t=\tnew\t") != std::string::npos);
+    // (its members: the zip's own stored bytes, no bytes of their own)
+    CHECK(Tree.find("\tbafkreie6qt7h4yhutwbnmivlqvpzib7ac6bsltau5gdkugaukphnujypgy\t=\tnew\t35..9035\n") != std::string::npos || Tree.find("\nart.zip#ZIP:a.png\t9000\t") != std::string::npos);
+    uint64_t Stored = 0;
+    for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
+    CHECK(Stored < Zip.size() + 2000);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: the next version of a zip read in place, its decoded member unchanged (so already made by the parent and not
+// decoded again), marked made while no line of the new delta made it: World of Goo 2's second version failed with
+// "nothing in this delta or its base makes it" after three hours. (25 December.)
+TEST(the_next_version_of_a_zip_read_in_place_is_built_over_the_last)
+{
+    const std::string R = Root("storedzip2");
+    fs::create_directories(R);
+    std::string Txt;
+    for (int I = 0; I < 3000; ++I) Txt += "line " + std::to_string(I * 7919 % 100003) + " of the manual, said once\n";
+    MakeMixedZip(R + "/in.zip", { { "a/manual.txt", Txt, false } });
+    const std::string Inner = Read(R + "/in.zip");
+    auto Store = Build::Table::Open(R + "/store");
+    std::string Prev;
+    std::vector<Build::CommitResult> Rs;
+    for (int V = 0; V < 3; ++V)
+    {
+        fs::remove_all(R + "/v");
+        fs::create_directories(R + "/v/game");
+        // (the second version changes a plain member; the third drops one)
+        std::vector<std::tuple<std::string, std::string, bool>> In = { { "res/one.bin", Noise(3000, 71), true }, { "res/manual.zip", Inner, true }, { "res/two.bin", Noise(3000, V ? 73 : 72), true } };
+        if (V == 2) In.erase(In.begin());
+        MakeMixedZip(R + "/v/game/res.goo", In);
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(R + "/v", R + "/pkg", "Build " + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK(Err.empty() && Res.Refused == 0);
+        CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2-" + std::to_string(V)));
+        Rs.push_back(Res);
+        Prev = Res.Node;
+    }
+    // the later versions hold what changed and little else: never the inner zip or the unchanged noise again
+    for (int V = 1; V < 3 && V < static_cast<int>(Rs.size()); ++V)
+    {
+        const auto Ms = Members(Read(Rs[V].Unit));
+        if (getenv("VG_SHOW_TREE") && !Ms.empty()) fprintf(stderr, "%s\n", Ms[0].Data.c_str());
+        uint64_t Stored = 0;
+        for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
+        CHECK(Stored < (V == 1 ? 3000 + 1500 : 1500));
+    }
+    fs::remove_all(R);
+}
+
+// Teeth: a stored member listed after its deflated twin found inside the twin's bytes: its own stay in the bytes between
+// members and are stored again.
+TEST(a_stored_member_after_its_deflated_twin_is_stored_once)
+{
+    const std::string R = Root("twinfirst");
+    const std::string Dup = std::string(8000, 'd') + Noise(6000, 91);
+    fs::create_directories(R + "/src");
+    // (and a stored member too short to be looked for in the content, with a deflated twin: it is the twin's copy, never a
+    // range of the zip, which a reader could only take by making the whole zip again)
+    MakeMixedZip(R + "/src/pak.zip", { { "a/dup.bin", Dup, false }, { "b/pad.txt", std::string(9000, 'p'), false }, { "t/small.txt", "twenty bytes, said..", false },
+                                       { "u/small.txt", "twenty bytes, said..", true }, { "z/dup.bin", Dup, true } });
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Twin", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty() && Res.Refused == 0);
+    const auto Ms = Members(Read(Res.Unit));
+    uint64_t Stored = 0;
+    for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
+    CHECK(Stored < 6000 + 3000);                              // (the noise once, and little else)
+    // (the unit's compression hides a second copy: the file of the bytes between members is the measure, headers only)
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    const size_t G = Tree.find("\npak.zip#ZIP#gap\t");
+    CHECK(G != std::string::npos && std::stoull(Tree.substr(G + 17)) < 2000);
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    const size_t U = Tree.find("\npak.zip#ZIP:u/small.txt\t20\t");
+    CHECK(U != std::string::npos);
+    if (U != std::string::npos) CHECK(Tree.substr(U, Tree.find('\n', U + 1) - U).find("\t=\t./pak.zip#ZIP:t/small.txt\t0..20") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
 
@@ -862,45 +1229,37 @@ TEST(the_bytes_between_members_are_a_file_patched_over_the_last_build)
     }
     const auto Ms = Members(Read(Rs[1].Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    // the second build: its gap file patched over the first's, the pieces line naming it
-    const size_t G = Tree.find("\tgame.pk3#ZIP#gap\t");
-    CHECK(G != std::string::npos);
-    // (with the parent's anchor at hand the gap file is a range of the version's stream, which is patched over the anchor)
-    // (with the parent's anchor at hand, decision 27: the gap file is a sparse partial file, copies of the parent's
-    // anchor and new bytes)
-    CHECK(G != std::string::npos && Tree.rfind('\n', G) != std::string::npos && Tree.compare(Tree.rfind('\n', G) + 1, 6, "pieces") == 0);
-    CHECK(G != std::string::npos && Tree.find("\t@", G) != std::string::npos);
-    const size_t P = Tree.find("\npieces\tgame.pk3#ZIP\t");
+    // the second build: the bytes between members (3000 headers and the directory, about 400 KB) are its parent's, by
+    // path, around the few that changed; so is the zip's record; the content names them and its members, no bytes of its own
+    const size_t G = Tree.find("\ngame.pk3#ZIP#gap\t");
+    CHECK(G != std::string::npos && Tree.find("\t=\t/game.pk3#ZIP#gap\t0..", G) < Tree.find('\n', G + 1));
+    const size_t P = Tree.find("\ngame.pk3#ZIP\t");
     CHECK(P != std::string::npos);
     if (P != std::string::npos)
     {
         const std::string Line = Tree.substr(P + 1, Tree.find('\n', P + 1) - P - 1);
-        CHECK(Line.find("\t-\t") != std::string::npos);                               // no add of its own
-        CHECK(Line.find("new ") == std::string::npos);
+        CHECK(Line.find("\tnew\t") == std::string::npos && Line.find("\t./game.pk3#ZIP#gap\t") != std::string::npos);
     }
-    // (the headers of 3000 members, about 400 KB: patched, one member's changes; the new member's own bytes tiny)
-    size_t PatchBytes = 0, AddBytes = 0;
-    for (const auto &M : Ms) { if (M.Name.rfind("patch/", 0) == 0) PatchBytes += M.Data.size(); if (M.Name.rfind("add/", 0) == 0) AddBytes += M.Data.size(); }
-    CHECK(PatchBytes + AddBytes < 40000);                        // (the version's new bytes: the gap's, the record's, the member's; the gap alone stored again is 400 KB)
-    // the zip's record a file of its own too: the coded line names it, patched over the last build's, no rec member
-    CHECK(Tree.find("\tgame.pk3#ZIP#rec\t") != std::string::npos);
-    for (const auto &M : Ms) CHECK(M.Name.rfind("rec/", 0) != 0);
-
-    std::set<std::string> Need;
-    for (int V = 0; V < 2; ++V)
-        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/Build " + std::to_string(V) + ".json"))["FILES"].items())
-            if (Vv.is_array()) Need.insert(Vv[1].get<std::string>());
-    std::string CErr;
-    std::set<std::string> Made;
-    for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
-    CHECK(CErr.empty());
-    for (const std::string &C : Need) CHECK(Made.count(C) == 1);
+    const size_t Rc = Tree.find("\ngame.pk3#ZIP#rec\t");
+    CHECK(Rc != std::string::npos && Tree.find("\t=\t/game.pk3#ZIP#rec\t0..", Rc) < Tree.find('\n', Rc + 1));
+    CHECK(Tree.find("\ngame.pk3\t=\tZIP/") != std::string::npos && Tree.find("\tgame.pk3#ZIP\tgame.pk3#ZIP#rec\n") != std::string::npos);
+    {   // (after its head: the zip, its content, gap and record, the one member that changed)
+        const size_t Body = Tree.find("\n\n");
+        CHECK(Body != std::string::npos && std::count(Tree.begin() + static_cast<long>(Body) + 2, Tree.end(), '\n') == 5);
+    }
+    // (the version's new bytes: the changed member's 64 and a few of the headers'; the gap alone stored again is 400 KB)
+    size_t NewBytes = 0;
+    for (const auto &M : Ms) { if (M.Name == "NEW.zst") NewBytes += M.Data.size(); CHECK(M.Name.rfind("rec/", 0) != 0 && M.Name.rfind("patch/", 0) != 0 && M.Name.rfind("add/", 0) != 0); }
+    CHECK(NewBytes > 0 && NewBytes < 4000);
+    CHECK(Rs[1].UnitBytes < 40000);
+    for (int V = 0; V < 2; ++V) CHECK(EngineMakesEveryFile(Rs[V].Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
 
-// Teeth: one frame size for every file (all 256 KiB: 5% more storage for files read whole; all 8 MiB: a game seeking
-// in a container kept whole decodes 8 MiB per read): the frame counts of the two adds below differ, or this fails.
-TEST(files_read_whole_get_big_frames_and_containers_kept_whole_small_ones)
+// Teeth: big frames for any stored file (8 MiB for a file read whole, as before 21 December: a later version's file made
+// of pieces of it decodes 8 MiB per piece, Minecraft's 930th version read in 79 s instead of 2.1 s), or for a container
+// kept whole: either add below in another frame count fails.
+TEST(every_stored_file_is_in_small_frames_that_a_piece_of_it_reads_alone)
 {
     const std::string R = Root("frames");
     std::string Text;
@@ -914,20 +1273,23 @@ TEST(files_read_whole_get_big_frames_and_containers_kept_whole_small_ones)
     std::string Err;
     CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Frames", Store.get(), &Res, &Err, O));
     const auto Ms = Members(Read(Res.Unit));
-    auto FramesOf = [&](const std::string &Bytes) {
-        const std::string Cid = Cid::OfContent([&, At = size_t(0)](char *B, size_t N) mutable { const size_t K = std::min(N, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, K); At += K; return K; });
-        for (const auto &M : Ms)
-            if (M.Name == "add/" + Cid + ".zst" && M.Data.size() >= 9)
-            { const auto *P = reinterpret_cast<const unsigned char *>(M.Data.data() + M.Data.size() - 9); return uint32_t(P[0]) | uint32_t(P[1]) << 8 | uint32_t(P[2]) << 16 | uint32_t(P[3]) << 24; }
-        return 0u;
-    };
-    CHECK(FramesOf(Text) == 2);                                   // 9 MiB in 8 MiB frames
-    CHECK(FramesOf(Broken) == 37);                                // 9 MiB + 4 in 256 KiB frames
-    std::string CErr;
-    std::set<std::string> Made;
-    for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
-    CHECK(CErr.empty());
-    for (const auto &[K, V] : nlohmann::ordered_json::parse(Read(Res.Node))["FILES"].items()) if (V.is_array()) CHECK(Made.count(V[1].get<std::string>()) == 1);
+    // NEW: both files' bytes, in frames of 256 KiB of content at most (the seek table at its end says so)
+    uint32_t Frames = 0, Biggest = 0;
+    for (const auto &M : Ms)
+        if (M.Name == "NEW.zst" && M.Data.size() >= 17)
+        {
+            const auto *E = reinterpret_cast<const unsigned char *>(M.Data.data() + M.Data.size() - 9);
+            Frames = uint32_t(E[0]) | uint32_t(E[1]) << 8 | uint32_t(E[2]) << 16 | uint32_t(E[3]) << 24;
+            CHECK((uint32_t(E[5]) | uint32_t(E[6]) << 8 | uint32_t(E[7]) << 16 | uint32_t(E[8]) << 24) == 0x8F92EAB1u);
+            for (uint32_t K = 0; K < Frames && size_t(Frames) * 8 + 9 <= M.Data.size(); ++K)
+            {
+                const auto *T = E - size_t(Frames - K) * 8 + 4;
+                Biggest = std::max(Biggest, uint32_t(T[0]) | uint32_t(T[1]) << 8 | uint32_t(T[2]) << 16 | uint32_t(T[3]) << 24);
+            }
+        }
+    CHECK(Frames == 37);                                          // 9 MiB and a line, once: the zip no plugin reads is kept whole, and is those same bytes
+    CHECK(Biggest == (256u << 10));
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
 
@@ -960,24 +1322,115 @@ TEST(a_version_is_one_stream_over_its_parents_anchor_found_under_any_name)
     CHECK(fs::exists(R + "/flat") && std::any_of(fs::directory_iterator(R + "/flat"), fs::directory_iterator(), [](const auto &D) { return D.path().filename().string().rfind("anchor-", 0) == 0; }));
     // v1: every small file renamed and changed by a byte; the zip's members renamed and changed by a byte
     std::map<std::string, std::string> Small1, Zipped1;
-    for (const auto &[K, V] : Small) { std::string B = V; B[1234] ^= 0x55; Small1["moved/" + K.substr(5)] = B; }
+    // (changed at its 6000th byte; file0 at its 1234th: a copy under 4 KiB is not worth a piece, its bytes go as new.
+    // file0, the first of them: a file after another may begin inside a copy that began in the one before, the two
+    // lying one after the other in the parent as well)
+    for (const auto &[K, V] : Small) { std::string B = V; B[K == "data/file0.dat" ? 1234 : 6000] ^= 0x55; Small1["moved/" + K.substr(5)] = B; }
     for (const auto &[K, V] : Zipped) { std::string B = V; B[4321] ^= 0x33; Zipped1["renamed_" + K] = B; }
     const auto V1 = Commit("v1", Small1, Zipped1, V0.Node);
     CHECK(V1.UnitBytes < 60000);                                   // (2 MB of renamed, changed files: found in the anchor)
     const auto Ms = Members(Read(V1.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    // decision 27: the changed files are sparse partial files, copies of the parent's anchor ("@<node> a..b") and new
-    // bytes (ranges of the version's one new-bytes file, "#new"); no stream of them is stored
-    const size_t A = Tree.find("\npieces\tmoved/");
-    CHECK(A != std::string::npos && Tree.find("\t@", A) != std::string::npos && Tree.find(", @", A) != std::string::npos);
-    CHECK(Tree.find("\t#anchor\t") == std::string::npos);
-    std::string CErr;
-    std::set<std::string> Made;
-    for (const auto &X : CidCache::Folder(R + "/pkg", R + "/cache2", &CErr, true)) if (X.State == 1) Made.insert(X.Cid);
-    CHECK(CErr.empty());
-    for (const char *L : { "v0", "v1" })
-        for (const auto &[K, Vv] : nlohmann::ordered_json::parse(Read(R + "/pkg/" + std::string(L) + ".json"))["FILES"].items())
-            if (Vv.is_array()) CHECK(Made.count(Vv[1].get<std::string>()) == 1);
+    // the changed files are sparse partial files: bytes of their parent's files, named by the path they had, and a few
+    // new bytes; the zip's renamed members are bytes of the parent's zip's content
+    const size_t A = Tree.find("\nmoved/file5.dat\t=\t/data/file5.dat\t0..6000\tnew\t");
+    CHECK(A != std::string::npos && Tree.find("\t/data/file5.dat\t6001..20000\n", A) < Tree.find('\n', A + 1) + 1);
+    // (file0: its first 1234 bytes and the changed one are new bytes, the rest its parent's: no copy of 1234 bytes)
+    const size_t A9 = Tree.find("\nmoved/file0.dat\t=\tnew\t");
+    CHECK(A9 != std::string::npos && Tree.find("\t/data/file0.dat\t1235..20000\n", A9) < Tree.find('\n', A9 + 1) + 1);
+    CHECK(Tree.find("\t/data/file0.dat\t0..1234\t") == std::string::npos);
+    // (a copy from inside the parent's zip says which member it is from, not an offset into the zip's content)
+    CHECK(Tree.find("\ngame.pk3#ZIP:renamed_level0.bin\t30000\t") != std::string::npos && Tree.find("\t=\t/game.pk3#ZIP:level0.bin\t0..4321\tnew\t") != std::string::npos);
+    CHECK(Tree.find("\t/game.pk3#ZIP\t") == std::string::npos);
+    CHECK(Tree.find("@") == std::string::npos && Tree.find("#anchor") == std::string::npos && Tree.find("#new") == std::string::npos);
+    CHECK(EngineMakesEveryFile(V0.Node, R + "/pkg", R + "/cache2"));
+    CHECK(EngineMakesEveryFile(V1.Node, R + "/pkg", R + "/cache2"));
+    if (Was) ::setenv("VIDYAGODFS_SCRATCH", WasV.c_str(), 1); else ::unsetenv("VIDYAGODFS_SCRATCH");
+    fs::remove_all(R);
+}
+
+// Teeth (23 December: the proof of World of Goo crashed). A reader lets go of the deltas asked for longest ago, and
+// since that morning of their parsed records too. A read under way holds what it reads by its own pointers: a
+// container opened through the record before the reader let everything go still reads, whole and right. With the
+// record read through the delta instead of held, this test dies.
+TEST(a_read_under_way_survives_the_reader_letting_its_delta_go)
+{
+    const std::string R = Root("letgo");
+    std::map<std::string, std::string> Zipped;
+    for (int I = 0; I < 12; ++I) Zipped["level" + std::to_string(I) + ".bin"] = Noise(30000, 900 + I) + std::string(30000, char('a' + I));
+    fs::create_directories(R + "/src");
+    MakeZip(R + "/src/game.pk3", Zipped);
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    Build::CommitResult Res;
+    std::string Err;
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "LetGo", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty() && Res.Decoded == 1);
+    const std::string Zip = Read(R + "/src/game.pk3");
+    delta3::Reader Rd;
+    std::string RErr;
+    const auto S = Rd.openByRecord(Res.Unit, "game.pk3", RErr);
+    CHECK(S != nullptr);
+    Rd.letGo(true);                                               // (every delta and record the reader held)
+    if (S)
+    {
+        std::string Got(static_cast<size_t>(S->size()), '\0');
+        CHECK(S->preadAll(Got.data(), Got.size(), 0));
+        CHECK(Got == Zip);
+    }
+    fs::remove_all(R);
+}
+
+// Teeth (22 December, the migration's first batch: Final DOOM came out 28% bigger than its old storage, its two WADs
+// sharing a third of their bytes and frames of 256 KiB compressing apart): a first version is matched too, over nothing,
+// and a file copies from the version's own files before it. Two files that share most of their bytes hold them once; a
+// file is never made of itself (one that repeats inside stays new bytes); the engine makes every file and a version
+// over it still reads. With the own-file copies off, the unit is twice the size and the line is all new bytes.
+TEST(a_first_version_holds_once_what_its_own_files_share)
+{
+    const std::string R = Root("selfcopy");
+    const char *Was = std::getenv("VIDYAGODFS_SCRATCH");
+    const std::string WasV = Was ? Was : "";
+    ::setenv("VIDYAGODFS_SCRATCH", (R + "/scratch").c_str(), 1);
+    auto Store = Build::Table::Open(R + "/store");
+    const std::string A = Noise(600000, 11), X = Noise(300000, 12);
+    std::map<std::string, std::string> Fs;
+    Fs["a.bin"] = A;
+    Fs["b.bin"] = Noise(1000, 13) + A.substr(5000, 495000) + Noise(2000, 14);   // (most of a.bin, moved by 4000 bytes)
+    Fs["c.bin"] = X + X;                                                         // (repeats inside itself)
+    auto Commit = [&](const std::string &Label, const std::map<std::string, std::string> &Files, const std::string &Parent) {
+        const std::string F = R + "/src-" + Label;
+        for (const auto &[K, V] : Files) Put(F + "/" + K, V);
+        Build::CommitOptions O; O.Parent = Parent; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", Label, Store.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        return Res;
+    };
+    const auto V0 = Commit("v0", Fs, "");
+    CHECK(V0.UnitBytes < 1250000);                                 // (600000 + 3000 + 600000 of noise, not 495000 more)
+    const auto Ms = Members(Read(V0.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    const size_t B = Tree.find("\nb.bin\t=\tnew\t");
+    CHECK(B != std::string::npos && Tree.find("\t./a.bin\t5000..500000\tnew\t", B) < Tree.find('\n', B + 1));
+    const size_t C = Tree.find("\nc.bin\t=\t");
+    CHECK(C != std::string::npos && Tree.substr(C, Tree.find('\n', C + 1) - C).find("./") == std::string::npos);
+    CHECK(EngineMakesEveryFile(V0.Node, R + "/pkg", R + "/cache2"));
+    {
+        Build::D3::Prover P;
+        Build::D3::Prover::Result Pr;
+        std::string PErr;
+        P.Deep = true;
+        CHECK(P.Node(V0.Node, &Pr, PErr));
+        CHECK(PErr.empty());
+    }
+    // a version over it: b.bin changed by a byte reads from its parent's b.bin, which is itself partly a.bin
+    std::map<std::string, std::string> F1 = Fs;
+    F1["b.bin"][300000] ^= 0x5a;
+    const auto V1 = Commit("v1", F1, V0.Node);
+    CHECK(V1.UnitBytes < 20000);
+    CHECK(EngineMakesEveryFile(V1.Node, R + "/pkg", R + "/cache2"));
     if (Was) ::setenv("VIDYAGODFS_SCRATCH", WasV.c_str(), 1); else ::unsetenv("VIDYAGODFS_SCRATCH");
     fs::remove_all(R);
 }
@@ -985,10 +1438,203 @@ TEST(a_version_is_one_stream_over_its_parents_anchor_found_under_any_name)
 #include "cidstore.h"
 #include "progress.h"
 
+// Teeth (PLAN_REBUILD 4d, 21 December: "there must be no setup on first launch, all work should be built into the
+// delta"): every version of a chain listed from its own tree and every file of it read from its read line, bytes as the
+// source's, with no index and nothing looked up by CID: a change, a rename, a deletion, a zip's member changed (the zip
+// rebuilt by its plugin), a version that adds no new bytes and one after it (its parent's anchor still found). A version
+// that changes three files of three hundred keeps most of its parent's leaves. A read line off by one, a map that
+// loses or misplaces a file, a member named for the wrong tree, or a version after one with nothing new losing its
+// parent's anchor fails.
+TEST(every_version_is_read_from_its_own_delta_with_no_index)
+{
+    const std::string R = Root("maps");
+    const char *Was = std::getenv("VIDYAGODFS_SCRATCH");
+    const std::string WasV = Was ? Was : "";
+    ::setenv("VIDYAGODFS_SCRATCH", (R + "/scratch").c_str(), 1);
+    auto Store = Build::Table::Open(R + "/store");
+    std::map<std::string, std::string> Fs, Zip;
+    for (int I = 0; I < 300; ++I) Fs["data/f" + std::to_string(100 + I) + ".dat"] = Noise(3000, 900 + I);
+    Fs["empty.txt"] = "";
+    for (int I = 0; I < 20; ++I) Zip["lvl" + std::to_string(10 + I) + ".bin"] = Noise(20000, 1500 + I);
+    std::vector<std::pair<std::map<std::string, std::string>, std::map<std::string, std::string>>> Vs;
+    Vs.push_back({ Fs, Zip });
+    Fs["data/f107.dat"][100] ^= 0x41;                                        // v1: changed, renamed, deleted
+    Fs["moved/f108.dat"] = Fs["data/f108.dat"]; Fs.erase("data/f108.dat");
+    Fs.erase("data/f109.dat");
+    Vs.push_back({ Fs, Zip });
+    Zip["lvl13.bin"][500] ^= 0x22; Fs["new/x.bin"] = Noise(700000, 31337);    // v2: a zip's member changed, a file added
+    Vs.push_back({ Fs, Zip });
+    Vs.push_back({ Fs, Zip });                                               // v3: nothing new
+    Fs["data/f110.dat"][7] ^= 0x13;                                          // v4: after it
+    Vs.push_back({ Fs, Zip });
+    std::string Prev;
+    std::vector<uint64_t> MapBytes;
+    for (size_t V = 0; V < Vs.size(); ++V)
+    {
+        const std::string F = R + "/src" + std::to_string(V);
+        for (const auto &[K, B] : Vs[V].first) Put(F + "/" + K, B);
+        MakeZip(F + "/game.pk3", Vs[V].second);
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", "v" + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        CHECK(V == 0 || Res.AnchorMissing.empty());
+        CHECK(!Res.Unit.empty());                                            // (even a version with nothing new: its map)
+        Prev = Res.Node;
+        std::vector<delta3::Listed> Es;
+        CHECK(delta3::List(Res.Unit, Res.NodeCid, Es, Err));
+        std::map<std::string, std::string> Want = Vs[V].first;
+        Want["game.pk3"] = Read(F + "/game.pk3");
+        delta3::Reader Rd;                                                   // (fresh each version: nothing kept between them)
+        size_t Files = 0, Right = 0, ByRecord = 0;
+        for (const delta3::Listed &E : Es)
+        {
+            if (E.kind != 0) continue;
+            ++Files;
+            const auto W = Want.find(E.path);
+            if (W == Want.end()) continue;
+            auto B = Rd.openListed(E, Err);
+            std::string Got(E.size, '\0');
+            if (B && B->size() == W->second.size() && (Got.empty() || B->preadAll(Got.data(), Got.size(), 0)) && Got == W->second) ++Right;
+            // ... and through the records alone, from this version down (enter-anywhere)
+            auto C = Rd.openByRecord(Res.Unit, E.path, Err, Res.NodeCid);
+            std::string Got2(C ? static_cast<size_t>(C->size()) : 0, '\0');
+            if (C && (Got2.empty() || C->preadAll(Got2.data(), Got2.size(), 0)) && Got2 == W->second) ++ByRecord;
+        }
+        CHECK_EQ(Files, Want.size());
+        CHECK_EQ(Right, Want.size());
+        CHECK_EQ(ByRecord, Want.size());
+        const auto Ms = Members(Read(Res.Unit));
+        for (const auto &M : Ms) if (M.Name == "RECORD.txt") MapBytes.push_back(M.Data.size());
+        if (V == 3) for (const auto &M : Ms) CHECK(M.Name != "NEW.zst");     // (nothing new: a record of no entry)
+
+    }
+    // (a version's record is what it changed: v1, three files of three hundred; v3, nothing, a head alone)
+    CHECK(MapBytes.size() == Vs.size() && MapBytes[1] * 10 < MapBytes[0] && MapBytes[3] < 200);
+    CHECK(!fs::exists(R + "/cache2"));
+    if (Was) ::setenv("VIDYAGODFS_SCRATCH", WasV.c_str(), 1); else ::unsetenv("VIDYAGODFS_SCRATCH");
+    fs::remove_all(R);
+}
+
+// Teeth (Minecraft's 13w23b: a Thumbs.db of 13w16b, gone, then back as it was): a version bringing back a container an
+// older version had, unchanged, writes its anchor all the same (the container's decoded parts read from the package,
+// since neither its parent's anchor nor this build holds them), and its child is built over it. An anchor writer that
+// gives up on a part it does not hold fails.
+TEST(a_container_back_from_an_older_version_still_gives_its_version_an_anchor)
+{
+    const std::string R = Root("backagain");
+    const char *Was = std::getenv("VIDYAGODFS_SCRATCH");
+    const std::string WasV = Was ? Was : "";
+    ::setenv("VIDYAGODFS_SCRATCH", (R + "/scratch").c_str(), 1);
+    auto Store = Build::Table::Open(R + "/store");
+    std::map<std::string, std::string> Zip;
+    for (int I = 0; I < 6; ++I) Zip["m" + std::to_string(I) + ".bin"] = Noise(9000, 4400 + I);
+    std::string Prev;
+    std::vector<Build::CommitResult> Rs;
+    for (int V = 0; V < 4; ++V)
+    {
+        const std::string F = R + "/src" + std::to_string(V);
+        for (int I = 0; I < 10; ++I) Put(F + "/d/f" + std::to_string(I) + ".dat", Noise(5000, 700 + I + (I == 2 ? V : 0)));
+        if (V != 1) MakeZip(F + "/pack.zip", Zip);                 // (v1 drops it; v2 brings it back as it was)
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", "v" + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        CHECK(Res.AnchorNotWritten.empty());
+        CHECK(V == 0 || Res.AnchorMissing.empty());
+        Prev = Res.Node;
+        Rs.push_back(Res);
+    }
+    if (Was) ::setenv("VIDYAGODFS_SCRATCH", WasV.c_str(), 1); else ::unsetenv("VIDYAGODFS_SCRATCH");
+    fs::remove_all(R);
+}
+
+// Teeth (the adversary's 12-21 review): the store is every package's, and a CID two packages hold has a read line and a
+// member in each; a version's map and read lines name only its own package's trees. Two packages holding the same
+// files (the same stream, by its CID) under trees of other names, then a version of the first over its v0: every file
+// reads back its own bytes from the first package. Records keyed by CID alone name the second's tree ("w0.vgtz"), which
+// the first does not have, and this fails.
+TEST(a_versions_lines_name_only_its_own_packages_trees)
+{
+    const std::string R = Root("twopkgs");
+    auto Store = Build::Table::Open(R + "/store");
+    std::map<std::string, std::string> Fs, Extra;
+    for (int I = 0; I < 30; ++I) Fs["d/f" + std::to_string(10 + I) + ".dat"] = Noise(4000, 300 + I);
+    for (int I = 0; I < 7; ++I) Extra["a/e" + std::to_string(I) + ".dat"] = Noise(3000, 900 + I);
+    auto Commit = [&](const std::string &Pkg, const std::string &Label, const std::map<std::string, std::string> &Files, const std::string &Parent) {
+        const std::string F = R + "/src-" + Pkg + "-" + Label;
+        for (const auto &[K, B] : Files) Put(F + "/" + K, B);
+        Build::CommitOptions O; O.Parent = Parent; O.CacheDir = R + "/cache-" + Pkg; O.FlatCache = R + "/flat-" + Pkg;
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/" + Pkg, Label, Store.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        return Res;
+    };
+    const auto A0 = Commit("one", "v0", Fs, "");
+    Commit("two", "w0", Fs, "");                                           // (the same CIDs, the same stream, another tree)
+    (void)Extra;
+    std::map<std::string, std::string> Fs1 = Fs; Fs1["d/f12.dat"][9] ^= 0x5;
+    const auto A1 = Commit("one", "v1", Fs1, A0.Node);
+    std::vector<delta3::Listed> Es;
+    std::string Err;
+    CHECK(delta3::List(A1.Unit, A1.NodeCid, Es, Err));
+    delta3::Reader Rd;
+    size_t Right = 0;
+    for (const delta3::Listed &E : Es)
+    {
+        if (E.kind != 0) continue;
+        CHECK(E.delta.rfind(R + "/one/", 0) == 0);
+        auto B = Rd.openListed(E, Err);
+        std::string Got(E.size, '\0');
+        if (B && (Got.empty() || B->preadAll(Got.data(), Got.size(), 0)) && Fs1.count(E.path) && Got == Fs1[E.path]) ++Right;
+    }
+    CHECK_EQ(Right, Fs1.size());
+    fs::remove_all(R);
+}
+
+// Teeth: a flat cache that keeps nothing past its size still keeps the anchor a commit just made (its children's base)
+// and every anchor it is told a later child needs (a repack's order builds other nodes between a parent and its child:
+// Minecraft's 13w24a lost its parent's anchor so); one not kept is gone, and a child of it says so. An eviction that
+// drops the newest anchor, or ignores the ones kept, fails.
+TEST(an_anchor_a_later_child_needs_stays_in_the_flat_cache)
+{
+    const std::string R = Root("keep");
+    auto Store = Build::Table::Open(R + "/store");
+    std::map<std::string, Build::CommitResult> Rs;
+    auto Commit = [&](const std::string &Label, int Seed, const std::string &Parent, const std::set<std::string> &Keep) {
+        const std::string F = R + "/src-" + Label;
+        for (int I = 0; I < 20; ++I) Put(F + "/d/f" + std::to_string(I) + ".dat", Noise(5000, Seed * 100 + I + (I == 3 ? 7 : 0)));
+        Build::CommitOptions O; O.Parent = Parent; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat"; O.FlatCacheBytes = 1; O.KeepAnchors = Keep;
+        O.FlatCacheGrace = 0;                                 // (a commit of a moment ago is not waited for here)
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", Label, Store.get(), &Res, &Err, O));
+        Rs[Label] = Res;
+        return Res;
+    };
+    const auto A = Commit("a", 1, "", {});
+    const auto B = Commit("b", 1, A.Node, {});                     // (a's anchor: the newest when a was made)
+    CHECK(B.AnchorMissing.empty());
+    const auto C = Commit("c", 1, A.Node, { B.NodeCid });          // (a's anchor went when b was made; b's kept: d and e need it)
+    // (a's anchor went from the cache when b was made: c's build makes it again from the package, and c is a delta of
+    // a all the same; the cache is only a saving)
+    CHECK(C.AnchorMissing.empty() && C.UnitBytes < 4000);
+    CHECK(!fs::exists(R + "/flat/anchor-" + Build::AnchorId(A.NodeCid, A.Node) + ".lay") && fs::exists(R + "/flat/anchor-" + Build::AnchorId(B.NodeCid, B.Node) + ".lay"));
+    const auto D = Commit("d", 1, B.Node, { B.NodeCid });
+    const auto E = Commit("e", 1, B.Node, {});
+    CHECK(D.AnchorMissing.empty() && E.AnchorMissing.empty());
+    fs::remove_all(R);
+}
+
 // Teeth (DECISION 27: "the cumulative from 1 to delta N flatten exactly like our old opaque deltas, thus buying infinite
 // depth with no speed cost"): a file changed by a byte in each of 120 versions is read from one list of the pieces that
 // hold its bytes (about two per version), not through 120 nested layers; a reader that nests (a piece of a composed file
-// kept whole) reads it through three parts deep down, and this fails. Its bytes are the last version's.
+// kept whole) reads it through three parts deep down, and this fails. Its bytes are the last version's. Read from the
+// last version's own tree (its map and read lines): an unchanged file points to the first version's line, the changed one
+// to the last's; a map that loses a file, or points it elsewhere, fails.
 TEST(a_file_deep_in_a_chain_reads_from_one_flat_list_of_its_stored_pieces)
 {
     const std::string R = Root("deep");
@@ -1012,32 +1658,1160 @@ TEST(a_file_deep_in_a_chain_reads_from_one_flat_list_of_its_stored_pieces)
         Prev = Res.Node;
         LastCid = nlohmann::ordered_json::parse(Read(Res.Node))["FILES"]["data.bin"][1].get<std::string>();
     }
-    std::set<std::string> Missing;
-    std::vector<std::string> Said;
-    double Tick = 0;
-    nlohmann::json Rs;
-    {
-        Progress Pr("cids recipes", { "index", "gather", "check", "write" }, [&](const std::string &L) { Said.push_back(L); }, [&] { return Tick += 1; }, 0);
-        Rs = CidCache::Recipes({ R + "/pkg" }, { LastCid }, R + "/cache2", Missing, true, &Pr);
-    }
-    CHECK(Missing.empty() && Rs.is_object());
-    int64_t Gathered = 0;                                         // (how many files the engine walked to find them)
-    for (const std::string &L : Said) { const nlohmann::json J = nlohmann::json::parse(L, nullptr, false); if (J.is_object() && J.value("phase", std::string()) == "gather") Gathered = std::max<int64_t>(Gathered, J.value("done", int64_t(0))); }
-    CHECK(Gathered > 0 && Gathered < N + 60);                     // (not every version's 31 files: a walk of the history)
-    // the work in the delta (its flat lines): the file's recipes name only stored files, about one a version; no node's
-    // anchor is joined (which would bring every version's files in)
-    CHECK(Rs.size() < static_cast<size_t>(N) + 10);
-    bool Joined = false;
-    for (auto It = Rs.begin(); It != Rs.end(); ++It) if (It.key()[0] == '@' || It.value().value("kind", std::string()) == "join") Joined = true;
-    CHECK(!Joined);
-    std::map<std::string, cidstore::Recipe> M;
-    for (auto It = Rs.begin(); It != Rs.end(); ++It) { cidstore::Recipe X; std::string E; if (cidstore::ParseRecipe(It.value(), X, E)) M[It.key()] = std::move(X); }
-    cidstore::Store St(std::move(M));
+    // read as a launch reads it (PLAN_REBUILD 4d, 21 December): the last version's list from its own tree, the file
+    // from its read line; no index, nothing looked up by CID, nothing kept
+    const std::string Last = R + "/pkg/v" + std::to_string(N - 1) + ".vgtz";
+    std::string LastNode;
+    { const std::string NB = Read(R + "/pkg/v" + std::to_string(N - 1) + ".json"); size_t At = 0; LastNode = Cid::OfContent([&](char *B, size_t K) { const size_t X = std::min(K, NB.size() - At); std::memcpy(B, NB.data() + At, X); At += X; return X; }); }
+    std::vector<delta3::Listed> Es;
     std::string Err;
-    const size_t Parts = St.PartsOf(LastCid, Err);
-    CHECK(Parts > N && Parts < 3 * N);                            // (two leaves a version: a copy, a new byte)
-    auto B = St.get(LastCid, Err);
+    CHECK(delta3::List(Last, LastNode, Es, Err));
+    CHECK(Es.size() == 31);                                       // (data.bin and the 30 files of other/: a folder with files is no entry)
+    const auto D = std::find_if(Es.begin(), Es.end(), [](const delta3::Listed &E) { return E.path == "data.bin"; });
+    CHECK(D != Es.end());
+    if (D == Es.end()) { fs::remove_all(R); return; }
+    delta3::Reader Rd;
+    const auto Fm = Rd.flatten(Last, Err, LastNode);
+    CHECK(Fm != nullptr);
+    if (!Fm) { fs::remove_all(R); return; }
+    std::vector<delta3::Reader::FlatPartInfo> Dp, Op;
+    CHECK(Rd.flatParts(Fm, "data.bin", Dp));
+    CHECK(std::any_of(Dp.begin(), Dp.end(), [&](const auto &P2) { return P2.delta == Last; }));   // (changed in the last version: some of it its new bytes)
+    for (const delta3::Listed &E : Es)
+        if (E.path.rfind("other/f", 0) == 0) { CHECK(Rd.flatParts(Fm, E.path, Op) && Op.size() == 1 && Op[0].delta == R + "/pkg/v0.vgtz"); }   // (never changed: the first's new bytes, one part)
+    const size_t Parts = Dp.size();
+    CHECK(Parts > N && Parts < 3 * N);                            // (two pieces a version: a copy, a new byte)
+    auto B = Rd.openListed(*D, Err);
     std::string Got(Big.size(), '\0');
     CHECK(B && B->size() == Big.size() && B->preadAll(Got.data(), Got.size(), 0) && Got == Big);
+    CHECK(!fs::exists(R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// DECISIONS 30, 32 and 38: a delta names nothing but its base, by the node it is. So an ancestor's delta can be re-encoded
+// (here: v0's new bytes compressed again in other frames) and the last version still lists and reads every file, through
+// the map of its records and by the walk. Removed, nothing reads, and the reader says which node has no storage. Teeth:
+// anything in a later delta that names v0's frames or members.
+TEST(an_ancestors_delta_may_be_re_encoded_and_later_versions_still_read)
+{
+    const std::string R = Root("nodes30");
+    auto Store = Build::Table::Open(R + "/store");
+    std::string Big = Noise(1u << 20, 99);
+    std::map<std::string, std::string> Want;
+    std::string Prev;
+    std::vector<std::string> Cids;
+    for (int V = 0; V < 3; ++V)
+    {
+        if (V) Big[static_cast<size_t>(V) * 4099] ^= 0x33;
+        const std::string F = R + "/v";
+        fs::remove_all(F);
+        Want.clear();
+        Want["data.bin"] = Big;
+        for (int K = 0; K < 6; ++K) Want["other/f" + std::to_string(K) + ".dat"] = Noise(5000, 300 + K);   // (unchanged throughout)
+        for (const auto &[P, B] : Want) Put(F + "/" + P, B);
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", "v" + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK(Err.empty());
+        Prev = Res.Node;
+        Cids.push_back(Res.NodeCid);
+    }
+    const std::string Last = R + "/pkg/v2.vgtz", First = R + "/pkg/v0.vgtz";
+    auto ReadsAll = [&](bool ByRecord) {
+        std::vector<delta3::Listed> Es;
+        std::string Err;
+        if (!delta3::List(Last, Cids[2], Es, Err)) return false;
+        delta3::Reader Rd;
+        const auto Fm = Rd.flatten(Last, Err, Cids[2]);
+        if (!Fm) return false;
+        size_t Files = 0, FromFirst = 0;
+        for (const delta3::Listed &E : Es)
+        {
+            if (E.kind != 0) continue;
+            ++Files;
+            std::vector<delta3::Reader::FlatPartInfo> Ps;
+            if (Rd.flatParts(Fm, E.path, Ps) && Ps.size() == 1 && Ps[0].delta == First) ++FromFirst;
+            auto B = ByRecord ? Rd.openByRecord(Last, E.path, Err, Cids[2]) : Rd.openFlat(Fm, E.path, Err);
+            const auto W = Want.find(E.path);
+            if (!B || W == Want.end() || B->size() != W->second.size()) return false;
+            std::string G(W->second.size(), '\0');
+            if (!B->preadAll(G.data(), G.size(), 0) || G != W->second) return false;
+        }
+        return Files == Want.size() && FromFirst == 6;                 // (the unchanged files: v0's new bytes, one part each)
+    };
+    std::string Why;
+    CHECK(delta3::Complete(Last, Cids[2], Why));
+    CHECK(ReadsAll(false));
+    CHECK(ReadsAll(true));
+    auto Rewrite = [&](const std::string &Path, const std::function<bool(ZipMember &)> &Keep) {
+        std::vector<ZipMember> Ms = Members(Read(Path));
+        int E = 0;
+        fs::remove(Path);
+        zip_t *Zp = zip_open(Path.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &E);
+        std::vector<std::string> Held;
+        Held.reserve(Ms.size());
+        for (ZipMember &M : Ms)
+        {
+            if (M.Name == "RECORD.txt") { M.Name = delta3::kRecord; M.Data = delta3::Compress(M.Data); }   // (the helper gave its text)
+            if (!Keep(M)) continue;
+            Held.push_back(M.Data);
+            zip_source_t *S = zip_source_buffer(Zp, Held.back().data(), Held.back().size(), 0);
+            const zip_int64_t I = zip_file_add(Zp, M.Name.c_str(), S, ZIP_FL_OVERWRITE);
+            zip_set_file_compression(Zp, static_cast<zip_uint64_t>(I), ZIP_CM_STORE, 0);
+        }
+        zip_close(Zp);
+    };
+    // v0's delta re-encoded: its new bytes decompressed and compressed again in frames of 50,000 bytes
+    size_t Frames = 0;
+    Rewrite(First, [&](ZipMember &M) {
+        if (M.Name != delta3::kNew) return true;
+        std::string Raw, Buf(1u << 20, '\0');
+        ZSTD_DStream *Ds = ZSTD_createDStream();
+        ZSTD_inBuffer In{ M.Data.data(), M.Data.size(), 0 };
+        for (size_t Rc = 1; In.pos < In.size && !ZSTD_isError(Rc);) { ZSTD_outBuffer Ob{ Buf.data(), Buf.size(), 0 }; Rc = ZSTD_decompressStream(Ds, &Ob, &In); Raw.append(Buf.data(), Ob.pos); }
+        ZSTD_freeDStream(Ds);
+        std::vector<std::string> Fr;
+        for (size_t At = 0; At < Raw.size(); At += 50000) Fr.push_back(Raw.substr(At, 50000));
+        Frames = Fr.size();
+        M.Data = delta3::Seekable(Fr);
+        return true; });
+    CHECK(Frames > 20);
+    CHECK(delta3::Complete(Last, Cids[2], Why));
+    CHECK(ReadsAll(false));
+    CHECK(ReadsAll(true));
+    // v0's delta removed: nothing of the last version can be made, and it says what is missing
+    fs::remove(First);
+    {
+        delta3::Reader Rd;
+        std::string Err;
+        CHECK(!Rd.openByRecord(Last, "other/f0.dat", Err, Cids[2]) && Err.find("no storage of node " + Cids[0]) != std::string::npos);
+    }
+    fs::remove_all(R);
+}
+
+// Teeth for the proof itself (the review's H6, on the record now that it is all a launch has): a record that gives a
+// path another file's bytes of the same size, leaves a file out, adds one, says a file gone, lies about its chain or its
+// roots, or is of another node, is not proven. A proof that only hashed what the record offers passed several of these.
+TEST(the_proof_holds_the_records_against_the_nodes_and_refuses_one_that_lies)
+{
+    const std::string R = Root("prooflies");
+    auto Store = Build::Table::Open(R + "/store");
+    Put(R + "/v0/a.bin", Noise(4000, 1));
+    Put(R + "/v0/b.bin", Noise(4000, 2));
+    Put(R + "/v0/c.bin", Noise(4000, 3));
+    Build::CommitResult Res;
+    std::string Err;
+    CHECK(Build::CommitFolder(R + "/v0", R + "/pkg", "v0", Store.get(), &Res, &Err));
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", ""));
+    const std::string Whole = Read(Res.Unit);
+    auto Rewrite = [&](const std::function<void(ZipMember &)> &Change) {
+        std::vector<ZipMember> Ms = Members(Whole);
+        int E = 0;
+        fs::remove(Res.Unit);
+        zip_t *Zp = zip_open(Res.Unit.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &E);
+        std::vector<std::string> Held;
+        Held.reserve(Ms.size());
+        for (ZipMember &M : Ms)
+        {
+            if (M.Name == "RECORD.txt") { M.Name = delta3::kRecord; M.Data = delta3::Compress(M.Data); }
+            Change(M);
+            if (M.Name.empty()) continue;
+            Held.push_back(M.Data);
+            zip_source_t *S = zip_source_buffer(Zp, Held.back().data(), Held.back().size(), 0);
+            const zip_int64_t I = zip_file_add(Zp, M.Name.c_str(), S, ZIP_FL_OVERWRITE);
+            zip_set_file_compression(Zp, static_cast<zip_uint64_t>(I), ZIP_CM_STORE, 0);
+        }
+        zip_close(Zp);
+    };
+    auto Proven = [&](std::string &Why) { Build::D3::Prover P; return P.Node(Res.Node, nullptr, Why); };
+    // its record as it wrote it, then with one thing wrong at a time (the record is all a launch has: decision 38)
+    std::string Rec0;
+    { delta3::Reader Rd; std::string E; if (const auto Rc = Rd.record(Res.Unit, E)) Rec0 = delta3::RecordText(*Rc); }
+    CHECK(Rec0.find("\nplain\nroot\n\na.bin\t=\tnew\t") != std::string::npos);
+    auto With = [&](const std::string &Text) { Rewrite([&](ZipMember &M) { if (M.Name == delta3::kRecord) M.Data = delta3::Compress(Text); }); };
+    auto Line = [&](const std::string &Path) { const size_t A = Rec0.find("\n" + Path + "\t=") + 1; return Rec0.substr(A, Rec0.find('\n', A) + 1 - A); };
+    auto Swap = [](std::string T, const std::string &A, const std::string &B) { const size_t P = T.find(A); if (P != std::string::npos) T.replace(P, A.size(), B); return T; };
+    std::string Why;
+    With(Rec0);
+    CHECK(Proven(Why));                                                       // (rewritten as it was: proven, so the ones below fail for what is wrong with them)
+    const std::string La = Line("a.bin"), Lb = Line("b.bin"), Lc = Line("c.bin");
+    // a.bin given b.bin's bytes (the same size): the launch would serve b's bytes as a
+    With(Swap(Rec0, La, "a.bin" + Lb.substr(5)));
+    CHECK(!Proven(Why) && Why.find("a.bin") != std::string::npos);
+    // a file left out of the record
+    With(Swap(Rec0, Lc, ""));
+    CHECK(!Proven(Why) && Why.find("c.bin") != std::string::npos);
+    // a file the node does not have
+    With(Rec0 + "zz.bin\t=\tnew\t0..10\n");
+    CHECK(!Proven(Why) && Why.find("zz.bin") != std::string::npos);
+    // a folder and a link the node does not have; a file the node has, said gone
+    With(Rec0 + "ghost/\n");
+    CHECK(!Proven(Why) && Why.find("ghost") != std::string::npos);
+    With(Swap(Rec0, Lc, Lc + "d.lnk\t->\ta.bin\n"));
+    CHECK(!Proven(Why) && Why.find("d.lnk") != std::string::npos);
+    // a record that says its chain is plain or not, against the nodes; roots that are not its files'
+    With(Swap(Rec0, "\nplain\n", "\n"));
+    CHECK(!Proven(Why) && Why.find("plain") != std::string::npos);
+    With(Swap(Rec0, "\nroot\n", "\nroot\t%Elsewhere%\n"));
+    CHECK(!Proven(Why) && Why.find("roots") != std::string::npos);
+    // a record of another node
+    With(Swap(Rec0, Res.NodeCid, "bafkreistranger"));
+    CHECK(!Proven(Why) && Why.find("bafkreistranger") != std::string::npos);
+    Rewrite([](ZipMember &) {});                                              // (v0 as it was)
+    // a second version, a.bin changed (the same size), and a sibling of it over v0 too
+    Put(R + "/v1/a.bin", Noise(4000, 9)); Put(R + "/v1/b.bin", Noise(4000, 2)); Put(R + "/v1/c.bin", Noise(4000, 3));
+    Put(R + "/s/a.bin", Noise(4000, 1)); Put(R + "/s/b.bin", Noise(4000, 2)); Put(R + "/s/c.bin", Noise(4000, 77));
+    Build::CommitOptions O1; O1.Parent = Res.Node;
+    Build::CommitResult V1, Sib;
+    CHECK(Build::CommitFolder(R + "/v1", R + "/pkg", "v1", Store.get(), &V1, &Err, O1));
+    CHECK(Build::CommitFolder(R + "/s", R + "/pkg", "s", Store.get(), &Sib, &Err, O1));
+    auto Proven1 = [&](std::string &W2) { Build::D3::Prover P; return P.Node(V1.Node, nullptr, W2); };
+    CHECK(Proven1(Why));
+    const std::string Whole1 = Read(V1.Unit);
+    auto Rewrite1 = [&](const std::function<void(ZipMember &)> &Change) {
+        std::vector<ZipMember> Ms = Members(Whole1);
+        int E = 0;
+        fs::remove(V1.Unit);
+        zip_t *Zp = zip_open(V1.Unit.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &E);
+        std::vector<std::string> Held;
+        Held.reserve(Ms.size());
+        for (ZipMember &M : Ms)
+        {
+            if (M.Name == "RECORD.txt") { M.Name = delta3::kRecord; Change(M); M.Data = delta3::Compress(M.Data); }
+            else Change(M);
+            Held.push_back(M.Data);
+            zip_source_t *S = zip_source_buffer(Zp, Held.back().data(), Held.back().size(), 0);
+            const zip_int64_t I = zip_file_add(Zp, M.Name.c_str(), S, ZIP_FL_OVERWRITE);
+            zip_set_file_compression(Zp, static_cast<zip_uint64_t>(I), ZIP_CM_STORE, 0);
+        }
+        zip_close(Zp);
+    };
+    // its record leaving the changed a.bin out: the same path, the same size, its parent's old bytes
+    std::string Rec1b;
+    { delta3::Reader Rd; std::string E; if (const auto Rc = Rd.record(V1.Unit, E)) Rec1b = delta3::RecordText(*Rc); }
+    {
+        const size_t A = Rec1b.find("\na.bin\t=") + 1;
+        CHECK(A != 0);
+        std::string Without = Rec1b;
+        Without.erase(A, Rec1b.find('\n', A) + 1 - A);
+        Rewrite1([&](ZipMember &M) { if (M.Name == delta3::kRecord) M.Data = Rec1b; });
+        CHECK(Proven1(Why));                                                  // (as it was)
+        Rewrite1([&](ZipMember &M) { if (M.Name == delta3::kRecord) M.Data = Without; });
+        CHECK(!Proven1(Why) && Why.find("a.bin") != std::string::npos);
+    }
+    // a record names its base by its node alone (decision 30), so it cannot be pointed at another delta's file. Naming
+    // its sibling's NODE as its base is refused: that is no node its own node takes
+    std::string Rec1;
+    { delta3::Reader Rd; std::string E; if (const auto Rc = Rd.record(V1.Unit, E)) Rec1 = delta3::RecordText(*Rc); }
+    const size_t BaseAt = Rec1.find("base\tnode\t" + Res.NodeCid + "\n");
+    CHECK(BaseAt != std::string::npos);
+    if (BaseAt != std::string::npos) Rec1.replace(BaseAt, 10 + Res.NodeCid.size(), "base\tnode\t" + Sib.NodeCid);
+    Rewrite1([&](ZipMember &M) { if (M.Name == delta3::kRecord) M.Data = Rec1; });
+    CHECK(!Proven1(Why) && Why.find(Sib.NodeCid) != std::string::npos);
+    fs::remove_all(R);
+}
+
+// Teeth: the flat anchor a node's build keeps for its children is, byte for byte, its laid entries end to end, each read
+// back from the package through the node's own records: a child built over it copies by place, and a place that held
+// another entry's bytes would cost every such copy (found as new bytes instead) without anything failing. Held for a
+// root and for a child whose anchor is stretches of its parent's and of its own new bytes; and what is laid is what was
+// stored: a member and the bytes between members, never a content whole beside them.
+#include "anchor.h"
+TEST(a_flat_anchor_is_its_laid_entries_read_back_from_the_package)
+{
+    const std::string R = Root("flatanchor");
+    fs::create_directories(R);
+    std::string Txt;
+    for (int I = 0; I < 2500; ++I) Txt += "page " + std::to_string(I * 7919 % 100003) + " of the manual, said once\n";
+    auto Store = Build::Table::Open(R + "/store");
+    std::string Prev;
+    for (int V = 0; V < 3; ++V)
+    {
+        fs::remove_all(R + "/v");
+        fs::create_directories(R + "/v/data");
+        // (a zip of two deflated members, one changed in the second version; a plain file renamed in the second and gone
+        // in the third; a file new in the third)
+        MakeMixedZip(R + "/v/data/docs.zip", { { "manual.txt", Txt + (V ? "an addendum\n" : ""), false }, { "notes.txt", Txt.substr(0, 30000) + "notes", false } });
+        if (V < 2) Put(R + (V ? "/v/data/moved.bin" : "/v/data/plain.bin"), Noise(9000, 5));
+        if (V == 2) Put(R + "/v/late.bin", Noise(5000, 6));
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(R + "/v", R + "/pkg", "Build " + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK_EQ(Err, std::string());
+        CHECK(Res.AnchorNotWritten.empty());
+        Prev = Res.Node;
+        const auto X = Build::Anchor::Open(R + "/flat/anchor-" + Build::AnchorId(Res.NodeCid, Res.Node) + ".idx", &Err);
+        CHECK(X != nullptr);
+        if (!X) break;
+        // (its flat anchor: each laid entry's bytes where its layout says a build left them, end to end)
+        std::string Flat;
+        {
+            Build::Layout L;
+            CHECK(Build::ReadLayout(R + "/flat/anchor-" + Build::AnchorId(Res.NodeCid, Res.Node) + ".lay", &L));
+            CHECK_EQ(L.At.size(), X->LaidCount());
+            std::map<uint32_t, std::string> Files;
+            for (size_t K = 0; K < L.At.size() && K < X->LaidCount(); ++K)
+            {
+                const uint32_t Fn = L.At[K].File; const uint64_t At = L.At[K].At;
+                if (!Files.count(Fn)) { Files[Fn] = Read(R + "/flat/" + L.Files[Fn].first); CHECK_EQ(uint64_t(Files[Fn].size()), L.Files[Fn].second); }
+                const uint64_t Sz = X->At(X->Laid(K)).Size;
+                CHECK(At + Sz <= Files[Fn].size());
+                if (At + Sz <= Files[Fn].size()) Flat += Files[Fn].substr(static_cast<size_t>(At), static_cast<size_t>(Sz));
+            }
+        }
+        CHECK_EQ(uint64_t(Flat.size()), X->FlatSize());
+        CHECK(X->LaidCount() >= 4);
+        delta3::Reader Rd;
+        bool ContentLaid = false, MemberLaid = false;
+        for (size_t K = 0; K < X->LaidCount(); ++K)
+        {
+            const Build::Anchor::Entry E = X->At(X->Laid(K));
+            const std::string Addr(E.Addr);
+            if (Addr == "data/docs.zip#ZIP") ContentLaid = true;
+            if (Addr == "data/docs.zip#ZIP:manual.txt") MemberLaid = true;
+            std::string RErr;
+            const auto S = Rd.openByRecord(Res.Unit, Addr, RErr, Res.NodeCid);
+            CHECK(S != nullptr && S->size() == E.Size);
+            if (!S || S->size() != E.Size || E.FlatAt + E.Size > Flat.size()) continue;
+            std::string Got(static_cast<size_t>(E.Size), '\0');
+            CHECK(S->preadAll(Got.data(), Got.size(), 0));
+            CHECK(Got == Flat.substr(static_cast<size_t>(E.FlatAt), static_cast<size_t>(E.Size)));
+        }
+        CHECK(MemberLaid && !ContentLaid);
+        if (V == 1) CHECK(X->Find("data/plain.bin") == Build::Anchor::None && X->Find("data/moved.bin") != Build::Anchor::None);
+        if (V == 2) CHECK(X->Find("data/moved.bin") == Build::Anchor::None);
+        CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2-" + std::to_string(V)));
+    }
+    fs::remove_all(R);
+}
+
+// Teeth (the review, 26 December): a file that becomes a link at the same path, then a file again. The node writes the
+// link over the file (never null), so the file stayed in the node's anchor index though no reader has it there: the
+// version after took its bytes "from the base", which does not hold them.
+TEST(a_file_that_becomes_a_link_leaves_the_anchor_and_comes_back_as_new_bytes)
+{
+    const std::string R = Root("filelink");
+    auto Store = Build::Table::Open(R + "/store");
+    std::string Prev;
+    for (int V = 0; V < 3; ++V)
+    {
+        fs::remove_all(R + "/v");
+        fs::create_directories(R + "/v");
+        Put(R + "/v/keep.bin", Noise(4000, 3));
+        if (V == 1) fs::create_symlink("keep.bin", R + "/v/x.bin"); else Put(R + "/v/x.bin", Noise(6000, 9));
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(R + "/v", R + "/pkg", "Build " + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK_EQ(Err, std::string());
+        Prev = Res.Node;
+        const auto X = Build::Anchor::Open(R + "/flat/anchor-" + Build::AnchorId(Res.NodeCid, Res.Node) + ".idx", &Err);
+        CHECK(X != nullptr);
+        if (X) CHECK_EQ(X->Find("x.bin") != Build::Anchor::None, V != 1);
+        if (V == 2) CHECK(Res.NewBytes >= 6000);                              // (stored again: its parent does not hold it)
+        CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2-" + std::to_string(V)));
+        Build::D3::Prover Pv; Pv.Deep = true;
+        std::string Why;
+        CHECK(Pv.Node(Res.Node, nullptr, Why));
+        CHECK_EQ(Why, std::string());
+    }
+    fs::remove_all(R);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The builder's bytes (26 December)
+
+namespace {
+// A source that names its files' recipes and can be made to lie about one.
+struct RecipeSource : MemSource
+{
+    std::string Recipe(const Build::SourceEntry &E) override { return "made-of:" + E.Path; }
+};
+}
+
+// Teeth: a file the store knows by its recipe is not read when a version is prepared; it is read only when its bytes
+// are stored, and what is stored was hashed. A source that makes other bytes for that recipe the second time (a recipe
+// taken unchecked from old storage) must fail the commit: a builder that stores them under the CID it remembered
+// writes a delta whose file is not the file its node names.
+TEST(a_file_read_only_when_it_is_stored_is_held_to_its_cid)
+{
+    const std::string R = Root("late-hash");
+    auto Store = Build::Table::Open(R + "/store");
+    RecipeSource S1;
+    S1.Files["big.bin"] = Noise(90000, 1);
+    S1.Files["other.bin"] = Noise(5000, 2);
+    Build::CommitResult R1, R2, R3;
+    std::string Err;
+    CHECK(Build::Commit(S1, R + "/pkg-a", "One", Store.get(), &R1, &Err));
+    CHECK_EQ(Err, std::string());
+    // (another package, no parent: the file is this delta's to store; the store knows its recipe, so it is not hashed
+    // when the version is prepared)
+    RecipeSource S2;
+    S2.Files = S1.Files;
+    CHECK(Build::Commit(S2, R + "/pkg-b", "One", Store.get(), &R2, &Err));
+    CHECK_EQ(Err, std::string());
+    CHECK_EQ(R2.KnownByRecipe, uint64_t(2));
+    RecipeSource S3;
+    S3.Files = S1.Files;
+    S3.Files["big.bin"][4000] ^= 1;                                       // (the same size, other bytes)
+    CHECK(!Build::Commit(S3, R + "/pkg-c", "One", Store.get(), &R3, &Err));
+    CHECK(Err.find("big.bin") != std::string::npos && Err.find("makes other bytes") != std::string::npos);
+    CHECK(!fs::exists(R + "/pkg-c/One.vgtz") && !fs::exists(R + "/pkg-c/One.json"));
+    fs::remove_all(R);
+}
+
+// Teeth: a child's flat anchor is its parent's bytes where the parent's build left them and its own where its own
+// build left them: its layout names the parent's kept files for what it carries, and no flat anchor is written as a
+// file of its own. When the parent's anchor leaves the cache, the bytes a kept child's layout still names stay, and
+// bytes no layout names go. A builder that copies the anchor, or tidies away bytes a layout names, fails here.
+TEST(a_childs_anchor_names_its_parents_bytes_and_copies_none)
+{
+    const std::string R = Root("layout-chain");
+    auto Store = Build::Table::Open(R + "/store");
+    unsigned Grace = 0;                                      // (bytes no layout names go at once; see below for the wait)
+    auto Commit = [&](const std::string &Label, const std::string &Parent, uint64_t CacheBytes, const std::set<std::string> &Keep, int Changed) {
+        const std::string F = R + "/src";
+        fs::remove_all(F);
+        for (int I = 0; I < 12; ++I) Put(F + "/d/f" + std::to_string(I) + ".dat", Noise(40000, 100 + I + (I < Changed ? 1000 : 0)));
+        Build::CommitOptions O; O.Parent = Parent; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat"; O.FlatCacheBytes = CacheBytes; O.KeepAnchors = Keep;
+        O.FlatCacheGrace = Grace;
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(F, R + "/pkg", Label, Store.get(), &Res, &Err, O));
+        CHECK_EQ(Err, std::string());
+        CHECK(Res.AnchorNotWritten.empty());
+        return Res;
+    };
+    auto Names = [&](const Build::CommitResult &Of) { Build::Layout L; CHECK(Build::ReadLayout(R + "/flat/anchor-" + Build::AnchorId(Of.NodeCid, Of.Node) + ".lay", &L)); std::set<std::string> N; for (const auto &F : L.Files) N.insert(F.first); return N; };
+    auto CacheBytes = [&] { uint64_t T = 0; for (const auto &X : fs::directory_iterator(R + "/flat")) if (X.path().filename().string().rfind("bytes-", 0) == 0) T += X.file_size(); return T; };
+    const auto A = Commit("a", "", 16ull << 30, {}, 0);
+    const std::set<std::string> An = Names(A);
+    CHECK(!An.empty());
+    for (const std::string &N : An) CHECK(N.rfind("bytes-" + A.NodeCid, 0) == 0 && fs::exists(R + "/flat/" + N));
+    const uint64_t AfterA = CacheBytes();
+    CHECK(AfterA >= 12 * 40000 && AfterA < 12 * 40000 + 200000);
+    // b: two files changed. Its anchor is a's bytes for ten files and its own for two; the cache grew by its two files
+    const auto B = Commit("b", A.Node, 16ull << 30, {}, 2);
+    const std::set<std::string> Bn = Names(B);
+    bool OfA = false, OfB = false;
+    for (const std::string &N : Bn) { OfA = OfA || An.count(N); OfB = OfB || N.rfind("bytes-" + B.NodeCid, 0) == 0; CHECK(fs::exists(R + "/flat/" + N)); }
+    CHECK(OfA && OfB);
+    const uint64_t AfterB = CacheBytes();
+    CHECK(AfterB - AfterA >= 2 * 40000 && AfterB - AfterA < 2 * 40000 + 100000);
+    CHECK(!fs::exists(R + "/flat/anchor-" + B.NodeCid));                  // (no flat anchor as a file of its own)
+    // c over b, the cache held to nothing but what is kept (b's anchor): a's anchor goes, the bytes b's layout names stay
+    const auto C = Commit("c", B.Node, 1, { B.NodeCid }, 3);
+    CHECK(C.AnchorMissing.empty() && C.UnitBytes < 60000);                // (a delta of b: one file new)
+    CHECK(!fs::exists(R + "/flat/anchor-" + Build::AnchorId(A.NodeCid, A.Node) + ".lay"));
+    for (const std::string &N : Names(B)) CHECK(fs::exists(R + "/flat/" + N));
+    // d over b again, nothing kept but itself: b's anchor goes, and with it every byte only it named
+    const auto D = Commit("d", B.Node, 1, {}, 4);
+    CHECK(D.AnchorMissing.empty() && D.UnitBytes < 100000);
+    CHECK(!fs::exists(R + "/flat/anchor-" + Build::AnchorId(B.NodeCid, B.Node) + ".lay"));
+    const std::set<std::string> Dn = Names(D);
+    for (const auto &X : fs::directory_iterator(R + "/flat"))
+    {
+        const std::string N = X.path().filename().string();
+        if (N.rfind("bytes-", 0) == 0) CHECK(Dn.count(N) == 1);          // (bytes no layout names are gone)
+    }
+    for (const std::string &N : Dn) CHECK(fs::exists(R + "/flat/" + N));
+    // a file no layout names is left alone while it is new: it may be a build's under way, whose layout is yet to come
+    {
+        Put(R + "/flat/bytes-of-a-build-under-way.0", "its layout is not written yet");
+        Grace = 600;
+        const auto D2 = Commit("d2", D.Node, 16ull << 30, { D.NodeCid }, 4);
+        CHECK(fs::exists(R + "/flat/bytes-of-a-build-under-way.0"));
+        Grace = 0;
+        const auto D3 = Commit("d3", D.Node, 16ull << 30, { D.NodeCid }, 4);
+        CHECK(!fs::exists(R + "/flat/bytes-of-a-build-under-way.0"));
+        CHECK(D2.AnchorMissing.empty() && D3.AnchorMissing.empty());
+    }
+    // a kept file cut short is not the file d's layout names: e is built over d all the same, its base made again from
+    // the package, and is a delta of it
+    for (const std::string &N : Dn) { const auto Sz = fs::file_size(R + "/flat/" + N); if (Sz > 10) { fs::resize_file(R + "/flat/" + N, Sz - 7); break; } }
+    const auto E5 = Commit("e", D.Node, 16ull << 30, {}, 5);
+    CHECK(E5.AnchorMissing.empty() && E5.UnitBytes < 60000);
+    // a kept file that grew is not the file e's layout names either (its length is part of what the layout says): f's
+    // base is made again from the package, into a file of the cache that says so
+    auto Made = [&] { size_t N = 0; for (const auto &X : fs::directory_iterator(R + "/flat")) if (X.path().extension() == ".made") ++N; return N; };
+    const size_t MadeBefore = Made();
+    for (const std::string &N : Names(E5)) { std::ofstream(R + "/flat/" + N, std::ios::binary | std::ios::app) << "x"; break; }
+    const auto F6 = Commit("f", E5.Node, 16ull << 30, {}, 6);
+    CHECK(F6.AnchorMissing.empty() && F6.UnitBytes < 60000);
+    CHECK(Made() > MadeBefore);
+    // hashes a layout places past the end of their file: no layout (they would be read from beyond it); g is built
+    // over f all the same
+    {
+        Build::Layout L;
+        CHECK(Build::ReadLayout(R + "/flat/anchor-" + Build::AnchorId(F6.NodeCid, F6.Node) + ".lay", &L));
+        bool Any = false;
+        for (auto &X : L.At) if (X.HashFile != Build::Layout::None) { X.HashAt = 1ull << 40; Any = true; break; }
+        CHECK(Any);
+        std::string LErr;
+        CHECK(Build::WriteLayout(R + "/flat/anchor-" + Build::AnchorId(F6.NodeCid, F6.Node) + ".lay", L, &LErr));
+    }
+    const size_t MadeThen = Made();
+    const auto G7 = Commit("g", F6.Node, 16ull << 30, {}, 7);
+    CHECK(G7.AnchorMissing.empty() && G7.UnitBytes < 60000);
+    CHECK(Made() > MadeThen);
+    // a layout written before the machine last started is no layout: what it names was never forced to the disk, and a
+    // file of the right length may hold pages that did not reach it. h is built over g all the same, its base made again
+    {
+        Build::Layout L;
+        const std::string Lp = R + "/flat/anchor-" + Build::AnchorId(G7.NodeCid, G7.Node) + ".lay";
+        CHECK(Build::ReadLayout(Lp, &L));
+        CHECK(!L.Boot.empty() && L.Boot == Build::BootId());
+        L.Boot = "the start before this one";
+        std::string LErr;
+        CHECK(Build::WriteLayout(Lp, L, &LErr));
+    }
+    const size_t MadeAgain = Made();
+    const auto H8 = Commit("h", G7.Node, 16ull << 30, {}, 8);
+    CHECK(H8.AnchorMissing.empty() && H8.UnitBytes < 60000);
+    CHECK(Made() > MadeAgain);
+    // an anchor is kept under its node's CID and its delta's own mark: the same files committed into two packages
+    // with other settings are the same node and two deltas, and each has its own anchor
+    {
+        std::string Text;
+        for (int I = 0; I < 20000; ++I) Text += "line " + std::to_string(I * 7919 % 1000) + " of a file that compresses\n";
+        fs::remove_all(R + "/src2");
+        Put(R + "/src2/readme.txt", Text);
+        Build::CommitResult P1, P2;
+        std::string E2;
+        Build::CommitOptions O2; O2.CacheDir = R + "/cache"; O2.FlatCache = R + "/flat";
+        O2.Level = 19;
+        CHECK(Build::CommitFolder(R + "/src2", R + "/pkg-p", "t", Store.get(), &P1, &E2, O2));
+        O2.Level = 1;
+        CHECK(Build::CommitFolder(R + "/src2", R + "/pkg-q", "t", Store.get(), &P2, &E2, O2));
+        CHECK_EQ(P1.NodeCid, P2.NodeCid);
+        CHECK(P1.UnitBytes != P2.UnitBytes);
+        const std::string Id1 = Build::AnchorId(P1.NodeCid, P1.Node), Id2 = Build::AnchorId(P2.NodeCid, P2.Node);
+        CHECK(!Id1.empty() && !Id2.empty() && Id1 != Id2 && Id1.rfind(P1.NodeCid + "-", 0) == 0);
+        CHECK(fs::exists(R + "/flat/anchor-" + Id2 + ".idx") && fs::exists(R + "/flat/anchor-" + Id2 + ".lay"));
+        CHECK(Build::AnchorId(P1.NodeCid, R + "/pkg-p/no such node.json").empty());
+    }
+    // the chain proves from the package alone
+    Build::D3::Prover Pv;
+    for (const auto *X : { &A, &B, &C, &D, &E5, &F6, &G7, &H8 }) { Build::D3::Prover::Result Pr; std::string PE; CHECK(Pv.Node(X->Node, &Pr, PE)); CHECK_EQ(PE, std::string()); }
+    fs::remove_all(R);
+}
+
+// Teeth: a commit cut short between its two writes leaves a delta with no node. The next commit of that label takes its
+// place; a delta whose node is in the package under any name is never taken for one. A builder that refuses the label
+// for ever, or removes a delta a node needs, fails here.
+TEST(a_delta_left_without_its_node_is_made_again)
+{
+    const std::string R = Root("orphan");
+    auto Store = Build::Table::Open(R + "/store");
+    Put(R + "/src/a.bin", Noise(30000, 1));
+    Build::CommitResult R1, R2, R3;
+    std::string Err;
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "One", Store.get(), &R1, &Err));
+    const std::string NodeBytes = Read(R1.Node);
+    // (the node gone, as if the commit had stopped before writing it)
+    fs::remove(R1.Node);
+    Put(R + "/src/a.bin", Noise(30000, 2));
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "One", Store.get(), &R2, &Err));
+    CHECK_EQ(Err, std::string());
+    CHECK(R2.NodeCid != R1.NodeCid);
+    { Build::D3::Prover Pv; Build::D3::Prover::Result Pr; std::string PE; CHECK(Pv.Node(R2.Node, &Pr, PE)); CHECK_EQ(PE, std::string()); }
+    // a delta whose node is there under another name is some node's storage: the label is refused, the delta stays
+    fs::rename(R2.Node, R + "/pkg/Renamed.json");
+    const auto Before = fs::file_size(R2.Unit);
+    CHECK(!Build::CommitFolder(R + "/src", R + "/pkg", "One", Store.get(), &R3, &Err));
+    CHECK(Err.find("Renamed.json") != std::string::npos);
+    CHECK(fs::exists(R2.Unit) && fs::file_size(R2.Unit) == Before);
+    fs::remove_all(R);
+}
+
+// Teeth: old storage is asked a file at a time, and a file's recipe is the first of its lines whose inputs are all
+// made: one that reads a file nothing makes, or that goes round in a ring with another, is passed over for the next.
+// A reader that takes the first line it finds gives no bytes for such a file (or the wrong error for ever).
+TEST(a_file_of_old_storage_is_made_by_its_first_recipe_that_can_be_made)
+{
+    const std::string R = Root("lazy-recipes");
+    const std::string Base = Noise(8000, 1), X = Base.substr(100, 5000), M = Base.substr(200, 3000);
+    auto CidOf = [](const std::string &B) { return Build::HashBytes(reinterpret_cast<const unsigned char *>(B.data()), B.size(), 1).Cid; };
+    Put(R + "/old/base.bin", Base);
+    const std::string M2 = Base.substr(300, 3000), M2c = CidOf(M2);
+    const std::string Bc = CidOf(Base), Xc = CidOf(X), Mc = CidOf(M), Yc = CidOf(Noise(6000, 50)), Wc = CidOf(Noise(6000, 51)), Qc = CidOf("never stored");
+    // x: a range of y first (y and w are made of each other: a ring), then pieces of the plain file
+    // m: a range of a file nothing makes first, then pieces of the plain file
+    const std::string Tree = "VGTREE 2\n"
+        "range\tx.bin\t5000\t" + Xc + "\t" + Yc + "\t0..5000\n"
+        "pieces\tx.bin\t5000\t" + Xc + "\t-\t" + Bc + " 100..5100\n"
+        "range\ty.bin\t6000\t" + Yc + "\t" + Wc + "\t0..6000\n"
+        "range\tw.bin\t6000\t" + Wc + "\t" + Yc + "\t0..6000\n"
+        "range\tm.bin\t3000\t" + Mc + "\t" + Qc + "\t0..3000\n"
+        "pieces\tm.bin\t3000\t" + Mc + "\t-\t" + Bc + " 200..3200\n"
+        "range\tm2.bin\t3000\t" + M2c + "\t" + Qc + "\t0..3000\n"          // (asked after m: by then that file is known to be made by nothing)
+        "pieces\tm2.bin\t3000\t" + M2c + "\t-\t" + Bc + " 300..3300\n";
+    MakeMixedZip(R + "/old/t.vgtz", { { "TREE.txt", Tree, true } });
+    auto NodeOf = [](const std::string &Label, const std::vector<std::tuple<std::string, uint64_t, std::string>> &Files) {
+        nlohmann::ordered_json N2, Fs = nlohmann::ordered_json::object();
+        N2["LABEL"] = Label;
+        for (const auto &[P, Sz, C] : Files) Fs[P] = nlohmann::ordered_json::array({ Sz, C });
+        N2["FILES"] = std::move(Fs);
+        return N2;
+    };
+    const nlohmann::ordered_json N = NodeOf("Old", { { "m.bin", 3000, Mc }, { "m2.bin", 3000, M2c }, { "x.bin", 5000, Xc } });
+    std::string Err;
+    auto Src = Build::StoredSource::Open(N, { R + "/old" }, R + "/cache", R + "/scratch", "Old", &Err);
+    CHECK(Src != nullptr);
+    CHECK_EQ(Err, std::string());
+    if (!Src) return;
+    std::vector<Build::SourceEntry> L;
+    CHECK(Src->List(&L, nullptr) && L.size() == 3);
+    for (const Build::SourceEntry &E : L)
+    {
+        std::string BE;
+        const auto F = Src->Bytes(E, &BE);
+        CHECK_EQ(BE, std::string());
+        CHECK(F && std::string(reinterpret_cast<const char *>(F->P), F->N) == (E.Path == "x.bin" ? X : E.Path == "m.bin" ? M : M2));
+    }
+    // a file whose only recipes go round in a ring is said so when it is read: nothing makes it
+    {
+        const nlohmann::ordered_json N2 = NodeOf("Ring", { { "y.bin", 6000, Yc } });
+        auto S2 = Build::StoredSource::Open(N2, { R + "/old" }, R + "/cache", R + "/scratch2", "Ring", &Err);
+        CHECK(S2 != nullptr);
+        std::vector<Build::SourceEntry> L2;
+        std::string BE;
+        if (S2) { CHECK(S2->List(&L2, nullptr) && L2.size() == 1); CHECK(!L2.empty() && !S2->Bytes(L2[0], &BE) && BE.find("nothing in its package makes it") != std::string::npos); }
+    }
+    // a node naming a file with no line at all is refused when the source is opened
+    {
+        const nlohmann::ordered_json N3 = NodeOf("Lost", { { "q.bin", 12, Qc } });
+        std::string E3;
+        CHECK(Build::StoredSource::Open(N3, { R + "/old" }, R + "/cache", R + "/scratch3", "Lost", &E3) == nullptr);
+        CHECK(E3.find("nothing in its package makes") != std::string::npos);
+    }
+    fs::remove_all(R);
+}
+
+// THE BYTES LET GO (26 December). A container inside a container inside a container: each level's bytes go back to the
+// builder's disk when the level is decoded, so the arena never holds more than two of them, and at the end only the
+// file inside. Teeth: every level kept until the commit ends (three of them at once: Bloodborne's package held 87 GB
+// of a disk with 88 free), or a member's stretch given back with its container's (the engine then makes other bytes).
+TEST(a_container_inside_containers_gives_each_level_back_as_it_is_decoded)
+{
+    const std::string R = Root("levels");
+    const uint64_t S = 64u << 20, M = 1u << 20;
+    const std::string F = Noise(S, 31);
+    // (an archive that packs nothing: decoding and proving a level is a copy and a hash of it)
+    Put(R + "/src/deep.sarc", MakeSarc({ { "l1.sarc", MakeSarc({ { "l2.sarc", MakeSarc({ { "f.bin", F } }) } }) } }));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Deep", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty());
+    CHECK(Res.Decoded == 3);
+    CHECK(Res.ScratchBytes >= 3 * S);                       // (three levels were written)
+    // (two levels and what a lane asks of the disk ahead, 16 MiB each of three lanes; three levels are 192 MiB and more)
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "peak %llu MiB, held %llu MiB\n", static_cast<unsigned long long>(Res.ScratchPeak / M), static_cast<unsigned long long>(Res.ScratchHeld / M));
+    CHECK(Res.ScratchPeak >= 2 * S && Res.ScratchPeak < 190 * M);
+    CHECK(Res.ScratchHeld >= S && Res.ScratchHeld < S + 60 * M);
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    CHECK(Tree.find("\ndeep.sarc#SARC:l1.sarc#SARC:l2.sarc#SARC:f.bin\t" + std::to_string(S) + "\t") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Once the plan knows what is stored, nothing else stays in the arena: a version that changes one small member of an
+// archive holds that member, not the archive it decoded to find it. Teeth: the arena swept only when the commit ends
+// (the unchanged member's 96 MiB held through the match, the record and the delta's writing).
+TEST(a_version_holds_on_the_builders_disk_only_what_it_stores)
+{
+    const std::string R = Root("holds");
+    const uint64_t M = 1u << 20;
+    const std::string Big = Noise(96 * M, 5);
+    Put(R + "/b1/pack.sarc", MakeSarc({ { "big.bin", Big }, { "small.bin", Noise(9000, 6) } }));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res, Res2;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/b1", R + "/pkg", "One", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty() && Res.Decoded == 1);
+    CHECK(Res.ScratchHeld >= 96 * M);                       // (the first version stores it)
+    Put(R + "/b2/pack.sarc", MakeSarc({ { "big.bin", Big }, { "small.bin", Noise(9000, 7) } }));
+    Build::CommitOptions O2 = O; O2.Parent = Res.Node;
+    CHECK(Build::CommitFolder(R + "/b2", R + "/pkg", "Two", Store.get(), &Res2, &Err, O2));
+    CHECK(Err.empty() && Res2.Decoded == 1);
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "peak %llu MiB, held %llu MiB, unit %llu\n", static_cast<unsigned long long>(Res2.ScratchPeak / M), static_cast<unsigned long long>(Res2.ScratchHeld / M), static_cast<unsigned long long>(Res2.UnitBytes));
+    CHECK(Res2.ScratchPeak >= 96 * M);                      // (it was decoded: the archive lay there)
+    CHECK(Res2.ScratchHeld < 72 * M);                       // (and is gone: what three lanes asked ahead, and the small member)
+    CHECK(Res2.UnitBytes < M);
+    CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// A container that was decoded and let go, and that a container planned later reads as its side input, is made again
+// from its members and held to its CID: the dictionary here is itself a zip, decoded two waves before the file that
+// needs it is planned again. Teeth: a part let go that cannot be had again (the file is then kept whole, its side
+// "missing", and what is decided depends on what was given back), or one made again as other bytes.
+TEST(a_side_input_that_was_decoded_and_let_go_is_made_again)
+{
+    const std::string R = Root("sideagain");
+    // (a zip with a member stored as it is, so the zip's own bytes hold words the file's frame is matched against,
+    // and members deflated, so the zip is a closed container: made of its content, let go once decoded)
+    std::string Words;
+    for (int I = 0; I < 200; ++I) Words += "actor_" + std::to_string(I * 7919 % 1000) + "_bfres_model_texture_shader ";
+    MakeMixedZip(R + "/dict.zip", { { "words.txt", Words, true }, { "d0.txt", std::string(9000, 'x') + Noise(5000, 41), false },
+                                    { "d1.txt", std::string(7000, 'y') + Noise(5000, 42), false } });
+    const std::string Dict = Read(R + "/dict.zip");
+    CHECK(Dict.size() > 4096);
+    std::string Text;
+    for (int I = 0; I < 400; ++I) Text += "actor_" + std::to_string(I * 104729 % 1000) + "_bfres_model_texture_shader " + std::to_string(I) + "\n";
+    Text += Noise(6000, 9);
+    CHECK(Zstd(Text, Dict).size() < Zstd(Text).size());     // (the dictionary is used)
+    // (the zip first and 70 KiB after it: a SARC that ended with a zip's directory would be taken for the zip)
+    Put(R + "/b1/Pack/ZsDic.pack.zs", Zstd(MakeSarc({ { "zs.zsdic", Dict }, { "bcett.byml.zsdic", Noise(70000, 4) } })));
+    Put(R + "/b1/Model/a.bfres.zs", Zstd(Text, Dict));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/b1", R + "/pkg", "One", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty());
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "decoded %llu, side missing %llu\n", static_cast<unsigned long long>(Res.Decoded), static_cast<unsigned long long>(Res.SideMissing));
+    CHECK(Res.Decoded == 4 && Res.SideMissing == 0);       // ZsDic.pack.zs, its SARC, the dictionary (a zip), a.bfres.zs
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Tree.find("\nModel/a.bfres.zs\t=\tZSTDDICT/") != std::string::npos && Tree.find("\tModel/a.bfres.zs#ZSTDDICT#rec\tPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\n") != std::string::npos);
+    const size_t L = Tree.find("\nPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\t");
+    CHECK(L != std::string::npos && Tree.substr(L + 1, Tree.find('\n', L + 1) - L - 1).find("\t=\tZIP/") != std::string::npos);   // (the side is a closed container)
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// The deep proof: every file a node lists is made a second time, down its chain of records (the walk), beside its
+// making through the map; each of the two a job of its own, so a large file's two makings run side by side. Teeth: a
+// proof asked to be deep that walks nothing, or one that counts a file's bytes twice for having made it twice.
+TEST(a_deep_proof_makes_every_listed_file_a_second_time_by_its_records)
+{
+    const std::string R = Root("deepproof");
+    auto Store = Build::Table::Open(R + "/store");
+    Put(R + "/v0/a.bin", Noise(40000, 1));
+    Put(R + "/v0/b.bin", Noise(9000, 2));
+    Put(R + "/v0/c.bin", Noise(300, 3));
+    Build::CommitResult Res, Res2;
+    std::string Err, Why;
+    CHECK(Build::CommitFolder(R + "/v0", R + "/pkg", "v0", Store.get(), &Res, &Err));
+    Put(R + "/v1/a.bin", Noise(40000, 1));
+    Put(R + "/v1/b.bin", Noise(9000, 2) + "more");
+    Put(R + "/v1/d.bin", Noise(5000, 4));
+    Build::CommitOptions O2; O2.Parent = Res.Node;
+    CHECK(Build::CommitFolder(R + "/v1", R + "/pkg", "v1", Store.get(), &Res2, &Err, O2));
+    Build::D3::Prover Plain, Deep;
+    Deep.Deep = true;
+    Build::D3::Prover::Result P0, P1, D0, D1;
+    CHECK(Plain.Node(Res.Node, &P0, Why) && Plain.Node(Res2.Node, &P1, Why));
+    CHECK(Deep.Node(Res.Node, &D0, Why) && Deep.Node(Res2.Node, &D1, Why));
+    CHECK(P0.Checked == 3 && P0.ByRecord == 0 && P1.Checked >= 2 && P1.ByRecord == 0);
+    CHECK(D0.Checked == P0.Checked && D0.ByRecord == D0.Checked);
+    CHECK(D1.Checked == P1.Checked && D1.ByRecord == D1.Checked);
+    CHECK(D0.Bytes == P0.Bytes && D1.Bytes == P1.Bytes && D0.Parts == P0.Parts && D1.Parts == P1.Parts);
+    fs::remove_all(R);
+}
+
+// Every stream of one member is a ring (its content is that member, whole, and the member has the content's bytes:
+// a copy of it), cut by storing the member. All of them are cut in one walk of the plan. Teeth: the walk begun again
+// from the first part after every cut (forty thousand streams took minutes; Bloodborne's plan, a million parts with
+// tens of thousands of such streams, held one thread for over half an hour after everything was decoded).
+TEST(a_plan_of_many_one_member_streams_has_its_rings_cut_in_one_walk)
+{
+    Build::Plan P;
+    const unsigned N = 40000;
+    std::vector<uint32_t> Ks, Cs, Ms;
+    for (unsigned I = 0; I < N; ++I)
+    {
+        const std::string Name = "f" + std::to_string(I) + ".zs";
+        auto Make = [&](const std::string &Addr, const std::string &Cid, uint64_t Size, Build::Part::Kind What, uint32_t Up) {
+            Build::Part X;
+            X.Addr = Addr; X.Cid = Cid; X.Size = Size; X.What = What; X.TopLen = static_cast<uint32_t>(Name.size()); X.Depth = Up == Build::NoPart ? 0 : 1;
+            return P.Add(std::move(X), Up);
+        };
+        const uint32_t K = Make(Name, "k" + std::to_string(I), 50, Build::Part::File, Build::NoPart);
+        const uint32_t C = Make(Name + "#ZSTD", "d" + std::to_string(I), 100, Build::Part::Content, K);
+        const uint32_t Rc = Make(Name + "#ZSTD#rec", "r" + std::to_string(I), 10, Build::Part::Rec, K);
+        const uint32_t M = Make(Name + "#ZSTD:data", "d" + std::to_string(I), 100, Build::Part::Member, K);
+        P.Parts[C].How = Build::Part::Joined;
+        P.SetPieces(C, { { Build::Piece::Own, M, 0, 100 } });
+        Build::Closing Cl;
+        Cl.Enc = "ZSTD"; Cl.Version = 1; Cl.Args = { C, Rc };
+        P.Parts[K].How = Build::Part::Closed;
+        P.Parts[K].Ref = static_cast<uint32_t>(P.Closings.size());
+        P.Closings.push_back(std::move(Cl));
+        Ks.push_back(K); Cs.push_back(C); Ms.push_back(M);
+    }
+    Build::BaseOf Base;
+    Build::CommitResult R;
+    std::string Err;
+    const auto T0 = std::chrono::steady_clock::now();
+    CHECK(Build::Resolve(P, Base, true, R, &Err));
+    const double S = std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
+    CHECK(Err.empty());
+    bool Right = true;
+    for (unsigned I = 0; I < N && Right; ++I)
+        Right = P.Parts[Ks[I]].How == Build::Part::Closed && P.Parts[Cs[I]].How == Build::Part::Joined && P.Parts[Ms[I]].How == Build::Part::Stored;
+    CHECK(Right);
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "resolved in %.2f s\n", S);
+    CHECK(S < 20);                                           // (a fraction of a second; begun again after each cut, minutes)
+    // a ring with no copy on it is refused, and named
+    Build::Plan Q;
+    Build::Part A, B;
+    A.Addr = "a"; A.Cid = "x"; A.Size = 5; A.TopLen = 1;
+    B.Addr = "b"; B.Cid = "y"; B.Size = 5; B.TopLen = 1;
+    const uint32_t Ai = Q.Add(std::move(A), Build::NoPart), Bi = Q.Add(std::move(B), Build::NoPart);
+    Q.Parts[Ai].How = Build::Part::Joined; Q.SetPieces(Ai, { { Build::Piece::Own, Bi, 0, 5 } });
+    Q.Parts[Bi].How = Build::Part::Joined; Q.SetPieces(Bi, { { Build::Piece::Own, Ai, 0, 5 } });
+    CHECK(!Build::Resolve(Q, Base, true, R, &Err) && Err.find("is made of itself") != std::string::npos);
+}
+
+#include "vgthreads.h"
+
+// A WIDE READ: a file that is many parts (an archive read in place, each member closed again by its plugin) read a
+// megabyte or more at a time is made on the threads the process has to spare, through the map and through the walk,
+// and is the same bytes as when read a little at a time on one. Teeth: a part put at the wrong place of the caller's
+// buffer, a range left unread when a helper took it, a walk that still holds the reader's lock while it reads (then
+// no helper ever gets a range: nothing is lent), or wide reads on without being asked for (a launch's reads stay on
+// the thread that asks).
+TEST(a_wide_read_of_a_file_of_many_parts_is_made_on_spare_threads_and_is_the_same_bytes)
+{
+    const std::string R = Root("wide");
+    std::vector<std::tuple<std::string, std::string, bool>> Files;
+    for (int I = 0; I < 40; ++I)
+    {
+        std::string T;
+        for (int J = 0; J < 2500; ++J) T += "image " + std::to_string(I) + " row " + std::to_string(J * (I + 3) % 977) + " of the atlas\n";
+        Files.emplace_back("img/i" + std::to_string(I) + ".zst", Zstd(T + Noise(90000, 100 + I)), true);   // (stored: each a stream of its own)
+    }
+    fs::create_directories(R + "/src");
+    MakeMixedZip(R + "/src/res.goo", Files);
+    const std::string Want = Read(R + "/src/res.goo");
+    CHECK(Want.size() > (3u << 20));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Wide", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty() && Res.Rejoined == 1 && Res.Decoded >= 40);
+    auto ReadAll = [&](ByteSource &S, size_t Step) {
+        std::string Out(S.size(), '\0');
+        for (uint64_t At = 0; At < Out.size(); At += Step)
+            if (!S.preadAll(Out.data() + At, static_cast<size_t>(std::min<uint64_t>(Step, Out.size() - At)), At)) return std::string("does not read");
+        return Out;
+    };
+    const bool Was = vgthreads::WideReads().exchange(false);
+    {
+        delta3::Reader Rd;
+        const auto Fm = Rd.flatten(Res.Unit, Err, Res.NodeCid);
+        CHECK(Fm != nullptr);
+        if (Fm)
+        {
+            const auto Map = Rd.openFlat(Fm, "res.goo", Err);
+            const auto Walk = Rd.openByRecord(Res.Unit, "res.goo", Err, Res.NodeCid);
+            CHECK(Map && Walk);
+            if (Map && Walk)
+            {
+                // not asked for: a read as wide as the file lends nothing
+                const uint64_t L0 = vgthreads::Lent().load();
+                CHECK(ReadAll(*Map, Want.size()) == Want && ReadAll(*Walk, Want.size()) == Want);
+                CHECK(vgthreads::Lent().load() == L0);
+                // asked for: the map's read lends threads, then the walk's does; narrow reads lend none; all the same bytes
+                vgthreads::WideReads().store(true);
+                CHECK(ReadAll(*Map, 65536) == Want && ReadAll(*Walk, 65536) == Want);
+                CHECK(vgthreads::Lent().load() == L0);
+                const uint64_t H0 = vgthreads::Helped().load();
+                CHECK(ReadAll(*Map, Want.size()) == Want);
+                const uint64_t L1 = vgthreads::Lent().load(), H1 = vgthreads::Helped().load();
+                CHECK(vgthreads::Limit() < 2 || (L1 > L0 && H1 > H0));
+                // (the walk's helpers take ranges only if the lock is free while bytes are read)
+                CHECK(ReadAll(*Walk, Want.size()) == Want);
+                CHECK(vgthreads::Limit() < 2 || (vgthreads::Lent().load() > L1 && vgthreads::Helped().load() > H1));
+                CHECK(ReadAll(*Map, (1u << 20) + 12345) == Want && ReadAll(*Walk, (1u << 20) + 777) == Want);
+                // (and several at once on one reader, each opening the file for itself: walks no longer wait for one another)
+                {
+                    std::vector<std::thread> Ts;
+                    std::atomic<int> Wrong{ 0 };
+                    for (int T = 0; T < 6; ++T)
+                        Ts.emplace_back([&, T] {
+                            std::string E2;
+                            const auto S = T % 2 ? Rd.openByRecord(Res.Unit, "res.goo", E2, Res.NodeCid) : Rd.openFlat(Fm, "res.goo", E2);
+                            if (!S || ReadAll(*S, T < 3 ? Want.size() : 300000) != Want) ++Wrong;
+                        });
+                    for (std::thread &T : Ts) T.join();
+                    CHECK(Wrong.load() == 0);
+                }
+                CHECK(vgthreads::Busy().load() == 0);       // (every thread lent was given back)
+            }
+        }
+    }
+    // and the deep proof, which reads this way, proves it
+    Build::D3::Prover Deep;
+    Deep.Deep = true;
+    Build::D3::Prover::Result D0;
+    std::string Why;
+    CHECK(Deep.Node(Res.Node, &D0, Why));
+    CHECK(D0.Checked == 1 && D0.ByRecord == 1 && vgthreads::Busy().load() == 0);
+    vgthreads::WideReads().store(Was);
+    fs::remove_all(R);
+}
+
+// The rings cut in one walk are the rings a walk begun again after every cut would cut, in the same order, whatever
+// the plan: rings through one another, a cut in the middle of the walk's stack, a cut of the part the walk began at.
+// Held against that slower way on two thousand plans made by chance. Teeth: a part left unvisited after a cut, a
+// finished part that should have been walked again, another copy cut than the one the first ring found names.
+TEST(the_rings_cut_in_one_walk_are_those_cut_by_beginning_again_each_time)
+{
+    auto Inputs = [](const Build::Plan &P, uint32_t I) {
+        std::vector<uint32_t> In;
+        const Build::Part &X = P.Parts[I];
+        if (X.How == Build::Part::Ranges || X.How == Build::Part::Joined) { for (uint32_t J = X.P0; J < X.P0 + X.Pn; ++J) if (P.Pieces[J].K == Build::Piece::Own) In.push_back(P.Pieces[J].Of); }
+        else if (X.How == Build::Part::Closed) In = P.Closings[X.Ref].Args;
+        else if (X.How == Build::Part::Copy) In.push_back(X.Ref);
+        return In;
+    };
+    // (the way it was: the first ring a walk from the start finds, cut; and again, until none)
+    auto Old = [&](Build::Plan &P) {
+        for (;;)
+        {
+            std::vector<uint8_t> Color(P.Parts.size(), 0);
+            struct Frame { uint32_t I; std::vector<uint32_t> In; size_t At; };
+            std::vector<Frame> Stack;
+            std::vector<uint32_t> Ring;
+            for (uint32_t Root : P.Order)
+            {
+                if (Color[Root] || !Ring.empty()) continue;
+                Color[Root] = 1; Stack.push_back({ Root, Inputs(P, Root), 0 });
+                while (!Stack.empty() && Ring.empty())
+                {
+                    Frame &F = Stack.back();
+                    if (F.At == F.In.size()) { Color[F.I] = 2; Stack.pop_back(); continue; }
+                    const uint32_t J = F.In[F.At++];
+                    if (Color[J] == 2) continue;
+                    if (Color[J] == 1) { size_t K = Stack.size(); while (K-- > 0) { Ring.push_back(Stack[K].I); if (Stack[K].I == J) break; } break; }
+                    Color[J] = 1; Stack.push_back({ J, Inputs(P, J), 0 });
+                }
+            }
+            if (Ring.empty()) return true;
+            uint32_t Cut = Build::NoPart;
+            for (uint32_t I : Ring) if (P.Parts[I].How == Build::Part::Copy && (Cut == Build::NoPart || I > Cut)) Cut = I;
+            if (Cut == Build::NoPart) return false;
+            P.Parts[Cut].How = Build::Part::Stored; P.Parts[Cut].Ref = Build::NoPart; P.Parts[Cut].Pn = 0;
+        }
+    };
+    uint32_t X = 12345;
+    auto Rnd = [&](uint32_t N) { X = X * 1664525u + 1013904223u; return (X >> 8) % N; };
+    unsigned Cuts = 0, Refused = 0, Differ = 0;
+    for (int Round = 0; Round < 2000; ++Round)
+    {
+        const uint32_t N = 3 + Rnd(40);
+        auto Make = [&](Build::Plan &P) {
+            for (uint32_t I = 0; I < N; ++I) { Build::Part T; T.Addr = "p" + std::to_string(I); T.Cid = "c" + std::to_string(I); T.Size = 10; T.TopLen = static_cast<uint32_t>(T.Addr.size()); P.Add(std::move(T), Build::NoPart); }
+        };
+        Build::Plan A;
+        Make(A);
+        // (mostly copies, so that most rings can be cut; some joined and closed parts; edges to anywhere, itself left out)
+        for (uint32_t I = 0; I < N; ++I)
+        {
+            auto Other = [&] { uint32_t J = Rnd(N); return J == I ? (J + 1) % N : J; };
+            const uint32_t Kind = Rnd(10);
+            if (Kind < 5) { A.Parts[I].How = Build::Part::Copy; A.Parts[I].Ref = Other(); }
+            else if (Kind < 7) { std::vector<Build::Piece> Ps; for (uint32_t K = 0, M = 1 + Rnd(3); K < M; ++K) Ps.push_back({ Build::Piece::Own, Other(), 0, 5 }); A.Parts[I].How = Build::Part::Joined; A.SetPieces(I, Ps); }
+            else if (Kind < 8) { Build::Closing Cl; Cl.Enc = "X"; Cl.Args = { Other(), Other() }; A.Parts[I].How = Build::Part::Closed; A.Parts[I].Ref = static_cast<uint32_t>(A.Closings.size()); A.Closings.push_back(Cl); }
+            else A.Parts[I].How = Build::Part::Stored;
+        }
+        for (uint32_t I = 0; I < N; ++I) A.Order.push_back(I);
+        // (the walk's order is the plan's: tried in another order too)
+        if (Round % 2) for (uint32_t I = N; I-- > 1;) std::swap(A.Order[I], A.Order[Rnd(I + 1)]);
+        Build::Plan B = A;
+        std::string Why;
+        const bool Oa = Old(A), Ob = Build::CutRings(B, &Why);
+        if (Oa != Ob) { ++Differ; continue; }
+        if (!Oa) { ++Refused; CHECK(Why.find("is made of itself") != std::string::npos); continue; }
+        for (uint32_t I = 0; I < N; ++I)
+        {
+            if (A.Parts[I].How != B.Parts[I].How || A.Parts[I].Ref != B.Parts[I].Ref) { ++Differ; break; }
+            if (A.Parts[I].How == Build::Part::Stored) ++Cuts;
+        }
+    }
+    CHECK(Differ == 0);
+    CHECK(Cuts > 2000 && Refused > 50);                     // (both happened, many times)
+}
+
+// A parent's anchor that is no longer in the flat cache (the machine started again since) is made again from the
+// package for the child's commit; if that commit then fails, what was made again goes with it: left there, it is what
+// took the room, and the next try would find less. Teeth: a failed commit that leaves the base it made in the cache.
+TEST(a_base_made_again_for_a_commit_that_fails_does_not_stay)
+{
+    const std::string R = Root("remade");
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitOptions O; O.FlatCache = R + "/flat"; O.FlatCacheGrace = 0;
+    RecipeSource S0;                                        // (another package first: the store learns late.bin's recipe)
+    S0.Files["late.bin"] = Noise(30000, 9);
+    Build::CommitResult R0, R1, R2, R3;
+    std::string Err;
+    CHECK(Build::Commit(S0, R + "/other", "One", Store.get(), &R0, &Err));
+    RecipeSource S1;
+    S1.Files["big.bin"] = Noise(200000, 1);
+    S1.Files["small.bin"] = Noise(5000, 2);
+    CHECK(Build::Commit(S1, R + "/pkg", "One", Store.get(), &R1, &Err, O));
+    CHECK_EQ(Err, std::string());
+    auto Count = [&](const char *End) { size_t N = 0; std::error_code Ec; for (const auto &X : fs::directory_iterator(R + "/flat", Ec)) { const std::string Nm = X.path().filename().string(); if (Nm.size() >= strlen(End) && Nm.compare(Nm.size() - strlen(End), strlen(End), End) == 0) ++N; } return N; };
+    CHECK(Count(".lay") == 1);
+    // the machine "started again": the layout is gone, and the bytes it named
+    { std::error_code Ec; std::vector<fs::path> Go; for (const auto &X : fs::directory_iterator(R + "/flat", Ec)) { const std::string Nm = X.path().filename().string(); if (Nm.rfind("bytes-", 0) == 0 || Nm.find(".lay") != std::string::npos) Go.push_back(X.path()); } for (const auto &G : Go) fs::remove(G, Ec); }
+    CHECK(Count(".lay") == 0 && Count(".made") == 0);
+    // a child that fails once its base was made again: late.bin is known by its recipe, and the source lies about it
+    RecipeSource S2;
+    S2.Files = S1.Files;
+    S2.Files["big.bin"][1000] ^= 1;
+    S2.Files["late.bin"] = S0.Files["late.bin"];
+    S2.Files["late.bin"][77] ^= 1;
+    Build::CommitOptions O2 = O; O2.Parent = R1.Node;
+    CHECK(!Build::Commit(S2, R + "/pkg", "Two", Store.get(), &R2, &Err, O2));
+    CHECK(Err.find("makes other bytes") != std::string::npos);
+    CHECK(Count(".made") == 0 && Count(".lay") == 0);       // (nothing of the base it made again is left)
+    // the same child, right this time: its base is made again, kept, and the child is a delta of it
+    S2.Files["late.bin"][77] ^= 1;
+    Err.clear();
+    CHECK(Build::Commit(S2, R + "/pkg", "Two", Store.get(), &R3, &Err, O2));
+    CHECK_EQ(Err, std::string());
+    CHECK(R3.AnchorMissing.empty() && R3.UnitBytes < 60000);   // (big.bin's one changed byte, and late.bin)
+    CHECK(Count(".made") == 1);
+    CHECK(EngineMakesEveryFile(R3.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// What a long chain leaves in the flat cache: each version's kept bytes stay while a later version's layout names any
+// of them, and what later versions replaced is given back, so the cache holds what the anchors still wanted are made
+// of and not every version whole. Teeth: a cache that keeps a file whole for one byte still named (Frostpunk's 35
+// versions held 67 GB for two anchors), or one that gives back a stretch a wanted anchor names (the next version is
+// then matched over holes: it is built all the same, as new bytes, and is no small delta any more).
+TEST(the_flat_cache_gives_back_what_no_wanted_anchor_names)
+{
+    const std::string R = Root("cache-holes");
+    auto Store = Build::Table::Open(R + "/store");
+    const uint64_t M = 1u << 20;
+    // four files of 8 MiB; each version after the first replaces one of them whole
+    std::vector<std::string> F = { Noise(8 * M, 1), Noise(8 * M, 2), Noise(8 * M, 3), Noise(8 * M, 4) };
+    auto OnDisk = [&] {
+        uint64_t T = 0;
+        std::error_code Ec;
+        for (const auto &X : fs::directory_iterator(R + "/flat", Ec))
+            if (X.path().filename().string().rfind("bytes-", 0) == 0) { struct stat St{}; if (::stat(X.path().c_str(), &St) == 0) T += static_cast<uint64_t>(St.st_blocks) * 512; }
+        return T;
+    };
+    Build::CommitOptions O; O.FlatCache = R + "/flat"; O.FlatCacheGrace = 0; O.FlatCacheBytes = 0;   // (only wanted anchors stay)
+    std::string Parent, Err;
+    std::vector<uint64_t> Held;
+    Build::CommitResult Last;
+    for (int V = 0; V < 4; ++V)
+    {
+        if (V) F[V - 1] = Noise(8 * M, 10 + V);              // (one file is other bytes now)
+        // (and another has one byte changed: stored again, as its parent's bytes found by the hashes the cache kept
+        // of them, all but that byte. Found only if those hashes were kept too)
+        if (V) F[(V + 1) % 4][12345 + V] ^= 1;
+        MemSource S;
+        for (int I = 0; I < 4; ++I) S.Files["f" + std::to_string(I) + ".bin"] = F[I];
+        Build::CommitOptions Ov = O; Ov.Parent = Parent;
+        Build::CommitResult Res;
+        CHECK(Build::Commit(S, R + "/pkg", "v" + std::to_string(V), Store.get(), &Res, &Err, Ov));
+        CHECK(Res.AnchorMissing.empty() && Res.AnchorNotWritten.empty());
+        if (V) CHECK(Res.UnitBytes > 7 * M && Res.UnitBytes < 9 * M);   // (one file new; one its parent's but a byte; two as they were)
+        Parent = Res.Node;
+        Held.push_back(OnDisk());
+        Last = Res;
+    }
+    if (getenv("VG_SHOW_TREE")) for (uint64_t H : Held) fprintf(stderr, "cache holds %llu MiB\n", static_cast<unsigned long long>(H / M));
+    // (four files and their hashes, whatever the version: 32 MiB and a thirty-second, not 32 + 8 for every version after)
+    for (uint64_t H : Held) CHECK(H >= 32 * M && H < 36 * M);
+    CHECK(EngineMakesEveryFile(Last.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// ---- only archives are decoded (27 December; USER: "images (as in pictures, not disk images) whole, only archives get
+// decoded"): a file that holds one picture, sound, film or font and no other file is that file, in whatever costume.
+
+// Teeth: a picture as a head and a zstd frame around a texture (World of Goo 2's .image: 1,898 of them were opened and
+// stored as 5.2 GB of pixels, each read back through the plugin's model at half a megabyte a second; its proof took ten
+// hours). Beside it in the same archive, the same costume around text and around an archive: those are still opened.
+TEST(a_file_that_holds_one_picture_under_a_head_and_a_stream_stays_whole)
+{
+    const std::string R = Root("onemedia");
+    fs::create_directories(R + "/src/game");
+    std::string Txt, Pix;
+    for (int I = 0; I < 3000; ++I) Txt += "a line of the sheet, number " + std::to_string(I * 7919 % 100003) + ", said once\n";
+    for (int I = 0; I < 3000; ++I) Pix += "pixel row " + std::to_string(I * 104729 % 100003) + " of the picture\n";
+    const std::string Ktx = std::string("\xABKTX 11\xBB\r\n\x1A\n", 12) + Pix;
+    const std::string Head("IMG1 a head of thirty-two bytes.", 32);
+    const std::string Pack = MakeSarc({ { "a.bin", Noise(5000, 91) }, { "b.bin", Noise(6000, 92) } });
+    MakeMixedZip(R + "/src/game/res.goo", { { "res/picture.image", Head + Zstd(Ktx), true }, { "res/sheet.bin", Head + Zstd(Txt), true }, { "res/pack.bin", Head + Zstd(Pack), true } });
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "OneMedia", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Err.empty() && Res.Refused == 0 && Res.MediaWhole == 1);
+    CHECK(Res.MediaExamples.size() == 1 && Res.MediaExamples[0].find("res/picture.image (ZSTWRAP)") != std::string::npos);
+    // (the picture: a member of the archive and nothing more; no entry inside it)
+    CHECK(Tree.find("game/res.goo#ZIP:res/picture.image\t") != std::string::npos && Tree.find("picture.image#") == std::string::npos);
+    // (the text and the archive under the same head and stream: opened as before)
+    CHECK(Tree.find("res/sheet.bin#ZSTWRAP:data.zst#ZSTD:data\t") != std::string::npos);
+    CHECK(Tree.find("res/pack.bin#ZSTWRAP:data.zst#ZSTD:data#SARC:a.bin\t") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: the other shapes of one picture and nothing else. A compressed texture (a zstd frame of a DDS: media by its
+// first bytes), a pack of one picture (media by its name), a picture codec's file (decoders.json media_encs: X-COM's
+// run-length pictures, whose pixels have no mark and no name). Each stays whole. A pack of two pictures is an archive,
+// and a compressed text is no picture: both are opened.
+TEST(one_picture_in_a_wrapper_or_alone_in_a_pack_is_no_archive)
+{
+    const std::string R = Root("onemedia2");
+    fs::create_directories(R + "/src");
+    std::string Txt, Pix;
+    for (int I = 0; I < 3000; ++I) Txt += "a line of the manual, number " + std::to_string(I * 7919 % 100003) + ", said once\n";
+    for (int I = 0; I < 3000; ++I) Pix += "texel row " + std::to_string(I * 104729 % 100003) + " of the texture\n";
+    Put(R + "/src/tex.zs", Zstd(std::string("DDS |\0\0\0", 8) + Pix));
+    Put(R + "/src/text.zs", Zstd(Txt));
+    Put(R + "/src/one.sarc", MakeSarc({ { "only.png", Noise(6000, 93) } }));
+    Put(R + "/src/two.sarc", MakeSarc({ { "a.png", Noise(6000, 94) }, { "b.png", Noise(5000, 95) } }));
+    // (a compressed pack of one sound: the pack is read in place inside the stream's content, so the stream's own turn
+    // sees the sound through it. A FromSoftware texture: a DCX stream around a pack of one DDS)
+    Put(R + "/src/voice.zs", Zstd(MakeBif({ std::string("OggS") + Noise(7000, 97) })));
+    {   // (one code of 64,000 pixels, then the end code)
+        std::string Spk("\xFE\xFF\x00\x7D", 4);
+        Spk += Noise(64000, 96);
+        Spk += std::string("\xFD\xFF", 2);
+        Put(R + "/src/pic.spk", Spk);
+    }
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "OneMedia2", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Err.empty() && Res.Refused == 0);
+    CHECK(Res.MediaWhole == 4);
+    for (const char *Whole : { "tex.zs", "one.sarc", "pic.spk", "voice.zs" })
+    {
+        CHECK(Tree.find(std::string("\n") + Whole + "\t=\tnew\t") != std::string::npos);
+        CHECK(Tree.find(std::string(Whole) + "#") == std::string::npos);
+    }
+    CHECK(Tree.find("two.sarc#SARC:a.png\t") != std::string::npos && Tree.find("two.sarc#SARC:b.png\t") != std::string::npos);
+    CHECK(Tree.find("\ntext.zs\t=\tZSTD/") != std::string::npos && Tree.find("text.zs#ZSTD:data\t") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }

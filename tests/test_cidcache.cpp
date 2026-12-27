@@ -15,6 +15,9 @@
 #include "vfsops.h"
 #include "treelayer.h"
 #include "plugins/vgplugin.h"
+#include "commit.h"
+#include "store.h"
+#include "delta3.h"
 
 #include <filesystem>
 #include <fstream>
@@ -183,6 +186,274 @@ TEST(cidcache_a_gen10_launch_mounts_every_file_from_its_packages_storage)
     fs::last_write_time(D / "game.bin", fs::last_write_time(D / "game.bin") + std::chrono::seconds(10));
     { json S3 = Sj; S3["layers"][0]["source"] = ""; CHECK_EQ(CidCache::UseRecipes(S3, Cache), (size_t)4); }   // game.bin, r.bin, p.bin, lost.bin
     fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//DECISION 29, the launch end to end: a chain of versions the builder made (each a diff of its parent, every tree its
+//version's whole map) under a node that takes the last of them and adds what to run (as Minecraft's playable versions
+//take their content's chain): the composition mounts the chain as ONE map layer, its older versions never read (the
+//library holds only the top two: a chain walk would miss them), and every file reads back, the last version's, a file
+//removed on the way gone. A tree that maps another node, or none, is composed through its chain as before. Teeth: a map
+//layer per version (the chain read), the probe ignoring the node's CID, a map layer serving every root's files, the files
+//of an older version.
+TEST(a_gen10_chain_of_files_only_mounts_as_one_map_layer)
+{
+    const fs::path D = Fresh("mapchain"), W = Fresh("mapchainwork");
+    auto Store = Build::Table::Open((W / "store").string());
+    std::map<std::string, std::string> Fs;
+    for (int I = 0; I < 40; ++I) Fs["data/f" + std::to_string(10 + I) + ".bin"] = std::string(3000 + I, static_cast<char>('a' + I % 26)) + std::to_string(I * 7919);
+    std::string Prev;
+    std::vector<std::string> Nodes;
+    for (int V = 0; V < 3; ++V)
+    {
+        if (V == 1) { Fs["data/f12.bin"] += "changed"; Fs.erase("data/f13.bin"); }
+        if (V == 2) { Fs["data/f14.bin"] = "a new body"; Fs["more/added.txt"] = "added in the last version"; }
+        const fs::path Src = W / ("src" + std::to_string(V));
+        for (const auto &[K, B] : Fs) Put(Src / K, B);
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = (W / "cache").string(); O.FlatCache = (W / "flat").string();
+        Build::CommitResult R;
+        std::string Err;
+        CHECK(Build::CommitFolder(Src.string(), D.string(), "v" + std::to_string(V), Store.get(), &R, &Err, O));
+        CHECK(Err.empty());
+        Prev = R.Node;
+        Nodes.push_back(R.NodeCid);
+        bool Plain = false; std::string Mc;
+        CHECK(delta3::HasMap(R.Unit, &Mc, &Plain) && Mc == R.NodeCid && Plain);
+    }
+    const json Top = { {"LABEL", "Play"}, {"TAKE", { {Nodes[2], true} }}, {"EXEC", { {"Game", { {"HOST", "linux"}, {"EXE", "data/f10.bin"} }} }} };
+    Put(D / "Play.json", Top.dump());
+    json LT, L2;
+    CHECK(NodeGraph::ReadTreeJsonBounded(D / "Play.json", LT));
+    CHECK(NodeGraph::ReadTreeJsonBounded(D / "v2.json", L2));
+    const std::string TopCid = LT["GEN10"]["CID"].get<std::string>();
+    Fold::Library Lib;
+    Lib.Nodes[TopCid] = { &LT, D.string() };
+    Lib.Nodes[Nodes[2]] = { &L2, D.string() };
+    // (the chain's nodes are in the library, as a package's always are: they are asked whether the chain is plain, the
+    // map's own word being a peer's; their file lists are still not composed, the map stands for them)
+    json L0, L1;
+    CHECK(NodeGraph::ReadTreeJsonBounded(D / "v0.json", L0));
+    CHECK(NodeGraph::ReadTreeJsonBounded(D / "v1.json", L1));
+    Lib.Nodes[Nodes[0]] = { &L0, D.string() };
+    Lib.Nodes[Nodes[1]] = { &L1, D.string() };
+    const Fold::Plan P = Fold::Resolve(Lib, TopCid);
+    CHECK(P.Error.empty());
+    const auto Ops = NodeLower::ContentOps(P);
+    CHECK_EQ(Ops.size(), (size_t)1);
+    if (Ops.size() != 1) { fs::remove_all(D); fs::remove_all(W); return; }
+    CHECK_EQ(Ops[0].second["TYPE"], json("VFSMapLayer"));
+    CHECK_EQ(Ops[0].second["MAP"]["NODE"], json(Nodes[2]));
+    const json L = ManifestModel::MakeVfsSpecLayer(Ops[0].second, (D / "v2.json").string(), "G");
+    CHECK_EQ(L["type"], json("map"));
+    CHECK_EQ(L["cid"], json(Nodes[2]));
+    std::string Err;
+    {
+        json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ L })} };
+        Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+        size_t Right = 0;
+        for (const auto &[K, B] : Fs) Right += ReadAll(S, "G/" + K) == B;
+        CHECK_EQ(Right, Fs.size());
+        CHECK_EQ(ReadAll(S, "G/data/f13.bin"), std::string("<open failed>"));   // (removed in v1: no such file)
+    }
+    //no map for this node (its tree gone): composed through its chain, which the library must then hold
+    fs::rename(D / "v2.vgtz", W / "v2.vgtz.away");
+    const Fold::Plan P2 = Fold::Resolve(Lib, TopCid);
+    bool Mapped = false;
+    // (its parent, whose delta is here, may still stand as its own map under it: what must not be mapped is v2)
+    for (const auto &O : NodeLower::ContentOps(P2)) if (O.second["TYPE"] == json("VFSMapLayer") && O.second["MAP"]["NODE"] == json(Nodes[2])) Mapped = true;
+    CHECK(!Mapped);
+    //a tree that maps another node (v1's, under v2's name): not trusted for v2
+    fs::copy_file(D / "v1.vgtz", D / "v2.vgtz");
+    const Fold::Plan P3 = Fold::Resolve(Lib, TopCid);
+    Mapped = false;
+    for (const auto &O : NodeLower::ContentOps(P3)) if (O.second["TYPE"] == json("VFSMapLayer") && O.second["MAP"]["NODE"] == json(Nodes[2])) Mapped = true;
+    CHECK(!Mapped);
+    fs::remove_all(D); fs::remove_all(W);
+}
+
+//Decision 29's map stands in for a chain only where the composition reads nothing else of it. A launch taking the last
+//version and, through another node, an older one of the same chain (a mod made for it): the chain is shared, so it is
+//composed as before (the history rule: the older version's files never cover the newer's), and the result serves the
+//newer bytes. A chain whose oldest tree is gone from this machine: no map either (the launch reads its chain, or
+//refuses; never a game with files missing). Teeth: map a shared chain; take a map whose trees are not all here.
+TEST(a_map_stands_in_only_for_a_private_complete_chain)
+{
+    const fs::path D = Fresh("mapshared"), W = Fresh("mapsharedwork");
+    auto Store = Build::Table::Open((W / "store").string());
+    std::map<std::string, std::string> Fs;
+    for (int I = 0; I < 12; ++I) Fs["data/f" + std::to_string(10 + I) + ".bin"] = std::string(2000 + I, static_cast<char>('k' + I % 9)) + std::to_string(I * 31);
+    std::string Prev;
+    std::vector<std::string> Nodes;
+    std::map<std::string, std::string> Last;
+    for (int V = 0; V < 3; ++V)
+    {
+        if (V > 0) Fs["data/f11.bin"] = "version " + std::to_string(V);
+        const fs::path Src = W / ("src" + std::to_string(V));
+        for (const auto &[K, B] : Fs) Put(Src / K, B);
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = (W / "cache").string(); O.FlatCache = (W / "flat").string();
+        Build::CommitResult R;
+        std::string Err;
+        CHECK(Build::CommitFolder(Src.string(), D.string(), "v" + std::to_string(V), Store.get(), &R, &Err, O));
+        Prev = R.Node;
+        Nodes.push_back(R.NodeCid);
+    }
+    Last = Fs;
+    std::map<std::string, json> Ls;
+    Fold::Library Lib;
+    for (int V = 0; V < 3; ++V) { CHECK(NodeGraph::ReadTreeJsonBounded(D / ("v" + std::to_string(V) + ".json"), Ls[Nodes[V]])); Lib.Nodes[Nodes[V]] = { &Ls[Nodes[V]], D.string() }; }
+    const json Mod = { {"LABEL", "Mod"}, {"TAKE", { {Nodes[1], true} }}, {"FILES", { {"mod/m.txt", json::array({ 3, CidOf("abc") })} }} };
+    Put(D / "Mod.json", Mod.dump());
+    json LM; CHECK(NodeGraph::ReadTreeJsonBounded(D / "Mod.json", LM));
+    const std::string ModCid = LM["GEN10"]["CID"].get<std::string>();
+    Lib.Nodes[ModCid] = { &LM, D.string() };
+    const json Top = { {"LABEL", "Play"}, {"TAKE", { {Nodes[2], true}, {ModCid, true} }} };
+    Put(D / "Play.json", Top.dump());
+    json LT; CHECK(NodeGraph::ReadTreeJsonBounded(D / "Play.json", LT));
+    const std::string TopCid = LT["GEN10"]["CID"].get<std::string>();
+    Lib.Nodes[TopCid] = { &LT, D.string() };
+    {
+        const Fold::Plan P = Fold::Resolve(Lib, TopCid);
+        CHECK(P.Error.empty());
+        size_t Shared = 0;                                                   // (v2's chain is shared with Mod's, v1 reached two
+        for (const auto &O : NodeLower::ContentOps(P))                       // ways: neither stands as a map; v0, below v1 only,
+            if (O.second["TYPE"] == json("VFSMapLayer") && (O.second["MAP"]["NODE"] == json(Nodes[2]) || O.second["MAP"]["NODE"] == json(Nodes[1]))) ++Shared;
+        CHECK_EQ(Shared, (size_t)0);                                         // may: it is its own files, in its own place)
+    }
+    //alone, the same chain is mapped; with its oldest tree gone, it is not
+    {
+        //(a WHEN naming the chain's oldest node: present, though the map stands in for its chain)
+        const json Solo = { {"LABEL", "Solo"}, {"TAKE", { {Nodes[2], true} }}, {"WHEN", { {Nodes[0], { {"FILES", { {"when/ok.txt", json::array({ 3, CidOf("yes") })} }} }} }} };
+        Put(D / "Solo.json", Solo.dump());
+        json LS; CHECK(NodeGraph::ReadTreeJsonBounded(D / "Solo.json", LS));
+        const std::string SoloCid = LS["GEN10"]["CID"].get<std::string>();
+        Lib.Nodes[SoloCid] = { &LS, D.string() };
+        auto Mapped = [&]() { size_t M = 0; for (const auto &O : NodeLower::ContentOps(Fold::Resolve(Lib, SoloCid))) M += O.second["TYPE"] == json("VFSMapLayer"); return M; };
+        CHECK_EQ(Mapped(), (size_t)1);
+        {
+            size_t Gated = 0;                                                // (the WHEN subtree's list mounts: v0 counts as there)
+            for (const auto &O : NodeLower::ContentOps(Fold::Resolve(Lib, SoloCid))) if (O.second["TYPE"] == json("VFSCidsLayer") && O.second["CIDS"]["SUB"] == json(0)) ++Gated;
+            CHECK_EQ(Gated, (size_t)1);
+        }
+        std::string Why;
+        CHECK(delta3::Complete((D / "v2.vgtz").string(), Nodes[2], Why));
+        fs::rename(D / "v0.vgtz", W / "v0.away");
+        CHECK(!delta3::Complete((D / "v2.vgtz").string(), Nodes[2], Why) && !Why.empty());
+        CHECK_EQ(Mapped(), (size_t)0);
+    }
+    fs::remove_all(D); fs::remove_all(W);
+}
+//A delta from a peer whose record does not read: a number that is none or past any size, a range that does not add up or
+//runs past its source, a path climbing out, entries out of order, a plugin's name where a capability goes, a head that
+//does not end. Each is an error when it is listed, flattened or read, nothing thrown. Teeth: parse with std::stoull
+//outside a try (the adversary's 12-21 review: one such line ended the FUSE process).
+TEST(a_delta_that_does_not_read_is_an_error_never_an_exception)
+{
+    const fs::path D = Fresh("maphostile");
+    std::string Err;
+    const std::string New = delta3::Seekable({ "0123456789" });
+    auto Delta = [&](const std::string &Record) {
+        StoreZip(D / "a.vgtz", { {delta3::kRecord, delta3::Compress(Record)}, {delta3::kNew, New} });
+        return (D / "a.vgtz").string();
+    };
+    const std::string Head = "VGDELTA 3\nnode\tbafkreinode\nplain\nroot\n\n";
+    {   //the good one, to be sure the others fail for what is wrong with them
+        const std::string T = Delta(Head + "f.bin\t=\tnew\t0..4\n");
+        std::vector<delta3::Listed> Es; CHECK(delta3::List(T, "bafkreinode", Es, Err) && Es.size() == 1);
+        delta3::Reader Rd;
+        if (Es.size() == 1) { auto B = Rd.openListed(Es[0], Err); std::string G(4, '\0'); CHECK(B && B->preadAll(G.data(), 4, 0) && G == "0123"); }
+    }
+    for (const char *Line : { "f.bin\t=\tzz\t0..4\n", "f.bin\t=\tnew\t0..x\n", "f.bin\t=\tnew\t4..4\n", "f.bin\t=\t7\t0..4\n", "f.bin\t=\tnew\t0..3\textra\n", "f.bin\t=\tnew\t0..99999999999999999999\n",
+                              "f.bin\t=\tZIP\tf.bin#ZIP\tf.bin#ZIP#rec\n", "f.bin\t=\tZIP/4\tx\tf.bin#ZIP\tf.bin#ZIP#rec\n", "f.bin\tfour\tbafkreif\t=\tnew\t0..4\n", "../f.bin\t=\tnew\t0..4\n", "/f.bin\t=\tnew\t0..4\n",
+                              "f.bin\t->\t\n", "f.bin\t=\tnew\t0..4", "f.bin\t=\t/g.bin\t0..4\n", "f.bin\t=\t./g.bin\t0..4\n" })
+    {   //a line that does not read, names a source it does not have, or climbs out of the anchor
+        const std::string T = Delta(Head + Line);
+        std::vector<delta3::Listed> Es;
+        Err.clear();
+        CHECK(!delta3::List(T, "", Es, Err) && !Err.empty());
+        delta3::Reader Rd; std::string E2;
+        CHECK(Rd.flatten(T, E2) == nullptr && !E2.empty());
+    }
+    {   //a range past the end of the new bytes: the version lists, the read fails
+        const std::string T = Delta(Head + "f.bin\t=\tnew\t0..99\n");
+        delta3::Reader Rd; std::string E2;
+        const auto Fm = Rd.flatten(T, E2);
+        CHECK(Fm != nullptr);
+        if (Fm) { const auto B = Rd.openFlat(Fm, "f.bin", E2); std::string G(99, '\0'); CHECK(B && !B->preadAll(G.data(), G.size(), 0)); }
+    }
+    for (const char *H2 : { "VGDELTA 2\nnode\tbafkreinode\n\n", "VGDELTA 3\nnode\tnot a cid\n\n", "VGDELTA 3\nnode\tbafkreinode\n", "VGDELTA 3\nnode\tbafkreinode\nplugin\tZIP\t4\n\n",
+                            "VGDELTA 3\nnode\tbafkreinode\nbase\tfile\tbafkreidisc\tten\n\n", "VGDELTA 3\nnode\tbafkreinode\nbase\tnode\tbafkreia\nbase\tnode\tbafkreib\n\n" })
+    {   //another version, a node that is no CID, a head that does not end, a plugin named, a size that is none, two bases
+        const std::string T = Delta(std::string(H2) + "f.bin\t=\tnew\t0..4\n");
+        std::vector<delta3::Listed> Es;
+        Err.clear();
+        CHECK(!delta3::List(T, "", Es, Err) && !Err.empty());
+        delta3::Reader Rd; std::string E2;
+        CHECK(Rd.openByRecord(T, "f.bin", E2) == nullptr && !E2.empty());
+    }
+    fs::remove_all(D);
+}
+//A version is complete only when every delta down its chain is here, however many deltas away: A is over B, B over C,
+//and A's file is C's new bytes. With C gone, A is not complete (a launch refuses), though A and B are both there. And
+//C's storage must be node C's delta: a file beside them that is another node's is not taken, whatever it is called.
+//Teeth (the adversary's 12-21 verify): look only at the delta itself, not at what it starts from.
+TEST(a_version_is_complete_only_with_every_delta_down_its_chain)
+{
+    const fs::path D = Fresh("mapdeep");
+    std::string Err;
+    auto C = [&](const std::string &Node) {
+        StoreZip(D / "C.vgtz", { {delta3::kRecord, delta3::Compress("VGDELTA 3\nnode\t" + Node + "\n\nf.bin\t=\tnew\t0..4\n")}, {delta3::kNew, delta3::Seekable({ "WXYZ" })} });
+    };
+    C("bafkreic");
+    StoreZip(D / "B.vgtz", { {delta3::kRecord, delta3::Compress("VGDELTA 3\nnode\tbafkreib\nbase\tnode\tbafkreic\n\n")} });
+    StoreZip(D / "A.vgtz", { {delta3::kRecord, delta3::Compress("VGDELTA 3\nnode\tbafkreia\nbase\tnode\tbafkreib\nplain\nroot\n\n")} });
+    std::string Why;
+    CHECK(delta3::Complete((D / "A.vgtz").string(), "bafkreia", Why));
+    std::vector<delta3::Listed> Ls;
+    CHECK(delta3::List((D / "A.vgtz").string(), "bafkreia", Ls, Err) && Ls.size() == 1);
+    if (Ls.size() == 1)
+    {
+        delta3::Reader Rd; auto B = Rd.openListed(Ls[0], Err); std::string G(4, '\0');
+        CHECK(B && B->preadAll(G.data(), 4, 0) && G == "WXYZ");         // (A's file: its base's base's new bytes)
+        auto R = Rd.openByRecord((D / "A.vgtz").string(), "f.bin", Err, "bafkreia"); std::string G2(4, '\0');
+        CHECK(R && R->preadAll(G2.data(), 4, 0) && G2 == "WXYZ");       // (and by the walk)
+    }
+    C("bafkreix");
+    CHECK(!delta3::Complete((D / "A.vgtz").string(), "bafkreia", Why) && Why.find("bafkreic") != std::string::npos);
+    if (Ls.size() == 1) { delta3::Reader Rd; std::string E2; CHECK(Rd.openListed(Ls[0], E2) == nullptr && E2.find("bafkreic") != std::string::npos); }
+    C("bafkreic");
+    fs::remove(D / "C.vgtz");
+    CHECK(!delta3::Complete((D / "A.vgtz").string(), "bafkreia", Why) && Why.find("no storage of node bafkreic") != std::string::npos);
+    fs::remove_all(D);
+}
+
+//A node with files under "" and under a %variable% folder mounts as one map layer per root, each serving its own root's
+//files only (by the root's number: the order its files, in path order, first name them), read through the map the mount
+//makes of the delta's records when it starts (decision 39). Teeth: a layer serving every root's files; a range off by one.
+TEST(a_map_layer_serves_its_own_roots_files)
+{
+    const fs::path D = Fresh("maproots");
+    std::string Err;
+    StoreZip(D / "n.vgtz", { {delta3::kRecord, delta3::Compress("VGDELTA 3\nnode\tbafkreinode\nplain\nroot\t%GameDir%\nroot\n\n%GameDir%/b.txt\t=\tnew\t8..20\na.txt\t=\tnew\t0..8\n")},
+                             {delta3::kNew, delta3::Seekable({ "AAAAAAAABBBBBBBBBBBB" })} });
+    std::vector<delta3::Listed> Ls;
+    bool Plain = false;
+    CHECK(delta3::HasMap((D / "n.vgtz").string(), nullptr, &Plain) && Plain);
+    CHECK(delta3::List((D / "n.vgtz").string(), "bafkreinode", Ls, Err) && delta3::Roots(Ls) == std::vector<std::string>({ "%GameDir%", "" }));
+    json Sj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({
+        { {"type", "map"}, {"source", (D / "n.vgtz").string()}, {"cid", "bafkreinode"}, {"part", 1}, {"target", "R0"} },
+        { {"type", "map"}, {"source", (D / "n.vgtz").string()}, {"cid", "bafkreinode"}, {"part", 0}, {"target", "R1"} } })} };
+    Spec Sp; CHECK(ParseSpecText(Sj.dump(), Sp, Err)); VfsState S; CHECK(S.Init(Sp, Err));
+    CHECK_EQ(ReadAll(S, "R0/a.txt"), std::string("AAAAAAAA"));
+    CHECK_EQ(ReadAll(S, "R1/b.txt"), std::string("BBBBBBBBBBBB"));
+    CHECK_EQ(ReadAll(S, "R0/b.txt"), std::string("<open failed>"));
+    CHECK_EQ(ReadAll(S, "R1/a.txt"), std::string("<open failed>"));
+    // a node's own listed files, each by its number in the node's delta: no recipes file, nothing looked up by CID
+    json Cj = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({
+        { {"type", "cids"}, {"source", ""}, {"target", "G"}, {"delta", (D / "n.vgtz").string()}, {"deltaNode", "bafkreinode"},
+          {"files", json::array({ json::array({ "a.txt", 8, "bafkreia", 1, "a.txt" }), json::array({ "sub/b.txt", 12, "bafkreib", 0, "%GameDir%/b.txt" }) })} } })} };
+    Spec Cp; CHECK(ParseSpecText(Cj.dump(), Cp, Err)); VfsState S2; CHECK(S2.Init(Cp, Err));
+    CHECK_EQ(ReadAll(S2, "G/a.txt"), std::string("AAAAAAAA"));
+    CHECK_EQ(ReadAll(S2, "G/sub/b.txt"), std::string("BBBBBBBBBBBB"));
+    fs::remove_all(D);
 }
 
 //An `open` line: a plain file of the folder read through a VIEW description, each file it lists made of ranges of it
@@ -703,7 +974,7 @@ std::vector<uint64_t> OffsetsOf(const fs::path &F)
 struct Knobs
 {
     size_t Inline = CidCache::InlineRecipes; uint64_t Side = CidCache::CheckedSideBytes; int Save = CidCache::RecipeSaveSeconds;
-    ~Knobs() { CidCache::InlineRecipes = Inline; CidCache::CheckedSideBytes = Side; CidCache::RecipeSaveSeconds = Save; CidCache::OnRecipesSaved = nullptr; }
+    ~Knobs() { CidCache::InlineRecipes = Inline; CidCache::CheckedSideBytes = Side; CidCache::RecipeSaveSeconds = Save; CidCache::OnRecipesSaved = nullptr; CidCache::OnInlineHeld = nullptr; }
 };
 
 } // namespace
@@ -768,6 +1039,46 @@ TEST(cidcache_a_folders_table_is_sorted_and_searched_by_cid)
         CHECK(R.contains(CLong) && R[CLong]["kind"] == "pieces");
         fs::remove(Off);
     }
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A folder of many trees, each under the inline limit and all of them over it: the index never holds more than the limit
+//and one tree's lines in memory (the rest go into its table as they are read), and every recipe is found. Minecraft's
+//thousand versions of a few thousand lines each passed 8 GB when the limit was counted per tree. Teeth: count the limit
+//per tree (every tree's lines held until the end); leave the trees' lines out of the table.
+TEST(cidcache_many_small_trees_go_into_the_table_as_they_are_read)
+{
+    Knobs K;
+    CidCache::InlineRecipes = 16;
+    const fs::path D = Fresh("manytrees"), Cache = Fresh("manytreescache");
+    const std::string Base = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const std::string CBase = CidOf(Base);
+    Put(D / "base.bin", Base);
+    std::set<std::string> Need;
+    for (int T = 0; T < 12; ++T)
+    {
+        std::string Text = "VGTREE 2\n";
+        for (int J = 0; J < 10; ++J)
+        {
+            const int A = (T + J) % 30;
+            const std::string C = CidOf(Base.substr(static_cast<size_t>(A), 3));
+            Need.insert(C);
+            Text += "range\tv" + std::to_string(100 + T) + "/f" + std::to_string(10 + J) + ".bin\t3\t" + C + "\t" + CBase + "\t" + std::to_string(A) + ".." + std::to_string(A + 3) + "\n";
+        }
+        StoreZip(D / ("v" + std::to_string(100 + T) + ".vgtz"), { {"TREE.txt", Text} });
+    }
+    size_t Most = 0, Calls = 0;
+    CidCache::OnInlineHeld = [&](size_t N) { Most = std::max(Most, N); ++Calls; };
+    CidCache::Folder(D, Cache);
+    CidCache::OnInlineHeld = nullptr;
+    CHECK(Calls == 13 && Most >= 10 && Most <= 16 + 10);           // (each file once: base.bin and the twelve trees)
+    CHECK_EQ(Tables(Cache).size(), size_t(1));
+    std::set<std::string> Missing;
+    const nlohmann::json R = CidCache::Recipes({ D }, Need, Cache, Missing);
+    CHECK(Missing.empty());
+    size_t Ranges = 0;
+    for (const std::string &C : Need) Ranges += R.contains(C) && R[C]["kind"] == "range";
+    CHECK_EQ(Ranges, Need.size());
     fs::remove_all(D); fs::remove_all(Cache);
 }
 

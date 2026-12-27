@@ -6,6 +6,8 @@
 #include <nlohmann/json.hpp>
 
 #include <map>
+#include <unordered_map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <vector>
@@ -19,6 +21,7 @@
 // ---------------------------------------------------------------------------
 
 namespace cidstore { class Store; }
+namespace CidCache { class Lookup; }
 
 namespace Build
 {
@@ -37,15 +40,29 @@ public:
     std::string Name() const override { return N; }
     bool List(std::vector<SourceEntry> *Out, std::string *Error) override;
     std::unique_ptr<Flat> Bytes(const SourceEntry &E, std::string *Error) override;
+    void WriteInto(Arena *A) override { Ar = A; }
     // "cid:<CID>": a CID the content store hashed before is not made or read again
     std::string Recipe(const SourceEntry &E) override;
+    std::shared_ptr<Flat> BytesOfCid(const std::string &Cid) override;
+    bool KnownDecode(const std::string &Cid, const std::string &Enc, uint32_t Version, const std::vector<std::string> &Sides,
+                     std::shared_ptr<Flat> *Content, std::shared_ptr<Flat> *Record) override;
 
     // The CIDs the node names, once each.
     std::vector<std::string> Cids() const;
 
 private:
-    StoredSource() = default;
+    StoredSource();
     std::string N, Scratch;
+    Arena *Ar = nullptr;                                     // the version's arena, when its build gave one
+    // The package's storage, asked a CID at a time: a file's recipe, and those of what it is made of, are looked up when
+    // the file is first read (Ensure), not for everything the node names when it is opened.
+    std::vector<std::string> Folders;
+    std::string CacheDir;
+    std::unique_ptr<CidCache::Lookup> Own, All;              // its own folder's; every folder's, opened when the first does not make a CID
+    std::mutex Mu;
+    std::unordered_map<std::string, bool> Known;             // a CID: its recipe is in the store (true), or nothing makes it
+    std::vector<nlohmann::json> Candidates(const std::string &Cid);
+    bool Ensure(const std::string &Cid);
     std::vector<SourceEntry> Entries;
     std::map<std::string, std::string> CidOf;                // address -> CID
     std::unique_ptr<cidstore::Store> S;

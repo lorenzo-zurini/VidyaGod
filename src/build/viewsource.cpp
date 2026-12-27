@@ -1,4 +1,5 @@
 #include "viewsource.h"
+#include "plan.h"
 #include "manifestmodel.h"
 
 #include "layerspec.h"
@@ -131,7 +132,21 @@ std::unique_ptr<Flat> ViewSource::Bytes(const SourceEntry &E, std::string *Error
         }
         if (VfsOpen(*S, P, O_RDONLY, Of) != 0 || !Of) { if (Error) *Error = Label + ": " + E.Path + ": does not reopen"; return nullptr; }
     }
-    // Otherwise (rebuilt by a delta, decoded, patched): read once into a scratch file, mapped.
+    // Otherwise (rebuilt by a delta, decoded, patched): read once, into the version's arena when the build gave one
+    if (Ar)
+    {
+        unsigned char *To = Ar->Take(E.Size);
+        bool Ok = To != nullptr;
+        for (uint64_t At = 0; Ok && At < E.Size;)
+        {
+            const ssize_t R = VfsRead(Of, reinterpret_cast<char *>(To) + At, static_cast<size_t>(std::min<uint64_t>(8u << 20, E.Size - At)), At);
+            if (R <= 0) Ok = false; else At += static_cast<uint64_t>(R);
+        }
+        VfsRelease(Of);
+        if (!Ok) { if (Error) *Error = Label + ": " + E.Path + ": its bytes do not read"; return nullptr; }
+        return std::make_unique<Flat>(To, E.Size, -1, false);
+    }
+    // (or into a scratch file of its own, mapped)
     static std::atomic<uint64_t> Seq{ 0 };
     const std::string T = Scratch + "/view-" + std::to_string(::getpid()) + "-" + std::to_string(Seq.fetch_add(1));
     const int W = ::open(T.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -150,9 +165,7 @@ std::unique_ptr<Flat> ViewSource::Bytes(const SourceEntry &E, std::string *Error
     if (!Ok) { ::close(W); if (Error) *Error = Label + ": " + E.Path + ": its bytes do not read"; return nullptr; }
     void *M = ::mmap(nullptr, E.Size, PROT_READ, MAP_PRIVATE, W, 0);
     if (M == MAP_FAILED) { ::close(W); if (Error) *Error = T + ": cannot be mapped"; return nullptr; }
-    auto F = std::make_unique<Flat>(static_cast<const unsigned char *>(M), E.Size, W, true);
-    F->Copy = true;
-    return F;
+    return std::make_unique<Flat>(static_cast<const unsigned char *>(M), E.Size, W, true);
 }
 
 } // namespace Build

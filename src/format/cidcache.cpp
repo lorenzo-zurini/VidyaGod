@@ -37,6 +37,7 @@ namespace CidCache
 {
 int RecipeSaveSeconds = 60;
 std::function<void()> OnRecipesSaved;
+std::function<void(size_t)> OnInlineHeld;
 size_t InlineRecipes = 16384;
 uint64_t CheckedSideBytes = 8ull << 20;
 
@@ -124,15 +125,25 @@ using Opens = std::vector<Open>;
 
 //A VGTREE 2 table (26.2): what each line makes, and how. Name: the tree's file name in its folder. Within 26.3's limits;
 //a line whose recipe does not add up (a range or pieces of another size) refuses the table.
-bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const std::string &Name, std::vector<Produced> &Out, Opens &Op, std::string &Err)
+//Each line goes to Out as it is read: a table of a million lines is never held as a million recipes (26 December: a
+//record-level plugin's tree, 1.3 million lines, was 2.6 GB of them at once, and its text twice over).
+bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const std::string &Name, const std::function<void(Produced &&)> &Out, Opens &Op, std::string &Err)
 {
-    std::istringstream In(T);
+    size_t TextAt = 0;
+    const auto NextLine = [&](std::string &L) {
+        if (TextAt >= T.size()) return false;
+        size_t E = T.find('\n', TextAt);
+        if (E == std::string::npos) E = T.size();
+        L.assign(T, TextAt, E - TextAt);
+        TextAt = E + 1;
+        return true;
+    };
     std::string L;
-    if (!std::getline(In, L) || L != "VGTREE 2") { Err = "not a VGTREE 2 table"; return false; }
+    if (!NextLine(L) || L != "VGTREE 2") { Err = "not a VGTREE 2 table"; return false; }
     struct Enc { std::string Plugin; uint32_t Version = 0; std::string Desc; };
     std::map<std::string, Enc> Encs;
     size_t N = 1, Lines = 0, Pieces = 0;
-    while (std::getline(In, L))
+    while (NextLine(L))
     {
         ++N;
         const auto F = Split(L, "\t");
@@ -233,7 +244,7 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
                 // content in its place), resolved from the folder's node files when the line is gathered
                 if (F[4].size() < 2) return Bad("an empty node in a zpatch's anchor");
                 R["anchor"] = F[4].substr(1);
-                Out.push_back({ C, std::move(R), 0 });
+                Out({ C, std::move(R), 0 });
                 continue;
             }
             //its base: one file, or several joined in order (a file merged from parts of others, renamed)
@@ -255,13 +266,17 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
             R["sides"] = std::move(Sides);
         }
         else return Bad("an unknown op '" + F[0] + "'");
-        Out.push_back({ C, std::move(R), 0 });
+        Out({ C, std::move(R), 0 });
     }
     return true;
 }
 
 //What one storage file produces: its own CID; a STORE zip's stored members; a tree's lines (all, or none)
-bool Produce(const fs::path &P, const std::string &Name, std::vector<Produced> &Out, Opens &Op, std::string &Err)
+//Many: asked how many lines the file makes (a tree's, its own included); true: they are given to To one by one, each
+//with its place among them, and Out stays empty. A tree is read through once first, so that one that does not read
+//gives none of its lines.
+bool Produce(const fs::path &P, const std::string &Name, std::vector<Produced> &Out, Opens &Op, std::string &Err,
+             const std::function<bool(size_t)> &Many = {}, const std::function<void(size_t, Produced &&)> &To = {})
 {   //(Name: its path in the package folder, '/' between parts: a library's libraries/<maven path>/x.jar)
     auto Src = OpenSource(P, Err);
     if (!Src) return false;
@@ -301,10 +316,22 @@ bool Produce(const fs::path &P, const std::string &Name, std::vector<Produced> &
     }
     if (P.extension() == ".vgtz" && (!T.empty() || ReadMember(Z, "TREE.txt", T, kMaxTable)) && T.rfind("VGTREE 2\n", 0) == 0)
     {
-        if (TreeLines(T, Z, Name, Out, Op, Err)) return true;
-        Out.resize(1); Op.clear();                                        // a tree that does not read makes nothing
-        Err = "its table: " + Err;
-        return false;
+        size_t Count = 1;
+        Opens Seen;
+        if (!TreeLines(T, Z, Name, [&](Produced &&) { ++Count; }, Seen, Err))
+        {
+            Out.resize(1); Op.clear();                                    // a tree that does not read makes nothing
+            Err = "its table: " + Err;
+            return false;
+        }
+        if (Many && To && Many(Count))
+        {
+            size_t I = 0;
+            To(I++, std::move(Out[0]));
+            Out.clear();
+            return TreeLines(T, Z, Name, [&](Produced &&X) { To(I++, std::move(X)); }, Op, Err);
+        }
+        return TreeLines(T, Z, Name, [&](Produced &&X) { Out.push_back(std::move(X)); }, Op, Err);
     }
     for (const auto &[M, E] : Z->byName)
     {
@@ -1207,6 +1234,7 @@ using Graph = std::map<std::string, Entry>;
 //reading a version deep in a chain resolves only stored files; off, every line counts (a reader that entered the chain
 //from elsewhere, without those stored files, falls back to the canonical lines over the parent's anchor)
 thread_local bool PreferFlat = true;
+thread_local bool Unchecked = false;                         // (Recipes, Check false: a recipe is chosen without its bytes being made)
 thread_local bool FlatTaken = false;                         // (a flat line was taken over a canonical one in this walk)
 
 void Gather(Graph &W, const std::vector<Pkg *> &Ps, std::vector<std::string> Todo, std::deque<std::string> &Pool, std::set<std::string> *Names,
@@ -1342,7 +1370,7 @@ void Choose(Graph &W, const std::function<void(const std::string &, const json &
                 if (!std::all_of(X.Deps.begin(), X.Deps.end(), [](const Entry *D) { return D->Chosen != nullptr; })) continue;
                 std::string Why;
                 const json R = X.R();
-                if (X.State == 1) { cidstore::Recipe Y; if (!cidstore::ParseRecipe(R, Y, Why)) continue; }   // (this build cannot read it: left as it was)
+                if (X.State == 1 || Unchecked) { cidstore::Recipe Y; if (!cidstore::ParseRecipe(R, Y, Why)) continue; }   // (this build cannot read it: left as it was)
                 else
                 {
                     if (Pr) Pr->Add(0, 0, C);                                   // (what a slow check is at)
@@ -1449,13 +1477,21 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
             std::vector<Produced> Pr; Opens Op; std::string Why;
             const auto T0 = std::chrono::steady_clock::now();
             Rec = { {"stamp", S} };
-            if (!Produce(F, N, Pr, Op, Why)) { Rec["error"] = Why; LogWarn("CidCache::Folder", F.string() + ": " + Why); }
-            if (Pr.size() > InlineRecipes)                                   // many lines: straight into the table being written
-            {
+            //many lines, in this file or in the folder's files held so far: straight into the table being written (a
+            //thousand versions of a few thousand lines each are no more to hold in memory than one of millions), each
+            //as it is read from the file's own table
+            uint64_t K = 0;
+            bool Streamed = false;
+            const auto Table = [&](size_t I, Produced &&X) {
                 if (!Pend.S) Pend.S = std::make_unique<Sorter>(Stem.string() + ".merge", LineKey);
-                uint64_t K = 0;
-                for (size_t I = 0; I < Pr.size(); ++I)
-                    if (LineSafe(Pr[I].Cid)) { Pend.S->Add(MakeLine(Pr[I].Cid, N, I, Pr[I].State, Pr[I].Recipe.dump())); ++K; }
+                if (LineSafe(X.Cid)) { Pend.S->Add(MakeLine(X.Cid, N, I, X.State, X.Recipe.dump())); ++K; }
+            };
+            if (!Produce(F, N, Pr, Op, Why, [&](size_t Count) { return Streamed = Count > InlineRecipes || P->InlineLines + Count > InlineRecipes; }, Table))
+            { Rec["error"] = Why; LogWarn("CidCache::Folder", F.string() + ": " + Why); }
+            if (Streamed) { Rec["tabled"] = K; Pend.Names.insert(N); }
+            else if (Pr.size() > InlineRecipes || P->InlineLines + Pr.size() > InlineRecipes)
+            {
+                for (size_t I = 0; I < Pr.size(); ++I) Table(I, std::move(Pr[I]));
                 Rec["tabled"] = K;
                 Pend.Names.insert(N);
             }
@@ -1465,6 +1501,7 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
             if (Sec > 5) LogOut("CidCache::Folder", "hashed " + F.string() + " in " + std::to_string(static_cast<int>(Sec)) + " s");
         }
         P->Put(N, std::move(Rec));
+        if (OnInlineHeld) OnInlineHeld(P->InlineLines);
         if (Prog) Prog->Add(1, S.is_array() && !S.empty() && S[0].is_number_unsigned() ? static_cast<int64_t>(S[0].get<uint64_t>()) : 0);
     }
     const auto Fail = [&](const char *What) { LogErr("CidCache::Folder", Package.string() + ": its table could not be written (" + What + ")"); };
@@ -1925,9 +1962,10 @@ std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::
 }
 
 json Recipes(const std::vector<fs::path> &Packages, const std::set<std::string> &Need, const fs::path &Dir, std::set<std::string> &Missing, bool WantRecipes,
-             Progress *Pr)
+             Progress *Pr, bool Check)
 {
     json Out = json::object();
+    struct Flag { bool Was; explicit Flag(bool V) : Was(Unchecked) { Unchecked = V; } ~Flag() { Unchecked = Was; } } Flag_(!Check);
     Walk(Packages, Need, Dir, Missing, WantRecipes, [&](const std::string &C, const json &R) -> uint64_t { Out[C] = R; return 0; }, Pr);
     return Out;
 }
@@ -1942,6 +1980,7 @@ size_t UseRecipes(nlohmann::ordered_json &Spec, const fs::path &Dir, Progress *P
     {
         auto &L = Spec["layers"][I];
         if (!L.is_object() || L.value("type", std::string()) != "cids") continue;
+        if (L.contains("delta")) continue;                                   // (SPEC_DELTA3: read from its node's delta, no recipes)
         Layers.push_back(I);
         if (L.contains("node") && L["node"].is_string()) Packages.push_back(fs::path(L["node"].get<std::string>()).parent_path());
         if (L.contains("folders") && L["folders"].is_array()) for (const auto &F : L["folders"]) if (F.is_string()) Packages.push_back(F.get<std::string>());
@@ -1991,5 +2030,92 @@ size_t UseRecipes(nlohmann::ordered_json &Spec, const fs::path &Dir, Progress *P
     if (N > 20) LogErr("CidCache::UseRecipes", std::to_string(N - 20) + " more files nothing makes");
     return N;
 }
+
+// ---- a folder's storage asked a CID at a time
+
+struct Lookup::Impl
+{
+    std::vector<std::unique_ptr<Pkg>> Ps;
+    std::mutex Mu;
+};
+
+std::unique_ptr<Lookup> Lookup::Open(const std::vector<fs::path> &Packages, const fs::path &Dir)
+{
+    std::unique_ptr<Lookup> L(new Lookup);
+    L->I = std::make_unique<Impl>();
+    std::set<fs::path> Seen;
+    for (const fs::path &P : Packages) if (Seen.insert(P).second) L->I->Ps.push_back(Refresh(P, Dir, nullptr, /*CheckLines=*/false, nullptr));
+    return L;
+}
+
+Lookup::Lookup() = default;
+Lookup::~Lookup() = default;
+
+//As Gather finds a CID's lines (a node's anchor joined; a zpatch over an anchor given its base; a flat line before the
+//canonical one beside it), each as a recipe with its paths absolute; lines found not to make the CID left out.
+std::vector<json> Lookup::Of(const std::string &C)
+{
+    std::lock_guard<std::mutex> G(I->Mu);
+    std::deque<std::string> Pool;
+    struct Found { json R; int Pref; bool Flat; };
+    std::vector<Found> Fs;
+    if (!C.empty() && C[0] == '@')
+    {
+        for (const auto &P : I->Ps)
+        {
+            std::vector<std::string> A;
+            std::string AErr;
+            if (!P->Anchor(C.substr(1), A, Pool, AErr) || A.empty()) continue;
+            uint64_t Size = 0;
+            bool Sized = true;
+            for (const std::string &X : A)
+            {
+                std::vector<Hit> Hz;
+                P->Of(X, nullptr, Hz, Pool);
+                bool Got = false;
+                for (const Hit &H : Hz)
+                {
+                    const json R2 = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+                    if (R2.is_object() && R2.contains("size") && R2["size"].is_number_unsigned()) { Size += R2["size"].get<uint64_t>(); Got = true; break; }
+                }
+                if (!Got) { Sized = false; break; }
+            }
+            if (!Sized) continue;
+            return { json{ {"kind", "join"}, {"size", Size}, {"srcs", A} } };
+        }
+        return {};
+    }
+    for (const auto &P : I->Ps)
+    {
+        std::vector<Hit> Hs;
+        P->Of(C, nullptr, Hs, Pool);
+        for (const Hit &H : Hs)
+        {
+            if (H.State < 0) continue;                                    // (found not to make it: never chosen)
+            json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+            if (!R.is_object()) continue;
+            if (R.contains("anchor") && R["anchor"].is_string())
+            {   // a zpatch over a node's anchor: its base is those CIDs joined, in order
+                std::vector<std::string> A;
+                std::string AErr;
+                if (!P->Anchor(R["anchor"].get<std::string>(), A, Pool, AErr) || A.empty()) { LogWarn("CidCache", C + ": its anchor: " + AErr); continue; }
+                R.erase("anchor");
+                if (A.size() == 1) R["src"] = A[0]; else R["srcs"] = A;
+            }
+            const bool Flat = R.value("flat", false);
+            const int Pref = Preference(R);
+            Fs.push_back({ Absolute(std::move(R), P->Package), Pref, Flat });
+        }
+    }
+    //(a flat line first, as a walk prefers it; then by kind; a walk falls back to the canonical lines when a flat line's
+    //files are not here, and so does whoever tries these in order)
+    std::stable_sort(Fs.begin(), Fs.end(), [](const Found &A, const Found &B) { return A.Flat != B.Flat ? A.Flat : A.Pref < B.Pref; });
+    std::vector<json> Out;
+    Out.reserve(Fs.size());
+    for (Found &F : Fs) Out.push_back(std::move(F.R));
+    return Out;
+}
+
+std::vector<std::string> RecipeInputs(const json &R) { return Deps(R); }
 
 } // namespace CidCache

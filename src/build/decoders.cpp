@@ -1,4 +1,5 @@
 #include "decoders.h"
+#include "plan.h"
 #include "hasher.h"
 #include "decoders_json.h"                                  // (generated: resources/builder/decoders.json as a string)
 
@@ -29,7 +30,11 @@ struct Rules
     std::vector<std::string> PlainMagic, PlainExt, UndecodedExt;
     std::vector<std::pair<std::string, std::string>> UndecodedMagic, Unreadable;
     std::set<std::string> ImageEncs, SideAbsentNone;
-    struct SideRule { std::regex Pattern; std::vector<std::vector<std::string>> Slots; };
+    struct Pattern { std::string Bytes, Care; };              // (Care: 1 where the byte counts)
+    std::vector<Pattern> MediaMagic;
+    std::vector<std::string> MediaExt;
+    std::set<std::string> MediaEncs;
+    struct SideRule { std::regex Pattern; std::vector<std::vector<std::string>> Slots; bool ByName = false; };   // (ByName: the plugin cannot tell its file by its bytes; the name picks it)
     std::map<std::string, SideRule> Sides;                   // encoding -> where its side inputs are
     std::vector<std::regex> SideProviders;
     Rules()
@@ -46,10 +51,25 @@ struct Rules
         for (const auto &M : J["undecoded_magic"]) UndecodedMagic.emplace_back(Unhex(M["hex"].get<std::string>()), M["type"].get<std::string>());
         for (const auto &U : J["unreadable"]) Unreadable.emplace_back(U["enc"].get<std::string>(), U["message"].get<std::string>());
         for (const auto &E : J["image_encs"]) ImageEncs.insert(E.get<std::string>());
+        for (const auto &H : J["media_magic_hex"])
+        {   // (hex from byte 0, ".." for a byte that may be anything)
+            const std::string X = H.get<std::string>();
+            Pattern Pt;
+            for (size_t I = 0; I + 1 < X.size(); I += 2)
+            {
+                const bool Any = X[I] == '.';
+                Pt.Bytes += Any ? '\0' : static_cast<char>(std::stoi(X.substr(I, 2), nullptr, 16));
+                Pt.Care += Any ? '\0' : '\1';
+            }
+            MediaMagic.push_back(std::move(Pt));
+        }
+        MediaExt = J["media_ext"].get<std::vector<std::string>>();
+        for (const auto &E : J["media_encs"]) MediaEncs.insert(E.get<std::string>());
         // (Python's re syntax as the migration proved it; these patterns read alike as ECMAScript)
         for (auto It = J["side_rules"].begin(); It != J["side_rules"].end(); ++It)
             Sides[It.key()] = { std::regex(It.value()["pattern"].get<std::string>(), std::regex::icase),
-                                It.value()["candidates"].get<std::vector<std::vector<std::string>>>() };
+                                It.value()["candidates"].get<std::vector<std::vector<std::string>>>(),
+                                It.value().contains("by_name") && It.value()["by_name"].is_boolean() && It.value()["by_name"].get<bool>() };
         for (const auto &X : J["side_providers"]) SideProviders.emplace_back(X.get<std::string>(), std::regex::icase);
         for (const auto &X : J["side_absent_none"]) SideAbsentNone.insert(X.get<std::string>());
     }
@@ -194,6 +214,33 @@ bool SideProvider(const std::string &Path)
     return std::any_of(R().SideProviders.begin(), R().SideProviders.end(), [&](const std::regex &X) { return std::regex_search(Path, X); });
 }
 
+bool Media(const unsigned char *H, size_t N, const std::string &Path)
+{
+    for (const auto &M : R().MediaMagic)
+    {
+        if (N < M.Bytes.size()) continue;
+        bool Is = true;
+        for (size_t I = 0; I < M.Bytes.size() && Is; ++I) Is = !M.Care[I] || H[I] == static_cast<unsigned char>(M.Bytes[I]);
+        if (Is) return true;
+    }
+    const std::string L = Lower(Path);
+    for (const auto &E : R().MediaExt) if (EndsWith(L, E)) return true;
+    return false;
+}
+
+bool MediaEnc(const std::string &Enc) { return R().MediaEncs.count(Enc) != 0; }
+bool DiscEnc(const std::string &Enc) { return R().ImageEncs.count(Enc) != 0; }
+
+namespace {
+bool Named(const std::string &Enc, const std::string &Path)
+{
+    const auto It = R().Sides.find(Enc);
+    if (It == R().Sides.end() || !It->second.ByName) return false;
+    const size_t Slash = Path.rfind('/');
+    return std::regex_search(Slash == std::string::npos ? Path : Path.substr(Slash + 1), It->second.Pattern);
+}
+}
+
 uint64_t DecodeMin() { return R().Min; }
 unsigned DecodeDepth() { return R().Depth; }
 
@@ -207,8 +254,15 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path,
     std::vector<std::string> Errors;
     std::string Missing;                                      // the first side input not found (a rule's encoding and slot)
     std::set<std::string> Recognised;
+    bool Settled = false;                                     // some version read it and found no container in it
     for (const auto &[Enc, ListOnly] : R().Decoders)
     {
+        // (what this encoding's versions say is weighed together: when one of them reads the file and finds nothing in
+        // it, or refuses it as a file its format cannot be, another version's missing side input or refusal is no gap.
+        // An InstallShield volume that is only a header: ISCAB 2 lists it empty, ISCAB 1 wants a .hdr it has not got)
+        std::vector<std::string> EncErrors;
+        std::string EncMissing;
+        bool EncSettled = false;
         if (const auto It = R().EncExt.find(Enc); It != R().EncExt.end())
             if (std::none_of(It->second.begin(), It->second.end(), [&](const std::string &E) { return EndsWith(L, E); })) continue;
         // every version of this encoding the build has, newest first
@@ -217,7 +271,10 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path,
         std::sort(Ps.begin(), Ps.end(), [](const vg_plugin *A, const vg_plugin *X) { return A->version > X->version; });
         for (const vg_plugin *P : Ps)
         {
-            if (P->recognise(&Rd) != 1) continue;
+            // (a format with no mark of its own, Far Cry 2's .dat beside its .fat, a VGAGRAPH beside its VGAHEAD, is
+            // picked by its name: its side files and its listing then decide)
+            const bool ByBytes = P->recognise(&Rd) == 1;
+            if (!ByBytes && !Named(Enc, Path)) continue;
             Recognised.insert(Enc);
             if (!ListOnly && !(P->nsides ? P->decode_sides != nullptr : P->decode != nullptr)) continue;
             if (CutShort(Enc, B, Size)) continue;
@@ -226,9 +283,9 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path,
             if (P->nsides)
             {
                 const auto Cands = SideCandidates(Enc, Path);
-                if (!Cands) { if (!R().Sides.count(Enc)) Errors.push_back(Enc + ": reads side inputs and no rule says where"); continue; }
-                if (Cands->size() != P->nsides) { Errors.push_back(Enc + ": its rule names " + std::to_string(Cands->size()) + " side inputs, the plugin reads " + std::to_string(P->nsides)); continue; }
-                if (!Find) { Errors.push_back(Enc + ": reads side inputs and none were offered"); continue; }
+                if (!Cands) { if (!R().Sides.count(Enc)) EncErrors.push_back(Enc + ": reads side inputs and no rule says where"); continue; }
+                if (Cands->size() != P->nsides) { EncErrors.push_back(Enc + ": its rule names " + std::to_string(Cands->size()) + " side inputs, the plugin reads " + std::to_string(P->nsides)); continue; }
+                if (!Find) { EncErrors.push_back(Enc + ": reads side inputs and none were offered"); continue; }
                 std::vector<std::vector<SideFile>> Slots;
                 for (size_t S = 0; S < Cands->size(); ++S)
                 {
@@ -240,7 +297,7 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path,
                     {
                         std::string Or;
                         for (const std::string &Q : (*Cands)[S]) Or += (Or.empty() ? "" : " or ") + Q;
-                        if (Missing.empty() && !R().SideAbsentNone.count(Enc)) Missing = Enc + ": side input " + std::to_string(S + 1) + " not found (" + (Or.empty() ? "no place" : Or) + ")";
+                        if (EncMissing.empty() && !R().SideAbsentNone.count(Enc)) EncMissing = Enc + ": side input " + std::to_string(S + 1) + " not found (" + (Or.empty() ? "no place" : Or) + ")";
                         Slots.clear();
                         break;
                     }
@@ -268,44 +325,73 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path,
             {
                 bool Unread = false;
                 for (const auto &[E, M] : R().Unreadable) if (E == Enc && Err.find(M) != std::string::npos) Unread = true;
-                if (!Unread) Errors.push_back(Enc + ": " + Err);
+                // (a format picked by its file's name alone that refuses the file: the file is not that format, Far Cry
+                // Instincts' .dat beside a .fat of another kind)
+                if (Unread) EncSettled = true; else if (ByBytes) EncErrors.push_back(Enc + ": " + Err);
                 continue;
             }
             // a listing none of whose members holds a byte is no container (tree2's 12-16 rule)
-            if (std::none_of(C.Members.begin(), C.Members.end(), [](const plugins::Member &M) { return M.size > 0; })) continue;
+            if (std::none_of(C.Members.begin(), C.Members.end(), [](const plugins::Member &M) { return M.size > 0; })) { EncSettled = true; continue; }
             C.Sides = std::move(Set);
             D.Ok.push_back(std::move(C));
             break;                                            // (the first set of side files the plugin takes)
             }
+        }
+        if (EncSettled) Settled = true;
+        else
+        {
+            if (Missing.empty()) Missing = EncMissing;
+            Errors.insert(Errors.end(), EncErrors.begin(), EncErrors.end());
         }
     }
     D.Missing = Missing;
     if (!D.Ok.empty()) { D.K = Detection::Container; return D; }
     if (!Missing.empty()) { D.K = Detection::SideMissing; D.Why = Missing; D.Type = Missing.substr(0, Missing.find(':')); return D; }
     if (!Errors.empty()) { D.K = Detection::Refused; D.Why = Errors.front(); D.Type = D.Why.substr(0, D.Why.find(':')); return D; }
+    // (a file some version read and found empty of files is plain; so is an InstallShield header no cabinet read as
+    // its side input: it is a list of files, not a container of them)
+    if (Settled || EndsWith(L, ".hdr")) return D;
     for (const auto &[M, T] : R().UndecodedMagic)
         if (StartsWith(B, static_cast<size_t>(std::min<uint64_t>(Size, 64)), M)) { D.K = Detection::NoPlugin; D.Type = T; return D; }
     return D;
 }
 
-bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, const std::string &Cid, const std::string &Scratch,
+std::shared_ptr<Flat> CloseAgain(const std::string &Enc, uint32_t Version, const std::vector<std::shared_ptr<Flat>> &Args,
+                                 uint64_t Size, Arena &Scratch)
+{
+    const vg_plugin *Pl = plugins::Find(Enc, Version);
+    if (!Pl || Args.size() < 2) return nullptr;
+    for (const auto &X : Args) if (!X) return nullptr;
+    std::vector<std::shared_ptr<ByteSource>> Sides;
+    for (size_t K = 2; K < Args.size(); ++K) Sides.push_back(std::make_shared<FlatSource>(Args[K]));
+    std::string Err;
+    const auto Src = plugins::CodedSource(*Pl, std::make_shared<FlatSource>(Args[0]), std::make_shared<FlatSource>(Args[1]), Err, Sides);
+    if (!Src || Src->size() != Size) return nullptr;
+    if (!Size) return std::make_shared<Flat>(nullptr, 0, -1, false);
+    unsigned char *To = Scratch.Take(Size);
+    if (!To) return nullptr;
+    for (uint64_t At = 0; At < Size;)
+    {
+        const size_t K = static_cast<size_t>(std::min<uint64_t>(8u << 20, Size - At));
+        if (!Src->preadAll(reinterpret_cast<char *>(To) + At, K, At)) { Scratch.Release(To, Size); return nullptr; }
+        At += K;
+    }
+    return std::make_shared<Flat>(To, Size, -1, false);
+}
+
+bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, const std::string &Cid, Arena &Scratch,
                   Decoded *Out, std::string *Error)
 {
-    static std::atomic<uint64_t> Seq{ 0 };
-    const std::string Base = Scratch + "/dec-" + std::to_string(::getpid()) + "-" + std::to_string(Seq.fetch_add(1));
-    struct File { int Fd = -1; static int W(void *U, const void *Bf, size_t N) {
-        const auto *P = static_cast<const char *>(Bf);
-        while (N) { const ssize_t X = ::write(static_cast<File *>(U)->Fd, P, N); if (X <= 0) return VG_ERR; P += X; N -= static_cast<size_t>(X); }
-        return VG_OK; } };
-    File Fc, Fr;
-    Fc.Fd = ::open((Base + ".content").c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    Fr.Fd = ::open((Base + ".record").c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    ::unlink((Base + ".content").c_str()); ::unlink((Base + ".record").c_str());   // (gone with their mappings)
-    auto Fail = [&](const std::string &Why) { if (Fc.Fd >= 0) ::close(Fc.Fd); if (Fr.Fd >= 0) ::close(Fr.Fd); if (Error) *Error = Why; return false; };
-    if (Fc.Fd < 0 || Fr.Fd < 0) return Fail(Scratch + ": cannot be written");
+    // (what the plugin writes goes straight into the version's arena, each of the two in a lane of its own while it
+    // is written: its length is known only when the plugin is done)
+    struct Sink { Arena::Writer *W; static int Put(void *U, const void *Bf, size_t N) { return static_cast<Sink *>(U)->W->Write(Bf, N) ? VG_OK : VG_ERR; } };
+    auto Fail = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
+    std::unique_ptr<Arena::Writer> Ws[2];
+    if (!Scratch.Open(Ws, 2)) return Fail("no room on the builder's disk");
+    Sink Fc{ Ws[0].get() }, Fr{ Ws[1].get() };
     BytesSource Bs(B, Size);
     vg_reader Rd{ &Bs, Size, &ReadFrom };
-    vg_writer Wc{ &Fc, &File::W }, Wr{ &Fr, &File::W };
+    vg_writer Wc{ &Fc, &Sink::Put }, Wr{ &Fr, &Sink::Put };
     char E[512] = {};
     const auto Sides = SideSources(C.Sides);
     std::vector<vg_reader> SideRd;
@@ -313,34 +399,30 @@ bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, con
     if (SideRd.size() != C.P->nsides) return Fail(C.Enc + ": reads " + std::to_string(C.P->nsides) + " side input(s), " + std::to_string(SideRd.size()) + " given");
     if ((C.P->nsides ? C.P->decode_sides(&Rd, SideRd.data(), &Wc, &Wr, E, sizeof E) : C.P->decode(&Rd, &Wc, &Wr, E, sizeof E)) != VG_OK)
         return Fail(C.Enc + " refused it: " + E);
-    auto MapFd = [](int Fd) -> std::shared_ptr<Flat> {
-        const off_t N = ::lseek(Fd, 0, SEEK_END);
-        if (N <= 0) { return std::make_shared<Flat>(nullptr, 0, Fd, false); }
-        void *M = ::mmap(nullptr, static_cast<size_t>(N), PROT_READ, MAP_PRIVATE, Fd, 0);
-        if (M == MAP_FAILED) { ::close(Fd); return nullptr; }
-        return std::make_shared<Flat>(static_cast<const unsigned char *>(M), static_cast<uint64_t>(N), Fd, true);
-    };
-    auto Content = MapFd(Fc.Fd), Record = MapFd(Fr.Fd);
-    Fc.Fd = Fr.Fd = -1;
-    if (!Content || !Record) { if (Error) *Error = "the decoded content does not map"; return false; }
+    auto Content = Ws[0]->Finish(), Record = Ws[1]->Finish();
+    Ws[0].reset(); Ws[1].reset();                            // (their lanes are free for the next container)
+    if (!Content || !Record) { if (Error) *Error = "the decoded content does not fit the builder's disk"; return false; }
+    // (a decode that is then refused gives its bytes back to the disk at once: a container several plugins take for
+    // theirs left each one's whole decode in the arena until the commit ended)
+    auto Refuse = [&] { Scratch.Release(Content->P, Content->N); Scratch.Release(Record->P, Record->N); return false; };
     // the proof: the plugin's encoder makes the container again from content + record; its bytes must be Cid's
     // (Cid empty: decoded only, for reading what is inside; nothing made from it is stored as the container)
     if (Cid.empty()) { Out->Enc = C.Enc; Out->Version = C.Version; Out->Content = std::move(Content); Out->Record = std::move(Record); Out->Members = C.Members; return true; }
     std::string Err;
     auto Src = plugins::CodedSource(*C.P, std::make_shared<BytesSource>(Content->P, Content->N), std::make_shared<BytesSource>(Record->P, Record->N), Err, Sides);
-    if (!Src) { if (Error) *Error = C.Enc + ": the rebuild does not start: " + Err; return false; }
-    if (Src->size() != Size) { if (Error) *Error = C.Enc + ": the rebuild has " + std::to_string(Src->size()) + " bytes, not " + std::to_string(Size); return false; }
+    if (!Src) { if (Error) *Error = C.Enc + ": the rebuild does not start: " + Err; return Refuse(); }
+    if (Src->size() != Size) { if (Error) *Error = C.Enc + ": the rebuild has " + std::to_string(Src->size()) + " bytes, not " + std::to_string(Size); return Refuse(); }
     PieceHasher H;
     std::vector<char> Buf(8 << 20);
     for (uint64_t At = 0; At < Size;)
     {
         const size_t K = static_cast<size_t>(std::min<uint64_t>(Buf.size(), Size - At));
-        if (!Src->preadAll(Buf.data(), K, At)) { if (Error) *Error = C.Enc + ": the rebuild does not read"; return false; }
+        if (!Src->preadAll(Buf.data(), K, At)) { if (Error) *Error = C.Enc + ": the rebuild does not read"; return Refuse(); }
         H.Feed(Buf.data(), K);
         At += K;
     }
     const Hashed Got = H.Finish();
-    if (Got.Cid != Cid) { if (Error) *Error = C.Enc + ": the rebuild made other bytes (" + Got.Cid + ")"; return false; }
+    if (Got.Cid != Cid) { if (Error) *Error = C.Enc + ": the rebuild made other bytes (" + Got.Cid + ")"; return Refuse(); }
     // the members as they lie in the content (list again over the container: its VG_IN_CONTENT extents)
     Out->Enc = C.Enc; Out->Version = C.Version; Out->Content = std::move(Content); Out->Record = std::move(Record);
     Out->Members = C.Members;

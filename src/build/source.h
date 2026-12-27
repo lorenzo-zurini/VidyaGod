@@ -22,6 +22,8 @@
 namespace Build
 {
 
+class Arena;
+
 struct SourceEntry
 {
     std::string Path;              // relative, '/' separated, as the source names it (not yet escaped)
@@ -44,7 +46,7 @@ public:
     Flat &operator=(const Flat &) = delete;
     const unsigned char *P = nullptr;
     uint64_t N = 0;
-    bool Copy = false;             // its bytes are a scratch copy the source made (keeping it holds that much disk)
+    bool Drop = true;              // when it goes, the pages it read are dropped from the kernel's cache (false: left to the kernel)
 private:
     int Fd = -1;
     bool Mapped = false;
@@ -53,7 +55,9 @@ private:
 };
 
 // A file on disk, mapped read-only (a zero-length file gives an empty Flat); nullptr (with *Error) when it cannot be.
-std::unique_ptr<Flat> MapFile(const std::string &Path, std::string *Error = nullptr);
+// Once: a file read through once and let go (a source's file hashed and stored): read ahead, its pages dropped behind.
+// Not Once: a file read here and there, again by the next build (a kept lane of the flat cache): the kernel's to keep.
+std::unique_ptr<Flat> MapFile(const std::string &Path, std::string *Error = nullptr, bool Once = true);
 
 class Source
 {
@@ -65,11 +69,25 @@ public:
     virtual bool List(std::vector<SourceEntry> *Out, std::string *Error) = 0;
     // A file's bytes. Thread-safe: a commit asks for many at once.
     virtual std::unique_ptr<Flat> Bytes(const SourceEntry &E, std::string *Error) = 0;
+    // The version's arena (plan.h): a source that has to make a file's bytes (out of old storage, through a delta)
+    // writes them there once, where the whole build reads them; one that maps its files where they are has no use for
+    // it. Told once, before any file is asked for; the arena outlives every Flat the source then hands out.
+    virtual void WriteInto(Arena *) {}
     // What the node carries beyond its files, as gen 10 fields (an object; empty for a folder).
     virtual nlohmann::ordered_json Facts() const { return nlohmann::ordered_json::object(); }
     // How a file's bytes are made, when the source can say (a mounted view's recipe; "" otherwise): two entries with
     // one recipe are the same bytes, so a commit that knows a recipe's CID does not read the file again.
     virtual std::string Recipe(const SourceEntry &) { return std::string(); }
+    // A container this source already holds decoded by the same plugin, the same version and the same side inputs (a
+    // repack of storage the builder's own plugins made): its content and record as they are, so the builder neither
+    // decodes it again nor makes it again to prove the decode. The same plugin and version make the same content and
+    // record from the same bytes, so what is stored is what a fresh decode would store; the proof of the finished delta
+    // still makes the container from them and holds it against its CID. False: nothing known, decode it.
+    // A file of the source's package by its CID alone (a repack: a file another node of the package lists), whole.
+    // Null: the source has no such file.
+    virtual std::shared_ptr<Flat> BytesOfCid(const std::string &) { return nullptr; }
+    virtual bool KnownDecode(const std::string &, const std::string &, uint32_t, const std::vector<std::string> &,
+                             std::shared_ptr<Flat> *, std::shared_ptr<Flat> *) { return false; }
 };
 
 // A folder on disk: its files, empty folders and links (never followed), executables marked.

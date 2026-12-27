@@ -301,10 +301,19 @@ set(SHARED_SOURCES
     src/build/hasher.cpp        # the builder: bytes to their CID, piece by piece
     src/build/store.cpp         # the builder: the content store, sorted runs on disk
     src/build/unit.cpp          # the builder: a commit's storage, a VGTREE 2 tree
-    src/build/commit.cpp        # the builder: a commit, a node and its unit
+    src/build/commit.cpp        # the builder: a commit, its steps in order (plan.h), the files written
+    src/build/prepare.cpp
+    src/build/scratch.cpp       # the builder: the source listed and hashed; the scratch on the builder's disk
+    src/build/base.cpp          # the builder: the parent's anchor index and flat anchor
+    src/build/containers.cpp    # the builder: containers looked into, their insides as parts of the plan
+    src/build/plan.cpp          # the builder: how each part of a version is made, decided once
+    src/build/stream.cpp        # the builder: the bytes to store, matched over the base
+    src/build/nodefile.cpp      # the builder: the node of a commit
+    src/build/record.cpp        # the builder: the delta's record and the node's anchor index, in one pass
+    src/build/anchor.cpp        # the builder: a node's anchor index, a file mapped
+    src/build/d3proof.cpp       # the builder: a version 3 delta proven from the package folder alone
     src/build/state.cpp         # the builder: a node's state, a Prolly tree in the store
     src/build/resolve.cpp       # the builder: a node's resolved state, and diffs between states
-    src/build/bases.cpp         # the builder: a package's bytes read back flat, the bases of its patches
     src/build/source.cpp        # the builder: what a commit is made from (a folder; adapters elsewhere)
     src/build/viewsource.cpp    # the builder: a mounted view of any node as a source (the engine's ops, VidyaGodFS in-process)
     src/build/storedsource.cpp  # the builder: the files a gen 10 node names, made by a package's storage (a repack)
@@ -508,7 +517,7 @@ if(VIDYAGOD_SANITIZE)
     target_compile_options(vidyagod_objs PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
 endif()
 
-add_executable(VidyaGod src/cli/main.cpp src/cli/main.h resources/vidyagod.qrc translations/${TS_FILES})
+add_executable(VidyaGod src/cli/main.cpp src/cli/main.h src/cli/ssdheap.cpp resources/vidyagod.qrc translations/${TS_FILES})
 target_link_libraries(VidyaGod PRIVATE vidyagod_objs)
 target_link_libraries(VidyaGod PRIVATE Qt6::Widgets Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets)
 target_link_libraries(VidyaGod PRIVATE nlohmann_json::nlohmann_json)
@@ -568,6 +577,11 @@ endif()
 
 # ---- Unit tests (ctest) — pure, Qt-free logic (no MOC/Widgets), so the exe stays light ----
 enable_testing()
+# The heap on the SSD by itself (src/cli/ssdheap.cpp): several threads, every block checked.
+add_executable(vg_ssdheap_stress tests/ssdheap_stress.cpp src/cli/ssdheap.cpp)
+target_link_libraries(vg_ssdheap_stress PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME ssdheap_stress COMMAND vg_ssdheap_stress ${CMAKE_CURRENT_BINARY_DIR})
+add_test(NAME ssdheap_rules COMMAND vg_ssdheap_stress ${CMAKE_CURRENT_BINARY_DIR} rules)
 add_executable(vg_tests
     tests/main.cpp
     tests/test_manifestmodel.cpp
@@ -587,6 +601,7 @@ add_executable(vg_tests
     tests/test_nodefiles.cpp
     tests/test_node10.cpp
     tests/test_cidcache.cpp
+    tests/test_delta3.cpp
     tests/test_optionreadback.cpp
     tests/test_parallel.cpp
     tests/test_progress.cpp
@@ -621,9 +636,18 @@ add_executable(vg_tests
     src/build/store.cpp
     src/build/unit.cpp
     src/build/commit.cpp
+    src/build/prepare.cpp
+    src/build/scratch.cpp
+    src/build/base.cpp
+    src/build/containers.cpp
+    src/build/plan.cpp
+    src/build/stream.cpp
+    src/build/nodefile.cpp
+    src/build/record.cpp
+    src/build/anchor.cpp
+    src/build/d3proof.cpp
     src/build/state.cpp
     src/build/resolve.cpp
-    src/build/bases.cpp
     src/build/source.cpp
     src/build/viewsource.cpp
     src/build/storedsource.cpp

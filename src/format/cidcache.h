@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <map>
 #include <set>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -31,9 +32,11 @@ namespace CidCache
 extern int RecipeSaveSeconds;
 //(tests) called after each time Recipes keeps what it has checked
 extern std::function<void()> OnRecipesSaved;
-//How many recipes a folder's index keeps inline before they go into its table (a file with more goes there at once;
-//0, as tests use: every recipe in the table)
+//How many recipes a folder's index keeps inline before they go into its table (a file with more, or one that would take
+//the folder's past it, goes there at once; 0, as tests use: every recipe in the table)
 extern size_t InlineRecipes;
+//(tests) called as a folder is indexed, after each file, with the recipes its index holds inline (in memory)
+extern std::function<void(size_t)> OnInlineHeld;
 //How big checked.json (what was checked lately) grows before it goes into checked.tab
 extern uint64_t CheckedSideBytes;
 
@@ -60,9 +63,13 @@ std::vector<std::filesystem::path> StorageFiles(const std::filesystem::path &Pac
 //Only Need and what it could be made of are read and chosen among. WantRecipes false: Missing only (the result empty).
 //Pr (--progress): told the phases index (the folders' files: each read again, or known by its stamp, with its size),
 //gather (the CIDs walked) and check (the recipes checked by making their bytes, and those bytes), and write (WantRecipes).
+//Check false: a recipe not checked yet is chosen as it is, its bytes not made (and nothing is recorded as checked). For
+//a reader that hashes every byte it takes and proves what it writes (the builder: checking first read every file of a
+//package twice, once here on one thread; Oblivion's first version spent 2 h 45 min of 3 h 45 min in it). Never for a
+//launch: a recipe that does not make its CID is never handed a mount.
 nlohmann::json Recipes(const std::vector<std::filesystem::path> &Packages, const std::set<std::string> &Need,
                        const std::filesystem::path &Dir, std::set<std::string> &Missing, bool WantRecipes = true,
-                       Progress *Pr = nullptr);
+                       Progress *Pr = nullptr, bool Check = true);
 
 //Every listing of files by CID in a mount spec ("cids", each naming its node's file): its source becomes the launch's
 //recipes file (in Dir, named by its content; written as it is made, never whole in memory), made from the caches of the
@@ -70,4 +77,25 @@ nlohmann::json Recipes(const std::vector<std::filesystem::path> &Packages, const
 //errors). Pr: as Recipes tells it, with write: the recipes written to the file, and its bytes.
 size_t UseRecipes(nlohmann::ordered_json &Spec, const std::filesystem::path &Dir, Progress *Pr = nullptr);
 
+//A folder set's storage asked a CID at a time: the folders' records brought up to date once, a CID's recipes read from
+//them when it is asked for. For a reader that takes a few files of a version at a time (the builder, repacking old
+//storage): the recipes of everything a node names, with everything those are made of, are then never gathered whole
+//(a record-level plugin's package: 1.3 million of them, for every version). Nothing is checked: see Recipes' Check.
+class Lookup
+{
+public:
+    static std::unique_ptr<Lookup> Open(const std::vector<std::filesystem::path> &Packages, const std::filesystem::path &Dir);
+    ~Lookup();
+    //The recipes that could make C, the one a walk would try first first (paths absolute, as a mount reads them).
+    //Empty: nothing in these folders makes it.
+    std::vector<nlohmann::json> Of(const std::string &C);
+private:
+    Lookup();
+    struct Impl;
+    std::unique_ptr<Impl> I;
+};
+//The CIDs a recipe reads: what must be made before it makes anything.
+std::vector<std::string> RecipeInputs(const nlohmann::json &Recipe);
+
 } // namespace CidCache
+

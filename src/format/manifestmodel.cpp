@@ -6,6 +6,7 @@
 #include "contentfile.h"
 #include "commonutils.h"
 #include "fold.h"        // Fold::Resolve — a node's facts are folded, never inherited by graph distance
+#include "delta3.h"      // delta3::HasMap — a gen 10 node mounted from its own delta's map
 #include "node10.h"      // Node10::Listing — a gen 10 node's files, read at launch
 #include "nodelower.h"   // NodeLower — the gen-6 vocabulary check and the lowering to engine ops
 #include "varsubst.h"    // VarSubst::ConditionParses — WHEN syntax lint
@@ -17,6 +18,8 @@
 #include "platform/platform.h"  // HostFolderNames — %HostAppData% & co., set on Windows only
 
 #include <atomic>
+#include <tuple>
+#include <mutex>
 #include <thread>
 #include <set>
 #include <map>
@@ -657,12 +660,45 @@ bool ZipFullyStored(const std::string &ZipPath, std::string *FirstCompressed)
 //THE single source of truth for the layer→spec kind: every mount-spec builder (game content, inner-runner nesting,
 //runner build, DEFPREFIX gen) maps through here, so none can silently drop a layer kind (a real bug once: the runner
 //builders omitted VFSDeltaLayer → delta-chained runners served only their base).
+//GEN 10 (decision 29): the composition mounts a node whose tree maps it whole, its chain files only, as its map
+static const bool MapProbeSet = [] {
+    Fold::MapProbe() = [](const std::string &Tree, const std::string &Cid, std::vector<std::string> &Roots) {
+        std::error_code Ec;
+        if (!std::filesystem::exists(Tree, Ec)) return false;
+        //(asked again on every round of every resolve: the answer kept per tree file as it stands, by its size and time and
+        //its folder's time, which a tree removed or added changes)
+        static std::mutex Mu;
+        static std::map<std::string, std::tuple<uintmax_t, std::filesystem::file_time_type, std::string, bool, std::vector<std::string>, std::filesystem::file_time_type>> Known;
+        const uintmax_t Sz = std::filesystem::file_size(Tree, Ec);
+        const auto Tm = std::filesystem::last_write_time(Tree, Ec);
+        const auto Dm = std::filesystem::last_write_time(std::filesystem::path(Tree).parent_path(), Ec);
+        {
+            std::lock_guard<std::mutex> G(Mu);
+            if (const auto K = Known.find(Tree); K != Known.end() && std::get<0>(K->second) == Sz && std::get<1>(K->second) == Tm && std::get<2>(K->second) == Cid && std::get<5>(K->second) == Dm)
+            { Roots = std::get<4>(K->second); return std::get<3>(K->second); }
+        }
+        Roots.clear();
+        std::string Why;
+        // (decision 38: the version's records are the whole of it when its head says plain; every delta down its chain
+        // must be here, each found by the node it is of)
+        delta3::Reader Rd;
+        delta3::Record Hd;
+        std::vector<std::string> Chain;
+        const bool Ok = Rd.head(Tree, Hd, Why) && Hd.node == Cid && Hd.plain && Rd.chain(Tree, Cid, Chain, Why);
+        if (Ok) Roots = Hd.roots;
+        std::lock_guard<std::mutex> G(Mu);
+        Known[Tree] = { Sz, Tm, Cid, Ok, Roots, Dm };
+        return Ok;
+    };
+    return true;
+}();
+
 std::string VfsSpecType(const std::string &Type)
 {
     return Type == "VFSZipLayer"  ? "zip" : Type == "VFSDirLayer"   ? "dir"
          : Type == "VFSFileLayer" ? "file": Type == "VFSDeltaLayer" ? "delta"
          : Type == "VFSCodedLayer" ? "coded" : Type == "VFSViewLayer" ? "view" : Type == "VFSTreeLayer" ? "tree"
-         : Type == "VFSCidsLayer" ? "cids" : "";
+         : Type == "VFSCidsLayer" ? "cids" : Type == "VFSMapLayer" ? "map" : "";
 }
 
 
@@ -710,7 +746,7 @@ std::string LayerType(const nlohmann::ordered_json &Sub)
 }
 
 //A gen 10 node's list of files (Node10::Listing) read from its file, which must still be the node of that CID.
-nlohmann::ordered_json Node10Listing(const std::string &File, const std::string &NodeCid, int Sub, int Part, std::string &Why)
+nlohmann::ordered_json Node10Listing(const std::string &File, const std::string &NodeCid, int Sub, int Part, std::string &Why, bool Numbered)
 {
     std::ifstream In(File, std::ios::binary);
     if (!In) { Why = "cannot read the node file"; return nlohmann::ordered_json::object(); }
@@ -720,7 +756,8 @@ nlohmann::ordered_json Node10Listing(const std::string &File, const std::string 
     const nlohmann::ordered_json J = nlohmann::ordered_json::parse(Bytes, nullptr, false);
     if (!Node10::Is(J)) { Why = "not a gen 10 node"; return nlohmann::ordered_json::object(); }
     nlohmann::ordered_json L;
-    if (!Node10::Listing(J, Sub, Part, L, Why)) return nlohmann::ordered_json::object();
+    const std::map<std::string, uint64_t> Numbers = Numbered ? Node10::EntryNumbers(J) : std::map<std::string, uint64_t>();
+    if (!Node10::Listing(J, Sub, Part, L, Why, Numbered ? &Numbers : nullptr)) return nlohmann::ordered_json::object();
     return L;
 }
 
@@ -771,11 +808,20 @@ nlohmann::ordered_json MakeVfsSpecLayer(const nlohmann::ordered_json &Sub, const
         nlohmann::ordered_json F = nlohmann::ordered_json::array(), D = nlohmann::ordered_json::array(), Ln = nlohmann::ordered_json::array();
         const nlohmann::ordered_json Sel = Sub.value("CIDS", nlohmann::ordered_json::object());
         std::string Why;
-        const nlohmann::ordered_json List = Node10Listing(Source, Sel.value("NODE", std::string()), Sel.value("SUB", -1), Sel.value("PART", 0), Why);
+        //(SPEC_DELTA3) a node whose delta is beside it: each file is the entry of its number there, read by the FS from the
+        //delta with no recipes; `delta` the file, `deltaNode` the node it must be of
+        std::string Stem = std::filesystem::path(Source).stem().string();
+        while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
+        const std::string Delta = (std::filesystem::path(Source).parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz")).string();
+        const bool D3 = delta3::IsDelta(Delta);
+        const nlohmann::ordered_json List = Node10Listing(Source, Sel.value("NODE", std::string()), Sel.value("SUB", -1), Sel.value("PART", 0), Why, D3);
         if (!Why.empty()) LogErr("ManifestModel::MakeVfsSpecLayer", "the files of " + Source + " do not list: " + Why);
+        if (D3) { J["delta"] = Delta; J["deltaNode"] = Sel.value("NODE", std::string()); }
         for (const auto &[P, V] : List.items())
         {
-            if (V.is_array() && V.size() >= 2) F.push_back({ P, V[0], V[1] });
+            if (D3 && V.is_array() && V.size() >= 4 && V.back().is_string() && V[V.size() - 2].is_number_unsigned()) F.push_back({ P, V[0], V[1], V[V.size() - 2], V.back() });
+            else if (D3 && V.is_array()) { if (Why.empty()) Why = P + " has no entry in the node's delta"; }
+            else if (V.is_array() && V.size() >= 2) F.push_back({ P, V[0], V[1] });
             else if (V.is_object() && V.contains("LINK")) Ln.push_back({ P, V["LINK"] });
             else if (V.is_object()) D.push_back(P);
         }
@@ -786,6 +832,20 @@ nlohmann::ordered_json MakeVfsSpecLayer(const nlohmann::ordered_json &Sub, const
         if (!D.empty()) J["dirs"] = std::move(D);
         if (!Ln.empty()) J["links"] = std::move(Ln);
         if (!Why.empty()) J["error"] = Why;
+    }
+    //Gen 10 (decision 29): a node's whole files from its own tree's map, one root of it (by number: the launch substitutes
+    //variables in every text of a plan); `source` the tree beside the node's file, `cid` the node, checked by the FS
+    if (LType == "map")
+    {
+        const nlohmann::ordered_json Sel = Sub.value("MAP", nlohmann::ordered_json::object());
+        std::string Stem = std::filesystem::path(Source).stem().string();
+        while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
+        std::ifstream Ni(Source, std::ios::binary);
+        const std::string NB((std::istreambuf_iterator<char>(Ni)), {});
+        size_t Na = 0;
+        J["source"] = (std::filesystem::path(Source).parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz")).string();
+        J["cid"] = NB.empty() ? std::string() : Cid::OfContent([&](char *B, size_t N) { const size_t K = std::min(N, NB.size() - Na); std::memcpy(B, NB.data() + Na, K); Na += K; return K; });
+        J["part"] = Sel.value("PART", 0);
     }
     //A view's side inputs: names only (its listing was made with them), so the FS hides them wherever it hides the view
     if (LType == "view" && Sub.contains("SIDES") && Sub["SIDES"].is_array() && !Sub["SIDES"].empty()) J["sides"] = Sub["SIDES"];

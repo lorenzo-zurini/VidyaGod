@@ -423,6 +423,15 @@ bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, cons
 
 } // namespace
 
+bool ServedPath(const std::string &Address, std::string &Root, std::string &Rel)
+{
+    std::string P;
+    if (!Unescape(Address, P)) return false;
+    const auto [R, X] = SplitRoot(P);
+    Root = R; Rel = Served(X);
+    return true;
+}
+
 bool Is(const ordered_json &J)
 {
     //every key a gen 10 field (an object holding anything else is no node: a legacy block, a stray JSON file)
@@ -610,7 +619,24 @@ std::vector<std::string> Roots(const ordered_json &J, int Sub)
     return Out;
 }
 
-bool Listing(const ordered_json &J, int Sub, int Part, ordered_json &Out, std::string &Err)
+std::string FileAddress(int Sub, const std::string &Key) { return Sub < 0 ? Key : "%WHEN" + std::to_string(Sub + 1) + "%/" + Key; }
+
+std::map<std::string, uint64_t> EntryNumbers(const ordered_json &J)
+{
+    std::map<std::string, uint64_t> Out;
+    auto Add = [&](const ordered_json *F, int Sub) {
+        if (!F) return;
+        for (const auto &[K, V] : F->items())
+            if (V.is_array() && V.size() >= 2 && V[0].is_number_integer() && V[1].is_string()) Out.emplace(FileAddress(Sub, K), 0);
+    };
+    Add(FilesOf(J, -1), -1);
+    if (J.contains("WHEN") && J["WHEN"].is_object()) for (int W = 0; W < static_cast<int>(J["WHEN"].size()); ++W) Add(FilesOf(J, W), W);
+    uint64_t N = 0;
+    for (auto &[A, I] : Out) I = N++;                                         // (a map: in byte order)
+    return Out;
+}
+
+bool Listing(const ordered_json &J, int Sub, int Part, ordered_json &Out, std::string &Err, const std::map<std::string, uint64_t> *Numbers)
 {
     Out = ordered_json::object();
     const ordered_json *F = FilesOf(J, Sub);
@@ -622,7 +648,10 @@ bool Listing(const ordered_json &J, int Sub, int Part, ordered_json &Out, std::s
         if (K.find('#') != std::string::npos || V.is_null()) continue;
         std::string P; if (!Unescape(K, P)) continue;
         const auto [R, Rel] = SplitRoot(P);
-        if (R == Root) Out[Served(Rel)] = V;
+        if (R != Root) continue;
+        Out[Served(Rel)] = V;
+        if (Numbers && V.is_array())
+            if (const auto N = Numbers->find(FileAddress(Sub, K)); N != Numbers->end()) { Out[Served(Rel)].push_back(N->second); Out[Served(Rel)].push_back(N->first); }   // (after its size, CID and mode: its entry's number, then its address in the node's anchor: what the run-time map knows it by)
     }
     return true;
 }
