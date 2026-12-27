@@ -40,6 +40,14 @@
    "mode": "list"
   },
   {
+   "enc": "ISSE",
+   "mode": "list"
+  },
+  {
+   "enc": "ISFILE",
+   "mode": "list"
+  },
+  {
    "enc": "WISE",
    "mode": "code"
   },
@@ -304,6 +312,14 @@
    "mode": "code"
   },
   {
+   "enc": "EALZC",
+   "mode": "code"
+  },
+  {
+   "enc": "EAVPAK",
+   "mode": "list"
+  },
+  {
    "enc": "REFPACK",
    "mode": "code"
   },
@@ -402,6 +418,10 @@
   {
    "enc": "BIFF",
    "mode": "list"
+  },
+  {
+   "enc": "NWNPREM",
+   "mode": "code"
   },
   {
    "enc": "ERF",
@@ -732,6 +752,26 @@
    "mode": "list"
   },
   {
+   "enc": "DPIG",
+   "mode": "list"
+  },
+  {
+   "enc": "HWWXD",
+   "mode": "list"
+  },
+  {
+   "enc": "HWVCE",
+   "mode": "list"
+  },
+  {
+   "enc": "CRIBKS",
+   "mode": "list"
+  },
+  {
+   "enc": "PIKBUN",
+   "mode": "list"
+  },
+  {
    "enc": "RAR",
    "mode": "code"
   },
@@ -853,6 +893,10 @@
   },
   {
    "enc": "UBISTREAM",
+   "mode": "list"
+  },
+  {
+   "enc": "UBIDATSTREAM",
    "mode": "list"
   },
   {
@@ -986,6 +1030,70 @@
   {
    "enc": "ICODF",
    "mode": "code"
+  },
+  {
+   "enc": "VAGWAD",
+   "mode": "list"
+  },
+  {
+   "enc": "GTASTRM",
+   "mode": "code"
+  },
+  {
+   "enc": "SH1ARC",
+   "mode": "list"
+  },
+  {
+   "enc": "P5CK",
+   "mode": "list"
+  },
+  {
+   "enc": "ESBAR",
+   "mode": "list"
+  },
+  {
+   "enc": "MW2PROJ",
+   "mode": "list"
+  },
+  {
+   "enc": "DMVL",
+   "mode": "list"
+  },
+  {
+   "enc": "XWB",
+   "mode": "list"
+  },
+  {
+   "enc": "PVOL",
+   "mode": "code"
+  },
+  {
+   "enc": "HWBNK",
+   "mode": "list"
+  },
+  {
+   "enc": "JIMAGE",
+   "mode": "list"
+  },
+  {
+   "enc": "SCUAS",
+   "mode": "list"
+  },
+  {
+   "enc": "PGR2PAK",
+   "mode": "code"
+  },
+  {
+   "enc": "RTPATCH",
+   "mode": "list"
+  },
+  {
+   "enc": "JSRFMULT",
+   "mode": "list"
+  },
+  {
+   "enc": "SH4BIN",
+   "mode": "list"
   },
   {
    "enc": "ICODFIN",
@@ -1306,7 +1414,8 @@
    ".enc"
   ],
   "EATPK": [
-   ".bin"
+   ".bin",
+   ".bun"
   ],
   "BLOXXBIN": [
    ".bin"
@@ -1374,13 +1483,6 @@
   "MK8GHOST": [
    ".dat"
   ],
-  "UBIMAP": [
-   ".sm0",
-   ".lm0"
-  ],
-  "UBILAYERS": [
-   "stream.ss0"
-  ],
   "FODAT1": [
    "master.dat",
    "critter.dat"
@@ -1399,6 +1501,24 @@
   ],
   "XCOMPCK": [
    ".pck"
+  ],
+  "DPIG": [
+   ".pig"
+  ],
+  "PIKBUN": [
+   ".bun"
+  ],
+  "SH4BIN": [
+   ".bin"
+  ],
+  "SCUAS": [
+   ".uas"
+  ],
+  "ESBAR": [
+   ".bar"
+  ],
+  "NWNPREM": [
+   ".hak"
   ]
  },
  "plain_magic_hex": [
@@ -1528,7 +1648,14 @@
   ".opus",
   ".m4a",
   ".aif",
-  ".aiff"
+  ".aiff",
+  "csg2.dat",
+  "csg3.dat",
+  "csg4.dat",
+  "csg5.dat",
+  "csg6.dat",
+  "csg7.dat",
+  "csg8.dat"
  ],
  "undecoded_magic": [
   {
@@ -1714,6 +1841,58 @@
   {
    "hex": "73717368",
    "type": "SquashFS (big-endian)"
+  },
+  {
+   "hex": "444d564c",
+   "type": "DMVL"
+  },
+  {
+   "hex": "57424e44",
+   "type": "XACT wave bank"
+  },
+  {
+   "hex": "50564f4c",
+   "type": "PVOL"
+  },
+  {
+   "hex": "50524f4a",
+   "type": "MechWarrior 2 project"
+  },
+  {
+   "hex": "424e4b30",
+   "type": "Homeworld sound bank"
+  },
+  {
+   "hex": "424e4b6c",
+   "type": "EA sound bank"
+  },
+  {
+   "hex": "4553504e",
+   "type": "Age of Empires III bar"
+  },
+  {
+   "hex": "5035434b",
+   "type": "P5CK"
+  },
+  {
+   "hex": "dadafeca",
+   "type": "jimage"
+  },
+  {
+   "hex": "4b2a5a02",
+   "type": "RTPatch"
+  },
+  {
+   "hex": "4b2abc02",
+   "type": "RTPatch"
+  },
+  {
+   "hex": "4b2a8403",
+   "type": "RTPatch"
+  },
+  {
+   "hex": "4d554c54",
+   "type": "JSRF MULT"
   }
  ],
  "undecoded_ext": [
@@ -1801,7 +1980,21 @@
   ".win",
   ".hos",
   ".hst",
-  "sddata.bin"
+  "sddata.bin",
+  ".bar",
+  ".prj",
+  ".mvl",
+  ".xwb",
+  ".bnk",
+  ".uas",
+  ".pak_day",
+  ".pak_night",
+  ".pak_overcast",
+  ".pak_common",
+  ".pak_hrd",
+  ".pak_cth",
+  ".rtp",
+  ".pak_stream"
  ],
  "unreadable": [
   {
@@ -1867,6 +2060,22 @@
   {
    "enc": "ISCAB",
    "message": "iscab: file 0's data runs past the container"
+  },
+  {
+   "enc": "SEVENZIP",
+   "message": "sevenzip: encrypted (7zAES): the key is not known"
+  },
+  {
+   "enc": "UBIDATSTREAM",
+   "message": "no stream file the banks name has sounds that fill this file"
+  },
+  {
+   "enc": "UBIMAP",
+   "message": "no sound inside the file (every sound is in a stream file)"
+  },
+  {
+   "enc": "UBIMAP",
+   "message": "no sound inside the bank (an index of stream files)"
   }
  ],
  "media_magic_hex": [
@@ -1999,8 +2208,10 @@
   ".hca"
  ],
  "media_encs": [
+  "BOF4LZ",
   "I76GPW",
   "NWNBMU",
+  "PS3RLZ",
   "RE2ADT",
   "REPAK",
   "RSDOGG",
@@ -2155,12 +2366,12 @@
    ]
   },
   "UBISTREAM": {
-   "pattern": "^(?!stream\\.ss0$).*\\.(l|s)s0$",
+   "pattern": "^(?!stream\\.ss0$).*\\.(l|s)s(0|2)$",
    "candidates": [
     [
-     "MAPS.\\g<1>M0",
-     "../MAPS.\\g<1>M0",
-     "../*/MAPS.\\g<1>M0"
+     "MAPS.\\g<1>M\\g<2>",
+     "../MAPS.\\g<1>M\\g<2>",
+     "../*/MAPS.\\g<1>M\\g<2>"
     ]
    ]
   },
@@ -2270,6 +2481,54 @@
     ]
    ],
    "by_name": true
+  },
+  "CRIBKS": {
+   "pattern": "^((.*/)?[^/]*)\\.bks$",
+   "candidates": [
+    [
+     "\\g<1>.ssh",
+     "\\g<1>.SSH",
+     "\\g<2>LevelDat.bin"
+    ]
+   ],
+   "by_name": true
+  },
+  "SH1ARC": {
+   "pattern": "^(SILENT|HILL)\\.?$",
+   "candidates": [
+    [
+     "SLUS_007.07",
+     "SLUS_007.07;1"
+    ]
+   ],
+   "by_name": true
+  },
+  "UBIDATSTREAM": {
+   "pattern": "^.*\\.(l|s)s2$",
+   "candidates": [
+    [
+     "../DVDsound.dat",
+     "../DVDsound.fat"
+    ],
+    [
+     "../../DVDsound.dat",
+     "../../DVDsound.fat"
+    ]
+   ]
+  },
+  "NWNPREM": {
+   "pattern": "^(.*)\\.hak$",
+   "candidates": [
+    [
+     "../premium/\\g<1>.dat"
+    ],
+    [
+     "../nwm/\\g<1>.nwm"
+    ],
+    [
+     "../nwncdkey.ini"
+    ]
+   ]
   }
  },
  "side_providers": [
@@ -2287,6 +2546,9 @@
   "MUSYXSAMP",
   "UBISTREAM",
   "UNITYRESS",
-  "XCOMPCK"
+  "XCOMPCK",
+  "SH1ARC",
+  "UBIDATSTREAM",
+  "NWNPREM"
  ]
 }

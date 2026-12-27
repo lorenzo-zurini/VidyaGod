@@ -487,7 +487,7 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
             Hash(Mi);
             Ms.push_back(std::move(Mi));
         }
-        if (Bad) { if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + (NoRoom ? std::string("no room on the builder's disk for its members") : C.Enc + " lists a member outside its content")); continue; }
+        if (Bad) { if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + (NoRoom ? std::string("no room on the builder's disk for its members") : C.Enc + " lists a member outside its content")); if (Dd.Content) Scratch.Release(Dd.Content->P, Dd.Content->N); if (Dd.Record) Scratch.Release(Dd.Record->P, Dd.Record->N); continue; }
         size_t Files = 0;
         for (const plugins::Member &M : Dd.Members) Files += M.kind == VG_FILE;
         if (!Probe && OneMedia(C.Enc, Files, Ms, Oc.Trash))
@@ -501,8 +501,10 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
         if (!Known && !ProveDecoded(C, Dd, It.Size, It.Cid, &DErr))
         {   // (the plugin's encoder does not make the container again: left whole, its decode given back)
             if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + DErr);
-            Oc.Trash.push_back(Dd.Content); Oc.Trash.push_back(Dd.Record);
+            // (a decode that is refused gives its bytes back to the disk at once, not at the wave's end: a container
+            // several plugins take for theirs would hold each one's whole decode until then)
             for (const FoundMember &Mi : Ms) Oc.Trash.push_back(Mi.P.Bytes);
+            Scratch.Release(Dd.Content->P, Dd.Content->N); Scratch.Release(Dd.Record->P, Dd.Record->N);
             continue;
         }
         // (25 December) a range member of a container that is closed (a zip's stored member among deflated ones): its

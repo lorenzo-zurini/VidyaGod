@@ -1180,9 +1180,29 @@ VG_COMMANDS
                     if (const auto Ab = AheadBytes.find(K); Ab != AheadBytes.end()) { InHandBytes -= Ab->second; AheadBytes.erase(Ab); }
                     if (Got.Src && Got.P) { Src = std::move(Got.Src); O.Ready = std::move(Got.P); }
                 }
+                // (a step that lasts is said while it lasts, every two minutes: which step, for how long. From here on:
+                // opening a version's old storage indexes its folder, and that checks every file the folder makes; a
+                // disc kept as its decoded cabinets is made again through the exact encoder for it. Rise of Nations
+                // spent half an hour there in silence, 27 December)
+                std::atomic<bool> Done{ false };
+                std::thread Ticker([&Done, K, Total = Order.size(), Stem = X.Stem] {
+                    double Said = 0;
+                    const char *Was = nullptr;
+                    while (!Done.load())
+                    {
+                        for (int I = 0; I < 50 && !Done.load(); ++I) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        double S = 0;
+                        const char *W = Build::PhaseNow(&S);
+                        if (W != Was) { Was = W; Said = 0; }
+                        if (W && S >= Said + 120) { Said = S; std::fprintf(stderr, "\nrepack %zu/%zu %s: %s, for %.0f s now\n", K + 1, Total, Stem.c_str(), W, S); }
+                    }
+                });
+                struct TickerEnd { std::atomic<bool> &D; std::thread &T; ~TickerEnd() { D.store(true); if (T.joinable()) T.join(); } } TickerGuard{ Done, Ticker };
                 if (!Src)
                 {
                     std::lock_guard<std::mutex> G(OpenMu);
+                    Build::PhaseOwner Opening;
+                    Build::SetPhase("opening its old storage: the folder indexed, every file it makes checked");
                     Src = Build::StoredSource::Open(Whole, FromAll, O.CacheDir, ScratchRoot + "-" + std::to_string(K), X.Stem, &Err);
                 }
                 if (!Src) throw std::runtime_error(Err);
@@ -1237,20 +1257,6 @@ VG_COMMANDS
                 const double PrepS = Now() - T1;                      // (the node read, its diff worked out, its source opened)
                 const bool Ahead = O.Ready != nullptr;
                 const double Tc0 = Now();
-                // (a step that lasts is said while it lasts, every two minutes: which step, for how long)
-                std::atomic<bool> Done{ false };
-                std::thread Ticker([&Done, K, Total = Order.size(), Stem = X.Stem] {
-                    double Said = 0;
-                    const char *Was = nullptr;
-                    while (!Done.load())
-                    {
-                        for (int I = 0; I < 50 && !Done.load(); ++I) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                        double S = 0;
-                        const char *W = Build::PhaseNow(&S);
-                        if (W != Was) { Was = W; Said = 0; }
-                        if (W && S >= Said + 120) { Said = S; std::fprintf(stderr, "\nrepack %zu/%zu %s: %s, for %.0f s now\n", K + 1, Total, Stem.c_str(), W, S); }
-                    }
-                });
                 const bool Ok = Build::Commit(*Src, Into.string(), X.Stem, Store.get(), &R, &Err, O);
                 Done.store(true);
                 Ticker.join();
