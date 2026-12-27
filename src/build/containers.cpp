@@ -120,6 +120,11 @@ private:
     Outcome PlanOne(uint32_t K, bool Probe, bool Final);
     bool OneMedia(const std::string &Enc, size_t Files, const std::vector<FoundMember> &Ms, std::vector<std::shared_ptr<Flat>> &Trash);
     void MediaAround(uint32_t K, std::string Enc);
+    void Joins(const std::vector<uint32_t> &Idx);
+    void Unjoin();
+    std::unordered_map<uint32_t, std::string> JoinFirst;     // a joined set's part: its first volume's address (what it is detected, and its side rules matched, by)
+    std::unordered_map<uint32_t, std::vector<uint32_t>> JoinVols;   // a joined set's part: its volumes, in order
+    std::unordered_set<uint32_t> Claimed;                    // the volumes of joined sets: never looked at on their own (by part, not by CID: a member with a volume's bytes is still looked into)
     std::unordered_map<std::string, std::string> MediaKeys;   // a container left whole as media, by CID: the encoding that read it (its copies follow)
     bool MediaInside(const std::shared_ptr<Flat> &B, const std::string &Addr, const std::string &Cid, unsigned Depth, std::vector<std::shared_ptr<Flat>> &Trash);
     bool Apply(uint32_t K, Outcome &Oc);
@@ -384,7 +389,10 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
         if (B && B->N && Scratch.Where(B->P, &Ln, &Off)) { std::lock_guard<std::mutex> G(BytesMu[K % BytesMu.size()]); if (!P.Parts[K].Bytes) P.Parts[K].Bytes = B; else B = P.Parts[K].Bytes; }
     }
     if (!B || B->N != It.Size) return Oc;
-    const Detection D = Detect(B->P, It.Size, It.Addr, [this](const std::string &Q) { return Find(Q); }, It.Cid, It.Provider);
+    // (a joined set of volumes is what its first volume's name says: the encoding's name gates and side rules are matched
+    // against that path)
+    const auto Jf = JoinFirst.find(K);
+    const Detection D = Detect(B->P, It.Size, Jf == JoinFirst.end() ? It.Addr : Jf->second, [this](const std::string &Q) { return Find(Q); }, It.Cid, It.Provider);
     // (a provider never waits: what others wait for is inside it, and a side inside itself is no side of its own)
     if (!Final && !It.Provider && !D.Missing.empty()) { Oc.K = Verdict::Waits; Oc.Why = D.Missing; return Oc; }
     if (D.K == Detection::SideMissing) { if (!Probe) { Oc.K = Verdict::Whole; Oc.SideMissing = true; Oc.Why = It.Addr + ": " + D.Why; } return Oc; }
@@ -626,6 +634,102 @@ void Decoder::MediaAround(uint32_t K, std::string Enc)
     ++R.MediaWhole; Example(R.MediaExamples, P.Parts[Top].Addr + " (" + Enc + ")");
 }
 
+// VOLUME SETS (27 December; archives_1221/JOIN_DESIGN_1227.md). An installer in slices (Baldur's Gate II's
+// setup-1.bin and -2.bin), a RAR in volumes (.rar, .r00, ...): the plugin reads the volumes back to back as ONE
+// container, and the builder used to look at one file at a time ("INNO: data entry 144 names slices 0..1 of 1").
+// Before a wave, each part whose NAME begins a set by decoders.json join_rules, and whose bytes that encoding takes
+// for its own, gathers the next volumes that exist beside it, in order, up to the first that does not. The volumes
+// joined (on the builder's disk, never in memory) are a part of their own, "<first volume>#JOIN", which the next wave
+// decodes like any container; each volume is then a range of it, and is not looked at on its own.
+void Decoder::Joins(const std::vector<uint32_t> &Idx)
+{
+    for (uint32_t K : Idx)
+    {
+        const Part &It = P.Parts[K];
+        if ((It.What != Part::File && It.What != Part::Member) || It.How != Part::Found || It.Probe || It.Dropped || !It.Size) continue;
+        if (Claimed.count(K) || It.Depth + 1 >= DecodeDepth()) continue;
+        const size_t Cut = It.Addr.find_last_of("/:");
+        const std::string Dir = Cut == std::string::npos ? std::string() : It.Addr.substr(0, Cut + 1), Name = It.Addr.substr(Dir.size());
+        if (Name.find('#') != std::string::npos) continue;
+        const std::vector<JoinSet> Sets = JoinSets(Name);
+        if (Sets.empty()) continue;
+        std::shared_ptr<Flat> B0 = BytesOf(K);
+        if (!B0 || B0->N != It.Size) continue;
+        for (const JoinSet &Js : Sets)
+        {
+            // the next volumes that are parts beside it, in order (the same folder of the same tree; no volume in two sets)
+            std::vector<uint32_t> Vols{ K };
+            for (const std::string &Nx : Js.Next)
+            {
+                const auto F = P.ByLower.find(Lower(Dir + Nx));
+                if (F == P.ByLower.end()) break;
+                const Part &V = P.Parts[F->second];
+                if (V.Up != It.Up || V.How != Part::Found || V.Probe || V.Dropped || !V.Size || Claimed.count(F->second)) break;
+                if (std::find(Vols.begin(), Vols.end(), F->second) != Vols.end()) break;
+                Vols.push_back(F->second);
+            }
+            if (Vols.size() < 2) continue;                   // (a set of one is the file itself)
+            // (a set the base holds whole is the base's: nothing to do. One with a volume that changed is joined anew, the
+            // first volume's change or not: a later volume read alone would be refused)
+            if (std::all_of(Vols.begin(), Vols.end(), [&](uint32_t V) { return Base.Holds(P.Parts[V].Cid); })) continue;
+            Gather G(Scratch);
+            std::vector<std::shared_ptr<Flat>> Hold;
+            bool Have = true;
+            for (uint32_t V : Vols)
+            {
+                std::shared_ptr<Flat> Vb = V == K ? B0 : BytesOf(V);
+                if (!Vb || Vb->N != P.Parts[V].Size) { Have = false; break; }
+                G.Append(Vb->P, Vb->N);
+                Hold.push_back(std::move(Vb));
+            }
+            std::shared_ptr<Flat> All = Have ? G.Finish() : nullptr;
+            if (!All) break;                                 // (a volume not read, or no room on the builder's disk: each stays a file)
+            // (the encoding must take the JOINED bytes for its own: a zip is known by its end, which the first volume has not)
+            if (!Recognises(Js.Enc, All->P, All->N)) { Scratch.Release(All->P, All->N); continue; }
+            Part Jp;
+            Jp.Addr = It.Addr + "#JOIN"; Jp.What = Part::Member; Jp.Depth = static_cast<uint8_t>(It.Depth + 1); Jp.TopLen = It.TopLen;
+            Jp.Provider = It.Provider;
+            const Hashed H = HashBytes(All->P, All->N, 0, nullptr);
+            Jp.Cid = H.Cid; Jp.Size = H.Size; Jp.Bytes = All;
+            const std::string First = It.Addr;
+            const uint32_t J = P.Add(std::move(Jp), K);
+            P.ByLower.emplace(Lower(P.Parts[J].Addr), J);
+            uint64_t At = 0;
+            for (uint32_t V : Vols)
+            {   // (each volume: a range of the joined set, and no container of its own)
+                P.Parts[V].How = Part::Ranges;
+                P.SetPieces(V, { { Piece::Own, J, At, At + P.Parts[V].Size } });
+                At += P.Parts[V].Size;
+                Claimed.insert(V);
+                std::lock_guard<std::mutex> Gd(BytesMu[V % BytesMu.size()]);
+                P.Parts[V].Bytes.reset();                    // (read again from the source if ever asked for)
+            }
+            JoinFirst.emplace(J, First);
+            JoinVols.emplace(J, std::move(Vols));
+            ++R.JoinedSets;
+            break;
+        }
+    }
+}
+
+// A joined set no plugin decoded in the end (refused, or the set was short): each volume is a file again, the joined
+// part no entry. The volumes are not looked at on their own after it: the refusal is the set's, said once.
+void Decoder::Unjoin()
+{
+    for (const auto &[J, Vols] : JoinVols)
+    {
+        const Part &Jp = P.Parts[J];
+        const auto Oi = OpenOf.find(J);
+        const bool ReadInPlace = Oi != OpenOf.end() && !P.Opens[Oi->second].Void;
+        if (Jp.How == Part::Closed || Jp.How == Part::Joined || ReadInPlace) continue;
+        for (uint32_t V : Vols) { P.Parts[V].How = Part::Found; P.Parts[V].Pn = 0; }
+        P.Parts[J].Dropped = true;
+        P.Parts[J].Bytes.reset();
+        P.ByLower.erase(Lower(Jp.Addr));
+        --R.JoinedSets;
+    }
+}
+
 uint32_t Decoder::Push(FoundMember &&M, uint32_t K, const std::string &Of)
 {
     const uint32_t I = P.Add(std::move(M.P), K);
@@ -773,6 +877,7 @@ bool Decoder::Apply(uint32_t K, Outcome &Oc)
 // in order. A plan that waits for a side input goes to Waiting, its copies with it, stamped with how many parts it saw.
 bool Decoder::Wave(const std::vector<uint32_t> &Idx, bool Final)
 {
+    if (!Final) Joins(Idx);                                  // (volume sets among these parts: joined, to be decoded as one in the next round)
     const size_t Seen = P.Parts.size();
     std::vector<uint32_t> Todo;
     std::vector<char> Probe;
@@ -782,6 +887,7 @@ bool Decoder::Wave(const std::vector<uint32_t> &Idx, bool Final)
     {
         const Part &It = P.Parts[K];
         if (It.What == Part::Content || It.What == Part::Gap || It.What == Part::Rec) continue;   // (stored as they are)
+        if (Claimed.count(K)) continue;                      // (a volume of a joined set: the set is what is looked into)
         bool Pr = It.Probe;
         if (!Pr && Base.Holds(It.Cid)) { if (!It.Provider) continue; Pr = true; }   // the base holds it: nothing to do
         if ((It.Size < DecodeMin() && !It.Provider) || It.Depth >= DecodeDepth()) continue;
@@ -980,6 +1086,7 @@ bool Decoder::Run()
         if (Idx.empty()) { Final = true; for (const Wait &W : Waiting) Idx.push_back(W.I); Waiting.clear(); }
         if (!Wave(Idx, Final)) return false;
     }
+    Unjoin();
     SetPhase("decoding containers: rejoining those read in place");
     Rejoin();
     Sweep();

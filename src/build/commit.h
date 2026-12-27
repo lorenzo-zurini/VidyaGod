@@ -44,6 +44,7 @@ struct CommitResult
     uint64_t Refused = 0, Undecoded = 0;                // containers kept whole: a plugin refused it / no plugin reads it
     uint64_t SideMissing = 0;                           // containers kept whole: a side input no file of the build is (counted in Refused)
     uint64_t Probed = 0;                                // side providers the package made already, opened again for their members
+    uint64_t JoinedSets = 0;                            // sets of volumes joined into one entry and decoded as one (an installer's slices, a RAR's volumes)
     std::vector<std::string> RefusedExamples, UndecodedExamples;
     uint64_t MediaWhole = 0;                            // files a plugin reads that hold one picture, sound, film or font and no other file: left whole
     std::vector<std::string> MediaExamples;

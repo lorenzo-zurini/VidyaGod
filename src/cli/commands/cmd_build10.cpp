@@ -402,7 +402,7 @@ VG_COMMANDS
           "Build::Resolve", "Build::Plan::Add", "Build::Plan::SetPieces", "Build::StoreNew", "Build::MakeNode", "Build::WriteRecord",
           "Build::KnownByRecipe", "Build::Forget", "Build::Arena::Take", "Build::Arena::Open", "Build::Arena::Writer::Write", "Build::Arena::Writer::Finish",
           "Build::Arena::Where", "Build::Arena::Used", "Build::Arena::Keep", "Build::PlainScratch", "Build::WriteLayout", "Build::ReadLayout", "Build::BaseOf::Spans",
-          "Build::Source::WriteInto", "Build::BootId", "Build::AnchorId", "Build::Arena::Release", "Build::Arena::KeepOnly", "Build::Arena::OnDisk", "Build::CloseAgain", "Build::OpenFlat", "Build::CutRings", "Build::Media", "Build::MediaBytes", "Build::MediaName", "Build::MediaEnc", "Build::DiscEnc", "Build::ProveDecoded", "Build::SetPhase", "Build::PhaseNow", "Build::PhaseOwner::PhaseOwner", "Build::PhaseOwner::~PhaseOwner", "Build::Gather::Append", "Build::Gather::Finish", "Build::Gather::Size",
+          "Build::Source::WriteInto", "Build::BootId", "Build::AnchorId", "Build::Arena::Release", "Build::Arena::KeepOnly", "Build::Arena::OnDisk", "Build::CloseAgain", "Build::OpenFlat", "Build::CutRings", "Build::Media", "Build::MediaBytes", "Build::MediaName", "Build::MediaEnc", "Build::DiscEnc", "Build::ProveDecoded", "Build::JoinSets", "Build::Recognises", "Build::SetPhase", "Build::PhaseNow", "Build::PhaseOwner::PhaseOwner", "Build::PhaseOwner::~PhaseOwner", "Build::Gather::Append", "Build::Gather::Finish", "Build::Gather::Size",
           "Build::Anchor::Node", "Build::Anchor::Under", "Build::Anchor::Find", "Build::Anchor::FindCid", "Build::Anchor::Lower", "Build::Anchor::Laid", "Build::Anchor::LaidBefore", "Build::AnchorWriter::Add", "Build::AnchorWriter::Finish", "Build::StoreAnchor",
           "Build::WriteDelta", "delta3::RecordHead", "delta3::AppendEntry",
           "Build::Commit", "Build::FolderSource::List", "Build::FolderSource::Bytes", "Build::FolderSource::Name", "Build::MapFile",
@@ -1294,7 +1294,7 @@ VG_COMMANDS
                 Rows.push_back({ {"node", X.Stem}, {"seconds", S}, {"files", R.Files}, {"bytes", R.Bytes}, {"known_by_recipe", R.KnownByRecipe},
                                  {"new_files", R.NewFiles}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"scratch_bytes", R.ScratchBytes}, {"scratch_peak", R.ScratchPeak}, {"decoded", R.Decoded},
                                  {"opened", R.Opened}, {"rejoined", R.Rejoined}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing},
-                                 {"undecoded", R.Undecoded}, {"media_whole", R.MediaWhole}, {"proven_decodes", R.ProvenDecodes}, {"prepared_ahead", Ahead},
+                                 {"undecoded", R.Undecoded}, {"media_whole", R.MediaWhole}, {"proven_decodes", R.ProvenDecodes}, {"joined_sets", R.JoinedSets}, {"prepared_ahead", Ahead},
                                  {"phases", { {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"node", R.NodeS}, {"translate", R.TranslateS}, {"write", R.WriteS} }} });
                 // (proven behind, on the proofs' thread: every file of the version, its map's whole state; then its line
                 // of progress on stderr, with the memory the process holds: a repack must stay small)

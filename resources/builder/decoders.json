@@ -1,5 +1,5 @@
 {
- "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. 12-23: every encoding of VidyaGodFS archives-1221 at d23569c (298 encodings, 386 plugin versions), with the round's converter rows and preflight rules (archives_1221/COVERAGE.md sections 5 and 6, ROUND2.md, the group reports); what this shape cannot say is in archives_1221/decoders_NOTES.md. Fields the builder does not read yet: side_rules[*].by_name (NOTES 1). 12-27 (USER: pictures whole, only archives get decoded): media_magic_hex, media_ext and media_encs say what a picture, a sound, a film or a font is; a container whose only file is one of those, through any layers, stays whole (containers.cpp, Media). A media_magic_hex entry is hex from byte 0, '..' for any byte. ZLIBWRAP no longer takes pictures, Flash or music by name.",
+ "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. 12-23: every encoding of VidyaGodFS archives-1221 at d23569c (298 encodings, 386 plugin versions), with the round's converter rows and preflight rules (archives_1221/COVERAGE.md sections 5 and 6, ROUND2.md, the group reports); what this shape cannot say is in archives_1221/decoders_NOTES.md. Fields the builder does not read yet: side_rules[*].by_name (NOTES 1). 12-27 (USER: pictures whole, only archives get decoded): media_magic_hex, media_ext and media_encs say what a picture, a sound, a film or a font is; a container whose only file is one of those, through any layers, stays whole (containers.cpp, Media). A media_magic_hex entry is hex from byte 0, '..' for any byte. ZLIBWRAP no longer takes pictures, Flash or music by name. 12-27: join_rules (archives_1221/JOIN_DESIGN_1227.md): per encoding, how a first volume's NAME gives the names of the next ones ({n} the volume number, {n:2} padded to 2 digits, {n:w2} padded to the width of group 2; each template runs n from start to end, then the next); the builder joins the volumes that exist, in order, into one entry <first volume>#JOIN that the plugin reads (containers.cpp, Joins).",
  "decode_min": 4096,
  "decode_depth": 8,
  "decoders": [
@@ -2530,6 +2530,61 @@
     ]
    ]
   }
+ },
+ "join_rules": {
+  "INNO": [
+   {
+    "pattern": "^(.*)-1\\.bin$",
+    "next": [
+     "\\g<1>-{n}.bin"
+    ],
+    "start": 2
+   }
+  ],
+  "RAR": [
+   {
+    "pattern": "^(.*)\\.part(0*1)\\.rar$",
+    "next": [
+     "\\g<1>.part{n:w2}.rar"
+    ],
+    "start": 2
+   },
+   {
+    "pattern": "^(.*)\\.rar$",
+    "next": [
+     "\\g<1>.r{n:2}",
+     "\\g<1>.s{n:2}",
+     "\\g<1>.t{n:2}"
+    ],
+    "start": 0,
+    "end": 99
+   },
+   {
+    "pattern": "^(.*)-1\\.bin$",
+    "next": [
+     "\\g<1>-{n}.bin"
+    ],
+    "start": 2
+   }
+  ],
+  "ZIP": [
+   {
+    "pattern": "^(.*)\\.zip\\.001$",
+    "next": [
+     "\\g<1>.zip.{n:3}"
+    ],
+    "start": 2
+   }
+  ],
+  "SEVENZIP": [
+   {
+    "pattern": "^(.*)\\.7z\\.001$",
+    "next": [
+     "\\g<1>.7z.{n:3}"
+    ],
+    "start": 2
+   }
+  ]
  },
  "side_providers": [
   "(^|/)ZsDic\\.pack\\.zs$"

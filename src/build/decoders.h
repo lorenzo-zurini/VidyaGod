@@ -109,6 +109,14 @@ bool MediaEnc(const std::string &Enc);
 // Whether an encoding is a disc image's (decoders.json image_encs): a disc is absorbed whatever it holds.
 bool DiscEnc(const std::string &Enc);
 
+// A set of volumes a first volume may begin (decoders.json join_rules): the encoding that reads the volumes back to back,
+// and the names the next volumes would have, in order (the builder takes those that exist, up to the first that does
+// not). Name: the first volume's file name, without its folder. For each encoding, its first row whose pattern matches.
+struct JoinSet { std::string Enc; std::vector<std::string> Next; };
+std::vector<JoinSet> JoinSets(const std::string &Name, size_t Most = 1024);
+// Whether a version of the encoding's plugin takes these bytes for its own.
+bool Recognises(const std::string &Enc, const unsigned char *B, uint64_t Size);
+
 // The rules' thresholds.
 uint64_t DecodeMin();
 unsigned DecodeDepth();

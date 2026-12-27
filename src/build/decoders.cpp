@@ -34,6 +34,8 @@ struct Rules
     std::vector<Pattern> MediaMagic;
     std::vector<std::string> MediaExt;
     std::set<std::string> MediaEncs;
+    struct JoinRow { std::regex Pattern; std::vector<std::string> Next; uint64_t Start = 2, End = UINT64_MAX; };
+    std::vector<std::pair<std::string, std::vector<JoinRow>>> Joins;   // (encoding, its rows in order), in the file's order
     struct SideRule { std::regex Pattern; std::vector<std::vector<std::string>> Slots; bool ByName = false; };   // (ByName: the plugin cannot tell its file by its bytes; the name picks it)
     std::map<std::string, SideRule> Sides;                   // encoding -> where its side inputs are
     std::vector<std::regex> SideProviders;
@@ -72,6 +74,19 @@ struct Rules
                                 It.value().contains("by_name") && It.value()["by_name"].is_boolean() && It.value()["by_name"].get<bool>() };
         for (const auto &X : J["side_providers"]) SideProviders.emplace_back(X.get<std::string>(), std::regex::icase);
         for (const auto &X : J["side_absent_none"]) SideAbsentNone.insert(X.get<std::string>());
+        if (J.contains("join_rules"))
+            for (auto It = J["join_rules"].begin(); It != J["join_rules"].end(); ++It)
+            {
+                std::vector<JoinRow> Rows;
+                for (const auto &X : It.value())
+                {
+                    JoinRow Rw{ std::regex(X["pattern"].get<std::string>(), std::regex::icase), X["next"].get<std::vector<std::string>>() };
+                    if (X.contains("start")) Rw.Start = X["start"].get<uint64_t>();
+                    if (X.contains("end")) Rw.End = X["end"].get<uint64_t>();
+                    Rows.push_back(std::move(Rw));
+                }
+                Joins.emplace_back(It.key(), std::move(Rows));
+            }
     }
 };
 const Rules &R() { static const Rules X; return X; }
@@ -236,6 +251,63 @@ bool MediaName(const std::string &Path)
 bool Media(const unsigned char *H, size_t N, const std::string &Path) { return MediaBytes(H, N) || MediaName(Path); }
 
 bool MediaEnc(const std::string &Enc) { return R().MediaEncs.count(Enc) != 0; }
+
+std::vector<JoinSet> JoinSets(const std::string &Name, size_t Most)
+{
+    std::vector<JoinSet> Out;
+    for (const auto &[Enc, Rows] : R().Joins)
+        for (const auto &Rw : Rows)
+        {
+            std::smatch M;
+            if (!std::regex_match(Name, M, Rw.Pattern)) continue;
+            JoinSet Js;
+            Js.Enc = Enc;
+            for (const std::string &T : Rw.Next)
+            {   // (each template runs the volume number from start to end, then hands over to the next one)
+                for (uint64_t N = Rw.Start; N <= Rw.End && Js.Next.size() < Most; ++N)
+                {
+                    std::string S;
+                    for (size_t I = 0; I < T.size();)
+                    {
+                        if (T.compare(I, 3, "\\g<") == 0)
+                        {   // \g<k>: capture group k of the first volume's name
+                            const size_t E = T.find('>', I);
+                            if (E == std::string::npos) { S += T[I++]; continue; }
+                            const unsigned G = static_cast<unsigned>(std::stoul(T.substr(I + 3, E - I - 3)));
+                            if (G < M.size()) S += M[G].str();
+                            I = E + 1;
+                        }
+                        else if (T.compare(I, 2, "{n") == 0 && T.find('}', I) != std::string::npos)
+                        {   // {n}, {n:2} (padded to 2 digits), {n:w2} (padded to the width of group 2)
+                            const size_t E = T.find('}', I);
+                            const std::string Spec = T.substr(I + 2, E - I - 2);
+                            size_t Width = 0;
+                            if (Spec.size() > 2 && Spec[0] == ':' && Spec[1] == 'w') { const unsigned G = static_cast<unsigned>(std::stoul(Spec.substr(2))); Width = G < M.size() ? static_cast<size_t>(M[G].length()) : 0; }
+                            else if (Spec.size() > 1 && Spec[0] == ':') Width = std::stoul(Spec.substr(1));
+                            std::string Num = std::to_string(N);
+                            if (Num.size() < Width) Num.insert(0, Width - Num.size(), '0');
+                            S += Num;
+                            I = E + 1;
+                        }
+                        else S += T[I++];
+                    }
+                    Js.Next.push_back(std::move(S));
+                    if (Rw.End == UINT64_MAX && Js.Next.size() >= Most) break;
+                }
+            }
+            Out.push_back(std::move(Js));
+            break;                                           // (this encoding's first row that matches)
+        }
+    return Out;
+}
+
+bool Recognises(const std::string &Enc, const unsigned char *B, uint64_t Size)
+{
+    BytesSource Bs(B, Size);
+    vg_reader Rd{ &Bs, Size, &ReadFrom };
+    for (const vg_plugin *const *P = vg_plugins; *P; ++P) if (Enc == (*P)->name && (*P)->recognise(&Rd) == 1) return true;
+    return false;
+}
 bool DiscEnc(const std::string &Enc) { return R().ImageEncs.count(Enc) != 0; }
 
 namespace {

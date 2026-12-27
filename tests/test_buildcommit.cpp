@@ -2998,3 +2998,126 @@ TEST(a_decode_is_proven_against_the_containers_cid_and_refused_against_another)
     }
     fs::remove_all(R);
 }
+
+// ---- volume sets (27 December): an archive split over several files is joined and decoded as one.
+
+// Teeth: Baldur's Gate II's installer in two slices, refused because the builder handed the plugin one file ("INNO:
+// data entry 144 names slices 0..1 of 1"). Here a zip cut into three volumes: joined in order into one entry that the
+// zip plugin reads, each volume a range of it, the archive's files members. And a set whose join no plugin reads (its
+// second volume is not the archive's): each volume stays the file it is.
+TEST(an_archive_in_volumes_is_joined_and_decoded_as_one)
+{
+    const std::string R = Root("joinset");
+    fs::create_directories(R + "/src/dl");
+    std::map<std::string, std::string> Files;
+    for (int F = 0; F < 3; ++F)
+    {
+        std::string T;
+        for (int I = 0; I < 4000; ++I) T += "chapter " + std::to_string(F) + ", line " + std::to_string((I * 104729 + F) % 100003) + " of the manual\n";
+        Files["doc/part" + std::to_string(F) + ".txt"] = T;
+    }
+    // (the archive's second file is itself a zip, stored, and the set is cut exactly around it: the second volume, alone,
+    // is a whole zip. It is the set's all the same, and is not looked into on its own)
+    MakeZip(R + "/inner.zip", { { "inside.txt", Files["doc/part1.txt"] } });
+    const std::string Inner = Read(R + "/inner.zip");
+    MakeMixedZip(R + "/whole.zip", { { "doc/part0.txt", Files["doc/part0.txt"], false }, { "doc/inner.zip", Inner, true }, { "doc/part2.txt", Files["doc/part2.txt"], false } });
+    const std::string Zip = Read(R + "/whole.zip");
+    const size_t A = Zip.find(Inner), B = A + Inner.size();
+    CHECK(A != std::string::npos && Inner.size() > 4096);
+    Put(R + "/src/dl/game.zip.001", Zip.substr(0, A));
+    Put(R + "/src/dl/game.zip.002", Zip.substr(A, B - A));
+    Put(R + "/src/dl/game.zip.003", Zip.substr(B));
+    // (a set that joins into something the plugin then refuses)
+    {
+        std::map<std::string, std::string> Other;
+        std::string T;
+        for (int I = 0; I < 4000; ++I) T += "another archive, line " + std::to_string((I * 7919 + 5) % 100003) + "\n";
+        Other["notes.txt"] = T;
+        MakeZip(R + "/other.zip", Other);
+        std::string Oz = Read(R + "/other.zip");
+        // (a zip by its end record, whose directory places its one file far outside the archive: joined, taken for a
+        // zip, and then refused when it is listed)
+        const size_t Cd = Oz.rfind(std::string("PK\x01\x02", 4));
+        CHECK(Cd != std::string::npos);
+        if (Cd != std::string::npos) { Oz[Cd + 42] = '\xF0'; Oz[Cd + 43] = '\xFF'; Oz[Cd + 44] = '\xFF'; Oz[Cd + 45] = '\x7F'; }
+        Put(R + "/src/dl/broken.zip.001", Oz.substr(0, Oz.size() / 2));
+        Put(R + "/src/dl/broken.zip.002", Oz.substr(Oz.size() / 2));
+    }
+    {   // (a set whose join is an archive too small to be looked into: joined, never decoded, and taken apart again)
+        MakeMixedZip(R + "/tiny.zip", { { "t.txt", std::string("a small file, stored"), true } });
+        const std::string Tz = Read(R + "/tiny.zip");
+        Put(R + "/src/dl/tiny.zip.001", Tz.substr(0, Tz.size() / 2));
+        Put(R + "/src/dl/tiny.zip.002", Tz.substr(Tz.size() / 2));
+    }
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "JoinSet", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\njoined %llu refused %llu decoded %llu members %llu\n", Tree.c_str(), (unsigned long long)Res.JoinedSets, (unsigned long long)Res.Refused, (unsigned long long)Res.Decoded, (unsigned long long)Res.Members);
+    CHECK(Err.empty());
+    CHECK(Res.JoinedSets == 1);
+    // (each volume a range of the joined entry, in order)
+    const std::string Jn = "./dl/game.zip.001#JOIN\t";
+    CHECK(Tree.find("\ndl/game.zip.001\t=\t" + Jn + "0.." + std::to_string(A) + "\n") != std::string::npos);
+    CHECK(Tree.find("\ndl/game.zip.002\t=\t" + Jn + std::to_string(A) + ".." + std::to_string(B) + "\n") != std::string::npos);
+    CHECK(Tree.find("\ndl/game.zip.003\t=\t" + Jn + std::to_string(B) + ".." + std::to_string(Zip.size()) + "\n") != std::string::npos);
+    // (the joined entry is the whole archive, read by the zip plugin: its files are members)
+    CHECK(Tree.find("\ndl/game.zip.001#JOIN\t" + std::to_string(Zip.size()) + "\t" + Build::HashBytes(reinterpret_cast<const unsigned char *>(Zip.data()), Zip.size(), 1).Cid + "\t=\tZIP/") != std::string::npos);
+    CHECK(Tree.find("dl/game.zip.001#JOIN#ZIP:doc/part2.txt\t") != std::string::npos);
+    CHECK(Tree.find("dl/game.zip.001#JOIN#ZIP:doc/inner.zip#ZIP:inside.txt\t") != std::string::npos);
+    CHECK(Tree.find("\ndl/tiny.zip.001\t=\tnew\t") != std::string::npos && Tree.find("tiny.zip.001#") == std::string::npos && Tree.find("\ndl/tiny.zip.002\t=\tnew\t") != std::string::npos);
+    // (no volume was looked into on its own)
+    CHECK(Tree.find("game.zip.002#") == std::string::npos && Tree.find("game.zip.003#") == std::string::npos && Tree.find("game.zip.001#ZIP") == std::string::npos);
+    // (the set that does not join into an archive: files as they are, nothing of a join left)
+    CHECK(Tree.find("\ndl/broken.zip.001\t=\tnew\t") != std::string::npos && Tree.find("broken.zip.001#") == std::string::npos);
+    CHECK(Tree.find("\ndl/broken.zip.002\t=\tnew\t") != std::string::npos);
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "counts: refused %llu decoded %llu members %llu\n", (unsigned long long)Res.Refused, (unsigned long long)Res.Decoded, (unsigned long long)Res.Members);
+    CHECK(Res.Refused == 0 && Res.Decoded == 2 && Res.Members == 4);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: the next version of a set whose FIRST volume did not change while a later one did. The set is joined anew (a
+// later volume read alone is no archive, and for an installer's slice it would be refused); the first volume, which the
+// base holds, costs nothing again.
+TEST(a_set_whose_later_volume_changed_is_joined_again_over_the_last_version)
+{
+    const std::string R = Root("joinset2");
+    fs::create_directories(R);
+    auto Text = [](int Seed, int Lines) { std::string T; for (int I = 0; I < Lines; ++I) T += "volume text " + std::to_string((I * 104729 + Seed) % 100003) + " line\n"; return T; };
+    const std::string First = Text(1, 6000);
+    auto Store = Build::Table::Open(R + "/store");
+    std::string Prev, FirstVolume;
+    for (int V = 0; V < 2; ++V)
+    {
+        fs::remove_all(R + "/v");
+        fs::create_directories(R + "/v/dl");
+        MakeMixedZip(R + "/z.zip", { { "a/first.txt", First, false }, { "a/second.txt", Text(10 + V, 4000), false }, { "a/third.txt", Text(20 + V, 4000), false } });
+        const std::string Zip = Read(R + "/z.zip");
+        const size_t A = 8192, B = Zip.size() * 3 / 4;          // (the first cut lies inside the first file's stream, the same in both versions)
+        // (the first volume is the first version's, byte for byte: a zip's headers carry the time it was made, and the
+        // two zips may be made on either side of a second)
+        if (!V) FirstVolume = Zip.substr(0, A);
+        Put(R + "/v/dl/game.zip.001", FirstVolume);
+        Put(R + "/v/dl/game.zip.002", Zip.substr(A, B - A));
+        Put(R + "/v/dl/game.zip.003", Zip.substr(B));
+        Build::CommitOptions O; O.Parent = Prev; O.CacheDir = R + "/cache"; O.FlatCache = R + "/flat";
+        Build::CommitResult Res;
+        std::string Err;
+        CHECK(Build::CommitFolder(R + "/v", R + "/pkg", "Build " + std::to_string(V), Store.get(), &Res, &Err, O));
+        CHECK(Err.empty() && Res.Refused == 0 && Res.JoinedSets == 1);
+        const auto Ms = Members(Read(Res.Unit));
+        const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+        if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+        CHECK(Tree.find("\ndl/game.zip.002\t=\t./dl/game.zip.001#JOIN\t") != std::string::npos);
+        CHECK(Tree.find("dl/game.zip.001#JOIN#ZIP:a/second.txt\t") != std::string::npos);
+        if (V) CHECK(Tree.find("\ndl/game.zip.001\t=") == std::string::npos);      // (the base's, at its address: no entry)
+        if (V) CHECK(Tree.find("\ndl/game.zip.001#JOIN#ZIP:a/first.txt\t") == std::string::npos);   // (and its first file is the base's too: no entry of its own)
+        CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2-" + std::to_string(V)));
+        Prev = Res.Node;
+    }
+    fs::remove_all(R);
+}
