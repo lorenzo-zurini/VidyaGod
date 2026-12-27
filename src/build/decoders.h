@@ -5,6 +5,7 @@
 
 #include "pluginsource.h"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -91,7 +92,8 @@ bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, con
                   Decoded *Out, std::string *Error);
 // The proof alone, of a container decoded without one (DecodeProven with an empty Cid): its plugin's encoder makes the
 // container again from D's content and record, and the bytes must hash to Cid. D's buffers are left to the caller.
-bool ProveDecoded(const Candidate &C, const Decoded &D, uint64_t Size, const std::string &Cid, std::string *Error);
+bool ProveDecoded(const Candidate &C, const Decoded &D, uint64_t Size, const std::string &Cid, std::string *Error,
+                  std::atomic<uint64_t> *Made = nullptr);   // (Made: counted there, by the proof itself, when it holds)
 
 // Whether a file is a picture, a sound, a film or a font: by its first bytes (H, N of them; decoders.json
 // media_magic_hex) or by its name (media_ext). Such a file is itself whatever wraps it: a container that holds one of

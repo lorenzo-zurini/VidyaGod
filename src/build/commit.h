@@ -34,6 +34,7 @@ struct CommitResult
     uint64_t Patched = 0;          // new files stored as a zpatch over their parent's version
     uint64_t SidesElsewhere = 0;   // side inputs taken from another version of the package (stored here, unlisted)
     uint64_t ReusedDecodes = 0;    // containers not decoded again: the source held them decoded by the same plugin version
+    uint64_t ProvenDecodes = 0;    // containers decoded here and made again by their plugin's encoder, their bytes held to their CID (every decode kept that was not reused)
     size_t Rejoined = 0;          // containers read in place made of their members instead: one of them was decoded
     uint64_t KnownByRecipe = 0;    // files not read at all: the store knew their source recipe's CID
     uint64_t ScratchPeak = 0;      // the most of the builder's disk its arena held at once

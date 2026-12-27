@@ -1294,7 +1294,7 @@ VG_COMMANDS
                 Rows.push_back({ {"node", X.Stem}, {"seconds", S}, {"files", R.Files}, {"bytes", R.Bytes}, {"known_by_recipe", R.KnownByRecipe},
                                  {"new_files", R.NewFiles}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"scratch_bytes", R.ScratchBytes}, {"scratch_peak", R.ScratchPeak}, {"decoded", R.Decoded},
                                  {"opened", R.Opened}, {"rejoined", R.Rejoined}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing},
-                                 {"undecoded", R.Undecoded}, {"media_whole", R.MediaWhole}, {"prepared_ahead", Ahead},
+                                 {"undecoded", R.Undecoded}, {"media_whole", R.MediaWhole}, {"proven_decodes", R.ProvenDecodes}, {"prepared_ahead", Ahead},
                                  {"phases", { {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"node", R.NodeS}, {"translate", R.TranslateS}, {"write", R.WriteS} }} });
                 // (proven behind, on the proofs' thread: every file of the version, its map's whole state; then its line
                 // of progress on stderr, with the memory the process holds: a repack must stay small)

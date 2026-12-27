@@ -424,7 +424,7 @@ bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, con
     return true;
 }
 
-bool ProveDecoded(const Candidate &C, const Decoded &D, uint64_t Size, const std::string &Cid, std::string *Error)
+bool ProveDecoded(const Candidate &C, const Decoded &D, uint64_t Size, const std::string &Cid, std::string *Error, std::atomic<uint64_t> *Made)
 {
     if (!D.Content || !D.Record) { if (Error) *Error = C.Enc + ": nothing decoded to prove"; return false; }
     const auto Sides = SideSources(C.Sides);
@@ -443,6 +443,7 @@ bool ProveDecoded(const Candidate &C, const Decoded &D, uint64_t Size, const std
     }
     const Hashed Got = H.Finish();
     if (Got.Cid != Cid) { if (Error) *Error = C.Enc + ": the rebuild made other bytes (" + Got.Cid + ")"; return false; }
+    if (Made) Made->fetch_add(1);
     return true;
 }
 

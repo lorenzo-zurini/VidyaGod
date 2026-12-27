@@ -2921,6 +2921,11 @@ TEST(the_one_media_rule_is_followed_up_through_packs_across_copies_and_stops_at_
     CHECK(Tree.find("holder.zip#ZIP:pack.it#SARC:a.bin\t") != std::string::npos);
     // (what stays open: the disc, and the holder with its archive; nothing is counted for what was closed again)
     CHECK(Res.Opened == 1 && Res.Decoded == 2 && Res.Members == 3);
+    // (each decode kept was made again by its plugin's encoder and held to its CID by the builder itself: the holder, its
+    // archive, and the one-picture pack, which was proven as a pack before the picture inside closed it again. The four
+    // pictures' streams, decoded only to be looked at, were not)
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "proven %llu reused %llu\n", (unsigned long long)Res.ProvenDecodes, (unsigned long long)Res.ReusedDecodes);
+    CHECK(Res.ProvenDecodes == 3 && Res.ReusedDecodes == 0);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -2959,6 +2964,37 @@ TEST(a_picture_left_whole_is_whole_in_the_next_version_too)
         CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2-" + std::to_string(V)));
         Rs.push_back(Res);
         Prev = Res.Node;
+    }
+    fs::remove_all(R);
+}
+
+// Teeth: the builder's own proof of a decode, apart from the decode (ProveDecoded). A container decoded without a proof
+// is made again by its plugin's encoder and its bytes held to the CID asked for: the right one passes, any other is
+// refused with what the rebuild made. (The proof used to be the tail of the decode; it now runs after the look inside.)
+TEST(a_decode_is_proven_against_the_containers_cid_and_refused_against_another)
+{
+    const std::string R = Root("prove");
+    fs::create_directories(R);
+    std::string Txt;
+    for (int I = 0; I < 3000; ++I) Txt += "a line of the manual, number " + std::to_string(I * 7919 % 100003) + ", said once\n";
+    const std::string Z = Zstd(Txt);
+    auto U8 = [](const std::string &S) { return reinterpret_cast<const unsigned char *>(S.data()); };
+    const auto D = Build::Detect(U8(Z), Z.size(), "manual.zs");
+    CHECK(D.K == Build::Detection::Container && !D.Ok.empty());
+    if (D.K == Build::Detection::Container && !D.Ok.empty())
+    {
+        Build::Arena Scratch(R);
+        {
+            Build::Decoded Dd;
+            std::string Err;
+            CHECK(Build::DecodeProven(D.Ok.front(), U8(Z), Z.size(), std::string(), Scratch, &Dd, &Err));
+            const std::string Cid = Build::HashBytes(U8(Z), Z.size(), 1).Cid, Other = Build::HashBytes(U8(Txt), Txt.size(), 1).Cid;
+            CHECK(Build::ProveDecoded(D.Ok.front(), Dd, Z.size(), Cid, &Err));
+            Err.clear();
+            CHECK(!Build::ProveDecoded(D.Ok.front(), Dd, Z.size(), Other, &Err));
+            CHECK(Err.find("the rebuild made other bytes") != std::string::npos);
+            CHECK(!Build::ProveDecoded(D.Ok.front(), Dd, Z.size() + 1, Cid, &Err));
+        }
     }
     fs::remove_all(R);
 }

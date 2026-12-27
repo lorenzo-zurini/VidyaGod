@@ -93,6 +93,7 @@ private:
     std::unordered_map<std::string, uint32_t> FoundAt;       // (WantMu) a side file's address as Find gave it: its part
     std::unordered_map<uint32_t, size_t> OpenOf;             // a container read in place: its entry of P.Opens
     std::atomic<uint64_t> Reused{ 0 };
+    std::atomic<uint64_t> Proved{ 0 };                       // decodes the builder proved itself (ProveDecoded)
     struct Wait { uint32_t I; size_t Stamp; };
     std::vector<Wait> Waiting;
     // ---- bytes given back while the version is decoded (26 December; see LetGo)
@@ -498,7 +499,7 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
             Oc.K = Verdict::Media;
             return Oc;
         }
-        if (!Known && !ProveDecoded(C, Dd, It.Size, It.Cid, &DErr))
+        if (!Known && !ProveDecoded(C, Dd, It.Size, It.Cid, &DErr, &Proved))
         {   // (the plugin's encoder does not make the container again: left whole, its decode given back)
             if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + DErr);
             // (a decode that is refused gives its bytes back to the disk at once, not at the wave's end: a container
@@ -986,6 +987,7 @@ bool Decoder::Run()
     // beside its cabinets, is what that plugin reads it as: no gap)
     for (const auto &[Uc, Why] : UndecodedSeen) if (!P.SideUsed.count(Uc)) { ++R.Undecoded; Example(R.UndecodedExamples, Why); }
     R.ReusedDecodes = Reused.load();
+    R.ProvenDecodes = Proved.load();
     return true;
 }
 
