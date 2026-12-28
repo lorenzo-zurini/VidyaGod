@@ -118,12 +118,14 @@ private:
     std::vector<SideFile> Find(const std::string &Q);
     std::shared_ptr<Flat> Join(const unsigned char *From, const std::vector<vg_extent> &Ext);
     Outcome PlanOne(uint32_t K, bool Probe, bool Final);
-    bool OneMedia(const std::string &Enc, size_t Files, const std::vector<FoundMember> &Ms, std::vector<std::shared_ptr<Flat>> &Trash);
+    bool OneMedia(const std::string &Enc, const std::vector<plugins::Member> &Listed, const std::vector<FoundMember> &Ms, std::vector<std::shared_ptr<Flat>> &Trash);
     void MediaAround(uint32_t K, std::string Enc);
     void Joins(const std::vector<uint32_t> &Idx);
     void Unjoin();
     std::unordered_map<uint32_t, std::string> JoinFirst;     // a joined set's part: its first volume's address (what it is detected, and its side rules matched, by)
     std::unordered_map<uint32_t, std::vector<uint32_t>> JoinVols;   // a joined set's part: its volumes, in order
+    std::unordered_map<uint32_t, uint32_t> SetOf;            // a volume: the joined set's part it is a range of
+    std::unordered_set<uint32_t> WasRange;                   // the volumes that were ranges of a container read in place when their set was joined
     std::unordered_set<uint32_t> Claimed;                    // the volumes of joined sets: never looked at on their own (by part, not by CID: a member with a volume's bytes is still looked into)
     std::unordered_map<std::string, std::string> MediaKeys;   // a container left whole as media, by CID: the encoding that read it (its copies follow)
     bool MediaInside(const std::shared_ptr<Flat> &B, const std::string &Addr, const std::string &Cid, unsigned Depth, std::vector<std::shared_ptr<Flat>> &Trash);
@@ -337,11 +339,24 @@ std::shared_ptr<Flat> Decoder::Join(const unsigned char *From, const std::vector
 // A disc image is absorbed whatever it holds. Two files or more make an archive, of pictures or not.
 // Not undone: a layer already DECODED around one that turns out to be media (a gzip of a zstd of a picture): the outer
 // stays decoded, the inner whole.
-bool Decoder::OneMedia(const std::string &Enc, size_t Files, const std::vector<FoundMember> &Ms, std::vector<std::shared_ptr<Flat>> &Trash)
+// The one payload of a stream. A stream is one file under compression, encryption or a head, with no name of its own
+// (decoders.json stream_encs: zstd, gzip, Yaz0, a head around a zstd frame). An archive names its files, and is an
+// archive with one file as with many (USER 12-28: "an archive with just one file is still an archive", then "only real
+// archives": a pack holding a single .png is opened, a compressed stream around one texture stays whole). Null: no
+// stream, or one that lists no file or several.
+static const plugins::Member *StreamPayload(const std::string &Enc, const std::vector<plugins::Member> &Listed)
 {
-    // (Files: the files its plugin lists, whatever became of them here: a pack of one picture and an empty file, or one
-    // whose second member the disk refused, is no pack of one)
-    if (DiscEnc(Enc) || Files != 1 || Ms.size() != 1 || !Ms[0].P.Bytes) return false;
+    if (!StreamEnc(Enc)) return nullptr;
+    const plugins::Member *One = nullptr;
+    for (const plugins::Member &M : Listed) if (M.kind == VG_FILE) { if (One) return nullptr; One = &M; }
+    return One;
+}
+
+bool Decoder::OneMedia(const std::string &Enc, const std::vector<plugins::Member> &Listed, const std::vector<FoundMember> &Ms, std::vector<std::shared_ptr<Flat>> &Trash)
+{
+    // (Listed: the files its plugin lists, whatever became of them here: a stream whose payload the disk refused is
+    // not looked at)
+    if (DiscEnc(Enc) || !StreamPayload(Enc, Listed) || Ms.size() != 1 || !Ms[0].P.Bytes) return false;
     return MediaInside(Ms[0].P.Bytes, Ms[0].P.Addr, Ms[0].P.Cid, 1, Trash);
 }
 
@@ -360,8 +375,7 @@ bool Decoder::MediaInside(const std::shared_ptr<Flat> &B, const std::string &Add
     const Candidate &C = D.Ok.front();
     if (MediaEnc(C.Enc)) return true;
     if (DiscEnc(C.Enc)) return false;
-    const plugins::Member *One = nullptr;
-    for (const plugins::Member &M : C.Members) if (M.kind == VG_FILE) { if (One) return false; One = &M; }
+    const plugins::Member *One = StreamPayload(C.Enc, C.Members);   // (an archive inside, of one file or of many: no picture)
     if (!One || One->where != VG_IN_CONTAINER || One->extents.empty()) return false;   // (in a content not made yet: its own turn decides)
     for (const vg_extent &X : One->extents) if (X.at > B->N || X.n > B->N - X.at) return false;
     const std::shared_ptr<Flat> Mb = Join(B->P, One->extents);
@@ -431,9 +445,7 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
                 Hash(Mi);
                 Ms.push_back(std::move(Mi));
             }
-            size_t Files = 0;
-            for (const plugins::Member &M : C.Members) Files += M.kind == VG_FILE;
-            if (!Probe && OneMedia(C.Enc, Files, Ms, Oc.Trash))
+            if (!Probe && OneMedia(C.Enc, C.Members, Ms, Oc.Trash))
             {
                 for (const FoundMember &Mi : Ms) Oc.Trash.push_back(Mi.P.Bytes);   // (a member of several ranges was joined into the arena)
                 Oc.K = Verdict::Media;
@@ -497,9 +509,7 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
             Ms.push_back(std::move(Mi));
         }
         if (Bad) { if (!Probe) Oc.Refusals.push_back(It.Addr + ": " + (NoRoom ? std::string("no room on the builder's disk for its members") : C.Enc + " lists a member outside its content")); if (Dd.Content) Scratch.Release(Dd.Content->P, Dd.Content->N); if (Dd.Record) Scratch.Release(Dd.Record->P, Dd.Record->N); continue; }
-        size_t Files = 0;
-        for (const plugins::Member &M : Dd.Members) Files += M.kind == VG_FILE;
-        if (!Probe && OneMedia(C.Enc, Files, Ms, Oc.Trash))
+        if (!Probe && OneMedia(C.Enc, Dd.Members, Ms, Oc.Trash))
         {   // (one picture or sound and nothing else: whole. What the decode wrote is given back)
             Oc.Trash.push_back(Dd.Content); Oc.Trash.push_back(Dd.Record);
             for (const FoundMember &Mi : Ms) Oc.Trash.push_back(Mi.P.Bytes);
@@ -607,8 +617,8 @@ Outcome Decoder::PlanOne(uint32_t K, bool Probe, bool Final)
 }
 
 // A part found to be one picture, sound, film or font in a costume (Verdict::Media), or a copy of one: it stays a file.
-// A container read in place for this one file alone is the same file in one more costume: closed again, its member no
-// entry, and so on upward. (World of Goo 2's .image: the head's plugin lists the zstd frame, the frame holds the
+// A STREAM read in place around it (decoders.json stream_encs) is the same file in one more costume: closed
+// again, its member no entry, and so on upward; an archive that holds it, alone or not, stays open. (World of Goo 2's .image: the head's plugin lists the zstd frame, the frame holds the
 // texture.) A disc image is never closed again, nor a container some other container reads a side input from.
 void Decoder::MediaAround(uint32_t K, std::string Enc)
 {
@@ -623,6 +633,7 @@ void Decoder::MediaAround(uint32_t K, std::string Enc)
         const std::string UpOf = P.Parts[U].Addr + "#" + Op->Enc;
         const auto Mf = P.MembersOf.find(UpOf);
         if (Mf == P.MembersOf.end() || Mf->second.size() != 1 || Mf->second[0] != Top) break;
+        if (!StreamEnc(Op->Enc)) break;                      // (an archive's one file: the archive stays open)
         P.Parts[Top].Dropped = true;
         P.ByLower.erase(Lower(P.Parts[Top].Addr));
         P.MembersOf.erase(Mf);
@@ -646,7 +657,10 @@ void Decoder::Joins(const std::vector<uint32_t> &Idx)
     for (uint32_t K : Idx)
     {
         const Part &It = P.Parts[K];
-        if ((It.What != Part::File && It.What != Part::Member) || It.How != Part::Found || It.Probe || It.Dropped || !It.Size) continue;
+        // (a file, a member with bytes of its own, or a member of a container read in place, still the ranges of it that
+        // it was listed as: a disc image holding DATA2.CAB and DATA3.CAB, Grand Theft Auto: San Andreas, 28 December)
+        auto Takes = [](const Part &X) { return X.How == Part::Found || (X.How == Part::Ranges && X.What == Part::Member && X.Rn && X.P0 == X.R0 && X.Pn == X.Rn); };
+        if ((It.What != Part::File && It.What != Part::Member) || !Takes(It) || It.Probe || It.Dropped || !It.Size) continue;
         if (Claimed.count(K) || It.Depth + 1 >= DecodeDepth()) continue;
         const size_t Cut = It.Addr.find_last_of("/:");
         const std::string Dir = Cut == std::string::npos ? std::string() : It.Addr.substr(0, Cut + 1), Name = It.Addr.substr(Dir.size());
@@ -663,7 +677,7 @@ void Decoder::Joins(const std::vector<uint32_t> &Idx)
                 const auto F = P.ByLower.find(Lower(Dir + Nx));
                 if (F == P.ByLower.end()) break;
                 const Part &V = P.Parts[F->second];
-                if (V.Up != It.Up || V.How != Part::Found || V.Probe || V.Dropped || !V.Size || Claimed.count(F->second)) break;
+                if (V.Up != It.Up || V.How != It.How || !Takes(V) || V.Probe || V.Dropped || !V.Size || Claimed.count(F->second)) break;
                 if (std::find(Vols.begin(), Vols.end(), F->second) != Vols.end()) break;
                 Vols.push_back(F->second);
             }
@@ -698,6 +712,8 @@ void Decoder::Joins(const std::vector<uint32_t> &Idx)
             uint64_t At = 0;
             for (uint32_t V : Vols)
             {   // (each volume: a range of the joined set, and no container of its own)
+                if (P.Parts[V].How == Part::Ranges) WasRange.insert(V);
+                SetOf[V] = J;
                 P.Parts[V].How = Part::Ranges;
                 P.SetPieces(V, { { Piece::Own, J, At, At + P.Parts[V].Size } });
                 At += P.Parts[V].Size;
@@ -725,7 +741,13 @@ void Decoder::Unjoin()
         const auto Oi = OpenOf.find(J);
         const bool ReadInPlace = Oi != OpenOf.end() && !P.Opens[Oi->second].Void;
         if (Jp.How == Part::Closed || Jp.How == Part::Joined || ReadInPlace) continue;
-        for (uint32_t V : Vols) { P.Parts[V].How = Part::Found; P.Parts[V].Pn = 0; }
+        for (uint32_t V : Vols)
+        {   // (a member of a container read in place is the ranges of it that it was; any other, a file of its own again)
+            Part &Vp = P.Parts[V];
+            if (WasRange.count(V)) { Vp.How = Part::Ranges; Vp.P0 = Vp.R0; Vp.Pn = Vp.Rn; }
+            else { Vp.How = Part::Found; Vp.Pn = 0; }
+            SetOf.erase(V);
+        }
         P.Parts[J].Dropped = true;
         Gone(P.Parts[J].Bytes);                              // (the joined copy goes back to the builder's disk now)
         P.Parts[J].Bytes.reset();
@@ -1007,6 +1029,7 @@ void Decoder::Rejoin()
             if (Mi.Cid == KCid) { Skip = true; break; }
             if (!Mi.Rn) continue;                                // (no range of it: its bytes stay in between)
             if (Derived.count(Mi.Cid) || BaseDecoded(Mi.Cid)) Any = true;   // (decoded: itself, a part of the same bytes, or in the base)
+            if (SetOf.count(I)) Any = true;                      // (a volume of a joined set: its bytes are the set's from here on, kept once)
             uint64_t Off = 0;
             for (uint32_t J = Mi.R0; J < Mi.R0 + Mi.Rn; ++J)
             {
@@ -1056,7 +1079,8 @@ void Decoder::Rejoin()
             for (size_t G : GapPieces) Ps[G].Of = GapPart;
         }
         // its members named: each has bytes of its own from here on (no longer ranges of what is now made of them)
-        for (uint32_t I : Named) if (P.Parts[I].How == Part::Ranges) { P.Parts[I].How = Part::Found; P.Parts[I].Pn = 0; }
+        // (a volume of a joined set stays the range of its set that the join made it)
+        for (uint32_t I : Named) if (P.Parts[I].How == Part::Ranges && !SetOf.count(I)) { P.Parts[I].How = Part::Found; P.Parts[I].Pn = 0; }
         P.Parts[K].How = Part::Joined;
         P.SetPieces(K, Ps);
         LetGo(K);                                            // (its members' stretches stay: each is a part's bytes)

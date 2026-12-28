@@ -106,6 +106,10 @@ bool MediaName(const std::string &Path);
 // Whether an encoding is, by what it is, one picture or one sound in a costume (decoders.json media_encs: a picture
 // codec, a head around a sound file): its files are recognised and left whole, without being decoded.
 bool MediaEnc(const std::string &Enc);
+// Whether an encoding is a stream (decoders.json stream_encs): one file under compression, encryption or a head, with
+// no name of its own. Only a stream around one picture is that picture in a costume; an archive of one file is an
+// archive (USER 12-28).
+bool StreamEnc(const std::string &Enc);
 // Whether an encoding is a disc image's (decoders.json image_encs): a disc is absorbed whatever it holds.
 bool DiscEnc(const std::string &Enc);
 

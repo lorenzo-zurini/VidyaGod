@@ -34,7 +34,7 @@ struct Rules
     struct Pattern { std::string Bytes, Care; };              // (Care: 1 where the byte counts)
     std::vector<Pattern> MediaMagic;
     std::vector<std::string> MediaExt;
-    std::set<std::string> MediaEncs;
+    std::set<std::string> MediaEncs, StreamEncs;
     struct JoinRow { std::regex Pattern; std::vector<std::string> Next; uint64_t Start = 2, End = UINT64_MAX; };
     std::vector<std::pair<std::string, std::vector<JoinRow>>> Joins;   // (encoding, its rows in order), in the file's order
     struct SideRule { std::regex Pattern; std::vector<std::vector<std::string>> Slots; bool ByName = false; };   // (ByName: the plugin cannot tell its file by its bytes; the name picks it)
@@ -68,6 +68,7 @@ struct Rules
         }
         MediaExt = J["media_ext"].get<std::vector<std::string>>();
         for (const auto &E : J["media_encs"]) MediaEncs.insert(E.get<std::string>());
+        for (const auto &E : J["stream_encs"]) StreamEncs.insert(E.get<std::string>());
         // (Python's re syntax as the migration proved it; these patterns read alike as ECMAScript)
         for (auto It = J["side_rules"].begin(); It != J["side_rules"].end(); ++It)
             Sides[It.key()] = { std::regex(It.value()["pattern"].get<std::string>(), std::regex::icase),
@@ -277,6 +278,7 @@ bool MediaName(const std::string &Path)
 bool Media(const unsigned char *H, size_t N, const std::string &Path) { return MediaBytes(H, N) || MediaName(Path); }
 
 bool MediaEnc(const std::string &Enc) { return R().MediaEncs.count(Enc) != 0; }
+bool StreamEnc(const std::string &Enc) { return R().StreamEncs.count(Enc) != 0; }
 
 std::vector<JoinSet> JoinSets(const std::string &Name, size_t Most)
 {

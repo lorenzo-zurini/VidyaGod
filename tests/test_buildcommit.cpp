@@ -2812,11 +2812,12 @@ TEST(a_file_that_holds_one_picture_under_a_head_and_a_stream_stays_whole)
     fs::remove_all(R);
 }
 
-// Teeth: the other shapes of one picture and nothing else. A compressed texture (a zstd frame of a DDS: media by its
-// first bytes), a pack of one picture (media by its name), a picture codec's file (decoders.json media_encs: X-COM's
-// run-length pictures, whose pixels have no mark and no name). Each stays whole. A pack of two pictures is an archive,
-// and a compressed text is no picture: both are opened.
-TEST(one_picture_in_a_wrapper_or_alone_in_a_pack_is_no_archive)
+// Teeth: the other shapes of one picture. A compressed texture (a zstd frame of a DDS: media by its first bytes) and a
+// picture codec's file (decoders.json media_encs: X-COM's run-length pictures, whose pixels have no mark and no name)
+// stay whole. An archive is an archive with one file as with two (USER 12-28: "an archive with just one file is still
+// an archive", "only real archives"): a pack of one picture is opened, and so is a pack of one sound inside a stream.
+// A compressed text is no picture and is decoded.
+TEST(one_picture_in_a_stream_stays_whole_and_an_archive_of_one_picture_is_opened)
 {
     const std::string R = Root("onemedia2");
     fs::create_directories(R + "/src");
@@ -2845,8 +2846,10 @@ TEST(one_picture_in_a_wrapper_or_alone_in_a_pack_is_no_archive)
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
     if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
     CHECK(Err.empty() && Res.Refused == 0);
-    CHECK(Res.MediaWhole == 4);
-    for (const char *Whole : { "tex.zs", "one.sarc", "pic.spk", "voice.zs" })
+    CHECK(Res.MediaWhole == 2);
+    CHECK(Tree.find("one.sarc#SARC:only.png\t") != std::string::npos);
+    CHECK(Tree.find("voice.zs#ZSTD:data#BIFF:") != std::string::npos);
+    for (const char *Whole : { "tex.zs", "pic.spk" })
     {
         CHECK(Tree.find(std::string("\n") + Whole + "\t=\tnew\t") != std::string::npos);
         CHECK(Tree.find(std::string(Whole) + "#") == std::string::npos);
@@ -2965,8 +2968,8 @@ TEST(a_disc_image_of_one_film_is_still_absorbed)
     fs::remove_all(R);
 }
 
-// Teeth (the review of 27 December): the rule followed all the way. A pack read in place whose one file is a picture
-// in a stream is closed again at every level, not only the first. Two pictures of different heads around the same
+// Teeth (the review of 27 December): the rule followed all the way, and no further (USER 12-28: only streams). An
+// archive read in place whose one file is a picture in a stream stays open, the picture whole inside it. Two pictures of different heads around the same
 // stream are both left whole, though only the first stream is looked into. A disc whose one file is such a picture
 // stays a disc: the picture whole, the disc absorbed. And a name alone does not make a file media: an archive named
 // like a tracker module is opened.
@@ -2997,18 +3000,19 @@ TEST(the_one_media_rule_is_followed_up_through_packs_across_copies_and_stops_at_
     CHECK(Err.empty() && Res.Refused == 0);
     if (getenv("VG_SHOW_TREE")) for (const std::string &E : Res.MediaExamples) fprintf(stderr, "left whole: %s\n", E.c_str());
     CHECK(Res.MediaWhole == 4);
-    for (const char *Whole : { "onepack.zip", "twin_a.image", "twin_b.image" })
+    CHECK(Tree.find("onepack.zip#ZIP:tex.image\t") != std::string::npos && Tree.find("tex.image#") == std::string::npos);
+    for (const char *Whole : { "twin_a.image", "twin_b.image" })
     {
         CHECK(Tree.find(std::string("\n") + Whole + "\t=\tnew\t") != std::string::npos);
         CHECK(Tree.find(std::string(Whole) + "#") == std::string::npos);
     }
     CHECK(Tree.find("disc.iso#ISO9660:PIC.TEX\t") != std::string::npos && Tree.find("PIC.TEX#") == std::string::npos);
     CHECK(Tree.find("holder.zip#ZIP:pack.it#SARC:a.bin\t") != std::string::npos);
-    // (what stays open: the disc, and the holder with its archive; nothing is counted for what was closed again)
-    CHECK(Res.Opened == 1 && Res.Decoded == 2 && Res.Members == 3);
+    // (what stays open: the disc, the holder with its archive, and the archive of one picture; nothing is counted for
+    // the pictures' heads, closed again)
+    CHECK(Res.Opened == 1 && Res.Decoded == 3 && Res.Members == 4);
     // (each decode kept was made again by its plugin's encoder and held to its CID by the builder itself: the holder, its
-    // archive, and the one-picture pack, which was proven as a pack before the picture inside closed it again. The four
-    // pictures' streams, decoded only to be looked at, were not)
+    // archive, and the archive of one picture. The four pictures' streams, decoded only to be looked at, were not)
     if (getenv("VG_SHOW_TREE")) fprintf(stderr, "proven %llu reused %llu\n", (unsigned long long)Res.ProvenDecodes, (unsigned long long)Res.ReusedDecodes);
     CHECK(Res.ProvenDecodes == 3 && Res.ReusedDecodes == 0);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
@@ -3161,6 +3165,59 @@ TEST(an_archive_in_volumes_is_joined_and_decoded_as_one)
     CHECK(Tree.find("\ndl/broken.zip.002\t=\tnew\t") != std::string::npos);
     if (getenv("VG_SHOW_TREE")) fprintf(stderr, "counts: refused %llu decoded %llu members %llu\n", (unsigned long long)Res.Refused, (unsigned long long)Res.Decoded, (unsigned long long)Res.Members);
     CHECK(Res.Refused == 0 && Res.Decoded == 2 && Res.Members == 4);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: a set inside a container READ IN PLACE not joined at all (its volumes are ranges of the container, and the
+// join took only files of their own: Grand Theft Auto: San Andreas' DATA2.CAB and DATA3.CAB inside its disc image,
+// 28 December); the container kept whole beside the decoded set (the set stored twice); a set taken apart leaving its
+// volumes files with no place in their container.
+TEST(a_volume_set_inside_a_container_read_in_place_is_joined_and_the_container_made_of_its_members)
+{
+    const std::string R = Root("joininplace");
+    fs::create_directories(R + "/src");
+    std::string T0, T1;
+    for (int I = 0; I < 4000; ++I) T0 += "chapter one, line " + std::to_string((I * 104729) % 100003) + " of the manual\n";
+    for (int I = 0; I < 4000; ++I) T1 += "chapter two, line " + std::to_string((I * 7919 + 3) % 100003) + " of the manual\n";
+    MakeMixedZip(R + "/whole.zip", { { "doc/part0.txt", T0, false }, { "doc/part1.txt", T1, false } });
+    const std::string Zip = Read(R + "/whole.zip");
+    MakeMixedZip(R + "/tiny.zip", { { "t.txt", std::string("a small file, stored"), true } });
+    const std::string Tz = Read(R + "/tiny.zip");
+    const size_t Cut = Zip.size() / 2;
+    // (a stored zip is read in place: its members are ranges of it)
+    MakeMixedZip(R + "/src/disc.zip", { { "DATA.zip.001", Zip.substr(0, Cut), true }, { "DATA.zip.002", Zip.substr(Cut), true },
+                                        { "tiny.zip.001", Tz.substr(0, Tz.size() / 2), true }, { "tiny.zip.002", Tz.substr(Tz.size() / 2), true },
+                                        { "readme.bin", Noise(9000, 61), true } });
+    const std::string Disc = Read(R + "/src/disc.zip");
+    // (a container whose only set is joined and taken apart again: it stays whole, its volumes the ranges of it they were)
+    MakeMixedZip(R + "/tiny2.zip", { { "u.txt", std::string("another small file"), true } });
+    const std::string Tz2 = Read(R + "/tiny2.zip");
+    MakeMixedZip(R + "/src/other.zip", { { "tiny.zip.001", Tz2.substr(0, Tz2.size() / 2), true }, { "tiny.zip.002", Tz2.substr(Tz2.size() / 2), true }, { "pad.bin", Noise(7000, 62), true } });
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "JoinInPlace", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\nerr %s joined %llu refused %llu rejoined %llu unit %zu\n", Tree.c_str(), Err.c_str(), (unsigned long long)Res.JoinedSets, (unsigned long long)Res.Refused, (unsigned long long)Res.Rejoined, Read(Res.Unit).size());
+    CHECK(Err.empty() && Res.Refused == 0);
+    CHECK(Res.JoinedSets == 1 && Res.Rejoined == 1);
+    // (the set decoded as one; each volume a range of it; the container made of its members and the bytes between)
+    CHECK(Tree.find("disc.zip#ZIP:DATA.zip.001#JOIN#ZIP:doc/part1.txt\t") != std::string::npos);
+    CHECK(Tree.find("=\t./disc.zip#ZIP:DATA.zip.001#JOIN\t0.." + std::to_string(Cut) + "\n") != std::string::npos);
+    CHECK(Tree.find("=\t./disc.zip#ZIP:DATA.zip.001#JOIN\t" + std::to_string(Cut) + ".." + std::to_string(Zip.size()) + "\n") != std::string::npos);
+    CHECK(Tree.find("\ndisc.zip\t=\tnew\t") == std::string::npos);        // (not kept whole beside the decoded set)
+    CHECK(Tree.find("DATA.zip.002#") == std::string::npos && Tree.find("tiny.zip.001#") == std::string::npos);
+    CHECK(Tree.find("\nother.zip\t=\tnew\t") != std::string::npos);
+    CHECK(Tree.find("other.zip#ZIP:tiny.zip.001\t") != std::string::npos && Tree.find("=\t./other.zip\t") != std::string::npos);
+    {   // (each of its volumes one line, a range of the container)
+        const size_t L0 = Tree.find("\nother.zip#ZIP:tiny.zip.001\t"), L1 = L0 == std::string::npos ? L0 : Tree.find('\n', L0 + 1);
+        CHECK(L0 != std::string::npos && Tree.substr(L0, L1 - L0).find("=\t./other.zip\t") != std::string::npos);
+    }
+    // (the unit holds the two chapters once: far under the container's size plus the decoded set's)
+    CHECK(Read(Res.Unit).size() < Disc.size() + 20000);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }

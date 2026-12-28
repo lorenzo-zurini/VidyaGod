@@ -1,5 +1,5 @@
 {
- "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. 12-23: every encoding of VidyaGodFS archives-1221 at d23569c (298 encodings, 386 plugin versions), with the round's converter rows and preflight rules (archives_1221/COVERAGE.md sections 5 and 6, ROUND2.md, the group reports); what this shape cannot say is in archives_1221/decoders_NOTES.md. Fields the builder does not read yet: side_rules[*].by_name (NOTES 1). 12-27 (USER: pictures whole, only archives get decoded): media_magic_hex, media_ext and media_encs say what a picture, a sound, a film or a font is; a container whose only file is one of those, through any layers, stays whole (containers.cpp, Media). A media_magic_hex entry is hex from byte 0, '..' for any byte. ZLIBWRAP no longer takes pictures, Flash or music by name. 12-27: join_rules (archives_1221/JOIN_DESIGN_1227.md): per encoding, how a first volume's NAME gives the names of the next ones ({n} the volume number, {n:2} padded to 2 digits, {n:w2} padded to the width of group 2; each template runs n from start to end, then the next); the builder joins the volumes that exist, in order, into one entry <first volume>#JOIN that the plugin reads (containers.cpp, Joins). 12-28 (USER on EA's .fsh: \"open\", and \"an archive with just one file is still an archive\"): EASHPI opens every .fsh texture set, of one texture or of many; .fsh is no longer plain by name.",
+ "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. 12-23: every encoding of VidyaGodFS archives-1221 at d23569c (298 encodings, 386 plugin versions), with the round's converter rows and preflight rules (archives_1221/COVERAGE.md sections 5 and 6, ROUND2.md, the group reports); what this shape cannot say is in archives_1221/decoders_NOTES.md. Fields the builder does not read yet: side_rules[*].by_name (NOTES 1). 12-27 (USER: pictures whole, only archives get decoded): media_magic_hex, media_ext and media_encs say what a picture, a sound, a film or a font is; a container whose only file is one of those, through any layers, stays whole (containers.cpp, Media). A media_magic_hex entry is hex from byte 0, '..' for any byte. ZLIBWRAP no longer takes pictures, Flash or music by name. 12-27: join_rules (archives_1221/JOIN_DESIGN_1227.md): per encoding, how a first volume's NAME gives the names of the next ones ({n} the volume number, {n:2} padded to 2 digits, {n:w2} padded to the width of group 2; each template runs n from start to end, then the next); the builder joins the volumes that exist, in order, into one entry <first volume>#JOIN that the plugin reads (containers.cpp, Joins). 12-28 (USER on EA's .fsh: \"open\", and \"an archive with just one file is still an archive\"): EASHPI opens every .fsh texture set, of one texture or of many; .fsh is no longer plain by name. 12-28 (USER: \"an archive with just one file is still an archive\", \"only real archives\"): stream_encs lists the encodings that are ONE file under compression, encryption or a head, with no name of its own (the archive session's list of 50, from every plugin's own members); a container of one of them that lists exactly one file is a stream. Only a stream around one picture or sound is that file in a costume and stays whole; an archive is opened with one file as with many. An encoding that is a stream for some files and a pack for others (CPAMASK, JJ2) is in the list: the count of files decides.",
  "decode_min": 4096,
  "decode_depth": 8,
  "decoders": [
@@ -2221,6 +2221,58 @@
   "UESOUND",
   "UFOSPK"
  ],
+ "stream_encs": [
+  "AKLZ",
+  "BIGC",
+  "BNUPATCH",
+  "BOF4LZ",
+  "BZIP2",
+  "CDSECTOR",
+  "CMPAK",
+  "CPAMASK",
+  "CSO",
+  "DCX",
+  "DUNSND",
+  "DUNXBT",
+  "EALZC",
+  "FR3",
+  "GMDATA",
+  "GTAADF",
+  "GZIP",
+  "HALOTEA",
+  "I76GPW",
+  "JADEBIN",
+  "JJ2",
+  "LZ4F",
+  "LZIP",
+  "MK8GHOST",
+  "MTADIFF",
+  "NWNBMU",
+  "OZLB",
+  "PS3RLZ",
+  "QCOW2",
+  "RE2ADT",
+  "REFPACK",
+  "REPAK",
+  "RNC",
+  "ROVIOAES",
+  "RSDOGG",
+  "RZIP",
+  "SZDD",
+  "UESOUND",
+  "UFOSPK",
+  "WBFS",
+  "WOGBIN",
+  "XCOMPRESS",
+  "XZ",
+  "XZWRAP",
+  "YAY0",
+  "YAZ0",
+  "ZLIBWRAP",
+  "ZSTD",
+  "ZSTDDICT",
+  "ZSTWRAP"
+ ],
  "image_encs": [
   "CCD",
   "CDSECTOR",
@@ -2538,6 +2590,22 @@
   }
  },
  "join_rules": {
+  "ISCAB": [
+   {
+    "pattern": "^(.*?)1\\.cab$",
+    "next": [
+     "\\g<1>{n}.cab"
+    ],
+    "start": 2
+   },
+   {
+    "pattern": "^(.*?)2\\.cab$",
+    "next": [
+     "\\g<1>{n}.cab"
+    ],
+    "start": 3
+   }
+  ],
   "INNO": [
    {
     "pattern": "^(.*)-1\\.bin$",
