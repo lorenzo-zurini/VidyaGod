@@ -48,6 +48,13 @@ struct CommitResult
     std::vector<std::string> RefusedExamples, UndecodedExamples;
     uint64_t MediaWhole = 0;                            // files a plugin reads that hold one picture, sound, film or font and no other file: left whole
     std::vector<std::string> MediaExamples;
+    // PLUGIN GAPS (USER 12-28: "remove the fallback ... consider such a case a plugin gap"): containers decoded with a
+    // record large against the container (over 4 KiB and over 2% of it), by an encoding that has such a fallback
+    // (decoders.json fallback_encs): the record holds the original's bytes, its parse or its choices, because no
+    // encoder of the plugin makes the container again. A large record of any other encoding is layout. Counted and named until the
+    // plugins have no such fallback left (archives_1221/GAPS_1228.md).
+    uint64_t InexactDecodes = 0, InexactRecordBytes = 0;
+    std::vector<std::string> InexactExamples;
     double ListS = 0, HashS = 0, DecodeS = 0, BasesS = 0, StoreS = 0, NodeS = 0, TranslateS = 0, WriteS = 0;   // where the time went, by phase
     std::string State;             // the node's resolved state (StateId), when there is a store
     std::string AnchorNotWritten;  // why this version's anchor was not kept flat for its children ("": it was, or no cache)

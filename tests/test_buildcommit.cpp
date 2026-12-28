@@ -2880,6 +2880,50 @@ std::string MakeFsh(const std::vector<std::pair<std::string, std::string>> &Imag
 }
 }
 
+// Teeth: a decode whose record holds the original's choices passing for a clean one (World of Goo 2's zstd frames,
+// made by an encoder none of ours is: the record as large as the frame, the package 3.7 times its size; USER 12-28:
+// "remove the fallback ... consider such a case a plugin gap"). A frame of the level our encoder makes is exact and is
+// not counted; one of another level is closed by the plugin's model, and is counted and named.
+TEST(a_decode_whose_record_is_large_against_its_container_is_counted_as_a_plugin_gap)
+{
+    const std::string R = Root("inexact");
+    fs::create_directories(R + "/src");
+    std::string Text;
+    for (int I = 0; I < 20000; ++I) Text += "line " + std::to_string((I * 104729) % 100003) + " of a table, with words that come back: actor model texture shader\n";
+    Put(R + "/src/exact.zs", Zstd(Text));
+    {
+        std::string Out(ZSTD_compressBound(Text.size()), '\0');
+        const size_t N = ZSTD_compress(Out.data(), Out.size(), Text.data(), Text.size(), 5);
+        CHECK(!ZSTD_isError(N));
+        Out.resize(ZSTD_isError(N) ? 0 : N);
+        Put(R + "/src/other.zs", Out);
+    }
+    {   // (a pack of many small files: its record, their names and places, is large against it, and is only layout)
+        std::vector<std::pair<std::string, std::string>> Small;
+        for (int I = 0; I < 700; ++I) Small.push_back({ "strings/line_" + std::to_string(I * 7919 % 100003) + "_of_the_table.txt", "text " + std::to_string(I) });
+        Put(R + "/src/many.sarc", MakeSarc(Small));
+    }
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Inexact", Store.get(), &Res, &Err, O));
+    {   // (the pack's record is indeed over both bounds)
+        const auto Ms0 = Members(Read(Res.Unit));
+        const std::string Tree0 = Ms0.empty() ? std::string() : Ms0[0].Data;
+        const size_t A = Tree0.find("\nmany.sarc#SARC#rec\t");
+        const uint64_t Rec = A == std::string::npos ? 0 : std::stoull(Tree0.substr(A + 19));
+        if (getenv("VG_SHOW_TREE")) fprintf(stderr, "sarc record %llu of %zu\n", (unsigned long long)Rec, Read(R + "/src/many.sarc").size());
+        CHECK(Rec > 4096 && Rec * 50 > Read(R + "/src/many.sarc").size());
+    }
+    if (getenv("VG_SHOW_TREE")) { fprintf(stderr, "err %s decoded %llu refused %llu inexact %llu bytes %llu\n", Err.c_str(), (unsigned long long)Res.Decoded, (unsigned long long)Res.Refused, (unsigned long long)Res.InexactDecodes, (unsigned long long)Res.InexactRecordBytes); for (const auto &E : Res.InexactExamples) fprintf(stderr, "inexact: %s\n", E.c_str()); }
+    CHECK(Err.empty() && Res.Refused == 0 && Res.Decoded == 3);
+    CHECK(Res.InexactDecodes == 1 && Res.InexactRecordBytes > 4096);
+    CHECK(Res.InexactExamples.size() == 1 && Res.InexactExamples[0].find("other.zs (ZSTD: a record of ") == 0);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
 // Teeth: a texture set left whole because its name says picture (.fsh was plain by name), or a set of one texture
 // taken for a picture in a costume (USER 12-28: "open", and "an archive with just one file is still an archive").
 TEST(a_texture_set_is_opened_whether_it_holds_one_texture_or_several)

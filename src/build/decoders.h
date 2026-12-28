@@ -110,6 +110,10 @@ bool MediaEnc(const std::string &Enc);
 // no name of its own. Only a stream around one picture is that picture in a costume; an archive of one file is an
 // archive (USER 12-28).
 bool StreamEnc(const std::string &Enc);
+// Whether an encoding has, in some version, a closing that keeps the original's bytes, its parse, a model or
+// corrections when no encoder of the plugin makes the container again (decoders.json fallback_encs). A large record
+// from one of them is a plugin gap (USER 12-28); from any other it is layout.
+bool FallbackEnc(const std::string &Enc);
 // Whether an encoding is a disc image's (decoders.json image_encs): a disc is absorbed whatever it holds.
 bool DiscEnc(const std::string &Enc);
 
