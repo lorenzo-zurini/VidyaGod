@@ -75,9 +75,10 @@ private:
 // member is compressed straight into its place in the file: the record from its text (a file), the new bytes from the
 // stretches they lie in (New, NewN bytes in all). Written beside its name, synced, renamed.
 // A member is written the ZIP64 way when the most it could be is 4 GiB or more: decided from its plain size, before a
-// byte is compressed, so the same bytes make the same file (the record, a GiB of text at most, never is).
+// byte is compressed, so the same bytes make the same file (the record never is: its text is delta3::kMaxText at most,
+// and a record over that is refused here, saying so. MaxText: another bound, for the tests; 0 is the reader's).
 bool WriteDelta(const std::string &Out, const std::string &RecordText, const std::vector<vgdelta::Span> &New, uint64_t NewN,
-                int Level, unsigned Threads, std::string *Error = nullptr);
+                int Level, unsigned Threads, std::string *Error = nullptr, uint64_t MaxText = 0);
 
 // The CRC-32 (zip's, IEEE 802.3) of N bytes continuing from Crc (start at 0).
 uint32_t Crc32(uint32_t Crc, const void *Data, size_t N);

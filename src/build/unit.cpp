@@ -1,5 +1,6 @@
 #include "vgthreads.h"
 #include "unit.h"
+#include "delta3.h"
 
 #include <zstd.h>
 
@@ -401,10 +402,16 @@ bool WriteZip(const std::string &OutPath, const std::vector<ZPart> &Parts, std::
 // The delta's file, each member compressed straight into its place in it (26 December: the record and the new bytes
 // were each made as a file of their own and copied in, the new bytes of a large version twice over).
 bool WriteDelta(const std::string &Out, const std::string &RecordText, const std::vector<vgdelta::Span> &New, uint64_t NewN,
-                int Level, unsigned Threads, std::string *Error)
+                int Level, unsigned Threads, std::string *Error, uint64_t MaxText)
 {
     auto Fail = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
     if (Error) Error->clear();
+    {   // (a record the reader would refuse is refused here, before an hour of proof finds it: BioShock Infinite, 28 December)
+        struct stat Rs{};
+        const uint64_t Most = MaxText ? MaxText : delta3::kMaxText;
+        if (::stat(RecordText.c_str(), &Rs) == 0 && static_cast<uint64_t>(Rs.st_size) > Most)
+            return Fail(Out + ": its record is " + std::to_string(Rs.st_size >> 20) + " MiB of text, and a reader takes " + std::to_string(Most >> 20) + " MiB at most");
+    }
     const std::string Tmp = Out + ".tmp";
     const int Fd = ::open(Tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (Fd < 0) return Fail(Tmp + ": " + std::strerror(errno));

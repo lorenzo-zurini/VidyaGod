@@ -1093,6 +1093,12 @@ TEST(a_record_written_an_entry_at_a_time_is_its_whole_text)
     std::string Err;
     CHECK(Build::WriteDelta((D / "v.vgtz").string(), (D / "RECORD.txt").string(), {}, 0, 19, 2, &Err));
     CHECK_EQ(Err, std::string());
+    {   // (a record over what a reader takes is refused at the writing, with its size: BioShock Infinite's was found
+        // by the proof an hour later, 28 December)
+        std::string Big;
+        CHECK(!Build::WriteDelta((D / "big.vgtz").string(), (D / "RECORD.txt").string(), {}, 0, 19, 2, &Big, 1u << 20));
+        CHECK(Big.find("MiB of text") != std::string::npos && !fs::exists(D / "big.vgtz"));
+    }
     std::ifstream F(D / "v.vgtz", std::ios::binary);
     const std::string Zip((std::istreambuf_iterator<char>(F)), {});
     auto Le4 = [&](size_t At) { uint32_t V = 0; for (int I = 0; I < 4; ++I) V |= static_cast<uint32_t>(static_cast<unsigned char>(Zip[At + I])) << (8 * I); return V; };
