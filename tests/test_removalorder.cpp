@@ -372,3 +372,72 @@ TEST(removal_order_map_and_laid_chain_show_the_same_files_a_chain_over_the_paren
         CHECK_EQ(Folded.at("tool.txt"), std::string("the tool"));
     }
 }
+
+// Across versions, the shape of Warcraft III (wc3_1_27a removes %GameDir%/CustomKeyInfo.txt, wc3_1_28_5 gives it again): a
+// chain of versions with facts (VARS, REG: laid node by node), the second removing a file and a folder the first gave, the third
+// giving the file again; the end a variant with an entry over the third. The launch shows the third's file and not the removed
+// folder's. Teeth: make the Delete after the mount (CustomKeyInfo.txt is lost); make no removal (the folder's file shows).
+TEST(removal_order_a_file_removed_in_one_version_and_given_again_in_a_later_one)
+{
+    Pkg K("versions");
+    const json Vars = { {"wc3_lang", { {"DEFAULT", "en"} }} };
+    const std::string V1 = K.Node("wc3_1_21b", { {"LABEL", "wc3_1_21b"}, {"FILES", {
+        {"%GameDir%/CustomKeyInfo.txt", K.File("keys, 1.21b")}, {"%GameDir%/Movies/intro.mpq", K.File("an intro")}, {"%GameDir%/war3.exe", K.File("1.21b")} }},
+        {"VARS", Vars} });
+    const std::string V2 = K.Node("wc3_1_27a", { {"LABEL", "wc3_1_27a"}, {"TAKE", Take({ V1 })}, {"FILES", {
+        {"%GameDir%/CustomKeyInfo.txt", nullptr}, {"%GameDir%/Movies", nullptr}, {"%GameDir%/war3.exe", K.File("1.27a")} }},
+        {"VARS", Vars} });
+    const std::string V3 = K.Node("wc3_1_28_5", { {"LABEL", "wc3_1_28_5"}, {"TAKE", Take({ V2 })}, {"FILES", {
+        {"%GameDir%/CustomKeyInfo.txt", K.File("keys, 1.28.5")}, {"%GameDir%/war3.exe", K.File("1.28.5")} }},
+        {"REG", { {"32", { {"HKCU\\Software\\Blizzard Entertainment\\Warcraft III", { {"Allow Local Files", "dword:00000001"} }} }} }},
+        {"VARS", Vars} });
+    const std::string End = K.Node("v1.28.5", { {"LABEL", "v1.28.5"}, {"VARIANT", "1.28.5"}, {"TAKE", Take({ V3 })},
+        {"EXEC", { {"Warcraft III", { {"EXE", "%GameDir%/war3.exe"}, {"HOST", "win32"}, {"WORKDIR", "%GameDir%"} }} }} });
+    auto Got = Launch(K, End, { "%GameDir%/CustomKeyInfo.txt", "%GameDir%/Movies/intro.mpq", "%GameDir%/war3.exe" });
+    CHECK_EQ(Got["%GameDir%/CustomKeyInfo.txt"], std::string("keys, 1.28.5"));
+    CHECK_EQ(Got["%GameDir%/Movies/intro.mpq"], std::string("(absent)"));
+    CHECK_EQ(Got["%GameDir%/war3.exe"], std::string("1.28.5"));
+}
+
+// A runner's chain, the shape of proton-wine (wine_8_32_content_delta_from_wine_7_55 removes protonfixes/.git and gives
+// protonfixes/.git/COMMIT_EDITMSG and the rest inside it), under a runner node with its entry. A runner's build is its own
+// resolve, mounted on its own from its VFS layers alone (LaunchResolver's RunnerLink: IsRunnerBuildLayer; VfsMount's runner
+// build), and its edits were appended to the game's, aimed at the game's runtime. So a removal in a runner's chain was never
+// made in the runner's build at all. Made in its turn, it is the runner's layers' hidden places: the runner's own layers are
+// that chain's layers. The build shows the files the newer version gives inside the folder and not the older version's, and
+// no Delete is left to be aimed at the game. Teeth: keep the Delete as an edit (it is left in the runner's ops, and the build
+// still shows the old file); make no removal.
+TEST(removal_order_a_runners_removal_is_made_in_its_own_build)
+{
+    Pkg K("runner");
+    const std::string W1 = K.Node("wine_7_55", { {"LABEL", "wine_7_55_content_base_ge_proton7_55"}, {"FILES", {
+        {"files/bin/wine", K.File("wine 7.55")}, {"protonfixes/.git/HEAD", K.File("ref 7.55")}, {"protonfixes/.git/ORIG_HEAD", K.File("only in 7.55")} }},
+        {"VARS", { {"PROTON_VERSION", { {"DEFAULT", "GE-Proton7-55"} }} }} });
+    const std::string W2 = K.Node("wine_8_32", { {"LABEL", "wine_8_32_content_delta_from_wine_7_55"}, {"TAKE", Take({ W1 })}, {"FILES", {
+        {"files/bin/wine", K.File("wine 8.32")}, {"protonfixes/.git", nullptr},
+        {"protonfixes/.git/COMMIT_EDITMSG", K.File("8.32's message")}, {"protonfixes/.git/HEAD", K.File("ref 8.32")} }} });
+    const std::string Runner = K.Node("geproton_8_32", { {"LABEL", "geproton_8_32"}, {"TAKE", Take({ W2 })},
+        {"ENV", { {"PROTONFIXES_DISABLE", "1"} }},
+        {"EXEC", { {"geproton_8_32_runner_exec", { {"EXE", "%RunnerMount%/proton"}, {"GUEST", json::array({ "win32", "win64" })}, {"HOST", "linux64"} }} }} });
+    Fold::Library Lib;
+    for (const auto &[C, L] : K.Read) Lib.Nodes[C] = { &L, K.D.string() };
+    const Fold::Plan P = Fold::Resolve(Lib, Runner);
+    CHECK(P.Error.empty());
+    const json Ops = NodeLower::LowerPlan(P);
+    json Layers = json::array();
+    for (const auto &Op : Ops)
+    {
+        CHECK(!(Op.value("TYPE", std::string()) == "FileEdit" && Op.value("MODE", std::string()) == "Delete"));   // nothing aimed at the game
+        if (!ManifestModel::IsRunnerBuildLayer(Op)) continue;
+        Layers.push_back(ManifestModel::MakeVfsSpecLayer(Op, ManifestModel::ResolveLayerSource(Op, fs::path()),
+                                                         ManifestModel::NormalizeTargetPath(Op.value("TARGET", std::string()))));
+    }
+    json Sj = { {"mountpoint", "/runner"}, {"readonly", true}, {"layers", Layers} };
+    CidCache::UseRecipes(Sj, K.Cache);
+    Spec Sp; std::string Err; VfsState S;
+    CHECK(ParseSpecText(Sj.dump(), Sp, Err) && S.Init(Sp, Err));
+    CHECK_EQ(ReadThrough(S, "protonfixes/.git/COMMIT_EDITMSG"), std::string("8.32's message"));
+    CHECK_EQ(ReadThrough(S, "protonfixes/.git/HEAD"), std::string("ref 8.32"));
+    CHECK_EQ(ReadThrough(S, "protonfixes/.git/ORIG_HEAD"), std::string("(absent)"));
+    CHECK_EQ(ReadThrough(S, "files/bin/wine"), std::string("wine 8.32"));
+}
