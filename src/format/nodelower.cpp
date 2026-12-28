@@ -858,6 +858,34 @@ std::string EditAddress(const nlohmann::ordered_json &Op, const std::string &Tar
 
 namespace {
 
+//A removal made in its turn (a Delete: how gen 10 lowers a node's "path": null, 25.3) is the mount's, not an edit after it:
+//every layer beneath it hides its path (as a LEAVE hides what it leaves out), so what the removing node gives at that path
+//(after the Delete, inside a folder it removes) and what later layers give stay, and a chain laid layer by layer shows the
+//files the format means. Not a Delete an option decides at launch (its WHEN: an edit after the mount, as before), nor one
+//that reaches the user's kept state (carried as a FileEdit marked KEPT, which the launch refuses).
+bool MadeInTurn(const Fold::Plan &P, const Fold::Item &I, const ordered_json &O)
+{
+    return O.is_object() && Str(O.value("MODE", ordered_json())) == "Delete" && !O.contains("WHEN")
+        && KeptUnder(P.Keep, EditAddress(O, I.Target)).empty();
+}
+
+//Path into a layer's hidden places, unless one of them already covers it (itself, or a folder above it, in any ASCII case,
+//as the FS matches them). Lower: the places held, lowered.
+void HideAlso(std::vector<std::string> &Hide, std::set<std::string> &Lower, const std::string &Path)
+{
+    std::string L = LowerAscii(Path);
+    while (!L.empty() && L.back() == '/') L.pop_back();
+    if (L.empty()) return;
+    for (size_t S = 0;; ++S)
+    {
+        S = L.find('/', S);
+        if (Lower.count(L.substr(0, S))) return;
+        if (S == std::string::npos) break;
+    }
+    Lower.insert(L);
+    Hide.push_back(Path);
+}
+
 //A content layer seen through one TAKE, as mounts: (the path inside the layer, the FILES address it lands at, what of it
 //is hidden). Each selection keeps the part of the layer it covers — the whole layer when it lies inside the selection,
 //the selection alone when that lies inside the layer — named as TAKE names it (left-stripped, renamed). Empty: nothing
@@ -1071,6 +1099,12 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
                 break;
             }
     }
+    //The removals made in their turn, where each is in the sequence (MadeInTurn): the layers beneath each hide its path.
+    std::vector<std::pair<size_t, std::string>> Removals;
+    for (size_t J = 0; J < P.Seq.size(); ++J)
+        if (P.Seq[J].Kind == "EDIT" && P.Seq[J].Ops.is_array()
+            && std::any_of(P.Seq[J].Ops.begin(), P.Seq[J].Ops.end(), [&](const ordered_json &O) { return MadeInTurn(P, P.Seq[J], O); }))
+            Removals.emplace_back(J, P.Seq[J].Target);
     for (size_t J = 0; J < P.Seq.size(); ++J)
     {
         const Fold::Item &I = P.Seq[J];
@@ -1092,6 +1126,10 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
         //And what a LEAVE leaves out of it (gen 10's TAKE false): those places too show what is below.
         std::vector<std::string> Hide = I.Except;
         for (const auto &H : Sh[J].Hide) if (std::find(Hide.begin(), Hide.end(), H) == Hide.end()) Hide.push_back(H);
+        //and what the removals above it remove: its own files there are gone, whatever is laid after the removal stays
+        std::set<std::string> Held;
+        for (const auto &H : Hide) { std::string Lh = LowerAscii(H); while (!Lh.empty() && Lh.back() == '/') Lh.pop_back(); Held.insert(Lh); }
+        for (const auto &[R, Path] : Removals) if (R > J) HideAlso(Hide, Held, Path);
         if (!Hide.empty()) L["HIDE"] = Hide;
         Out.emplace_back(J, std::move(L));
     }
@@ -1135,9 +1173,11 @@ nlohmann::ordered_json LowerPlan(const Fold::Plan &P)
                 const std::string Addr = EditAddress(O, I.Target);
                 //An EDIT applies to the value beneath it: the composed files, so after the mount. On a user-owned
                 //address it is the package's default — applied while the user has no saved copy of the file.
-                //(A BinaryPatch always runs after the mount.)
+                //(A BinaryPatch always runs after the mount.) A removal made in its turn is not an edit: the layers
+                //beneath it hide its path in the mount (ContentOps), so nothing laid after it is removed with them.
                 if (L["TYPE"] == "FileEdit")
                 {
+                    if (MadeInTurn(P, I, O)) continue;
                     L["OVERRIDE"] = true;
                     //A Delete never reaches the user's state (a removal in a kept folder would be stored with their
                     //saves): one that would is carried with the kept address it meets, and the launch refuses it.

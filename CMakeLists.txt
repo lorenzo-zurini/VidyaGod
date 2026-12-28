@@ -610,6 +610,7 @@ add_executable(vg_tests
     tests/test_buildstore.cpp
     tests/test_buildcommit.cpp
     tests/test_buildstate.cpp
+    tests/test_removalorder.cpp
     src/format/manifestmodel.cpp
     src/format/launchtree.cpp
     src/format/fold.cpp

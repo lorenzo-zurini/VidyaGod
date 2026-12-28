@@ -155,7 +155,9 @@ bool FileEdits::ProcessFileEdits(struct ContainerParams &ContainerParams, bool O
                         "anything reads it. Author it relative to the base.");
         }
 
-        //A Delete removes what the runtime composed beneath it, through the mount: only the override pass has one. And
+        //A Delete removes what the runtime composed beneath it, through the mount: only the override pass has one. (A
+        //package's own removal is made in its turn, by the mount: NodeLower lowers it to the hidden places of the layers
+        //beneath it. What reaches here is a Delete an option decides at launch, by its WHEN, and one refused below.) And
         //never where the user's state lives — a removal in a kept folder would be stored with their saves.
         if (Mode == "Delete" && (!OverridePass || Sub.contains("KEPT")))
         {

@@ -1,0 +1,25 @@
+=== argv
+  [0] --removals
+=== removals, each made in its turn
+  rm1/a.txt: A
+  rm1/b.txt: B
+  rm1/x.txt: x, back again
+  rm2/keep.txt: kept
+  rm2/Data/old.txt: ABSENT
+  rm2/Data/new.txt: new
+  rm3/tool.txt: the tool
+  rm3/gone.txt: ABSENT
+=== their tree
+  rm1
+  rm1/a.txt
+  rm1/b.txt
+  rm1/x.txt
+  rm2
+  rm2/Data
+  rm2/Data/new.txt
+  rm2/keep.txt
+  rm3
+  rm3/tool.txt
+=== done
+=== launcher: the private home at teardown
+=== launcher: binary patches
