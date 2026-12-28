@@ -593,7 +593,8 @@ VG_COMMANDS
         "record is its own node's, over a node it TAKEs. Nothing of the builder's is asked.",
         { AsPath(Pos("node", "a gen 10 node file, or a package folder: every node of it, parents first")),
           Flag("deep", "also make every listed file down its whole chain of records, to new bytes (an audit: slower the deeper the chain)"),
-          Opt("threads", "at most this many threads (default: the machine's)", Type::Int) },
+          Opt("threads", "at most this many threads (default: the machine's)", Type::Int),
+          AsPath(Opt("must-hold", "with a package folder: a file of node names (file names without .json), one a line; the proof of each fails unless its whole state was held against its records (the nodes a repack wrote as a diff from their parent: its result lists them as diff_written)", Type::String)) },
         { "build10 delta prove './pkg/Game 1.1.json'", "build10 delta prove ./pkg", "build10 delta prove ./pkg --deep --threads 8" },
         { "Build::D3::Prover::Node", "delta3::Readable", "delta3::Complete", "Node10::FileAddress", "delta3::Reader::storageOf", "Build::Prepare", "Build::NewHashMemo", "delta3::Reader::baseFile", "delta3::Reader::pieces" }, Command::Needs::Config, false,
         [](Command::Context &, const json &A) {
@@ -611,6 +612,13 @@ VG_COMMANDS
                 // what one prover keeps serves the next node), with the memory the process holds
                 struct Nd { std::string File, Parent; std::vector<size_t> Kids; };
                 std::vector<Nd> Ns;
+                std::set<std::string> MustHold;
+                if (A.contains("must-hold") && A["must-hold"].is_string() && !A["must-hold"].get<std::string>().empty())
+                {
+                    std::ifstream Mh(A["must-hold"].get<std::string>());
+                    if (!Mh) throw std::runtime_error("--must-hold: " + A["must-hold"].get<std::string>() + " does not open");
+                    for (std::string L; std::getline(Mh, L);) if (!L.empty()) MustHold.insert(L);
+                }
                 std::map<std::string, size_t> ByCid;
                 std::vector<fs::path> Files;
                 for (const auto &E : fs::directory_iterator(N, Ec)) if (E.path().extension() == ".json") Files.push_back(E.path());
@@ -645,7 +653,12 @@ VG_COMMANDS
                 {
                     Build::D3::Prover::Result R2;
                     std::string E2;
-                    if (P.Node(Ns[I].File, &R2, E2))
+                    bool Ok2 = P.Node(Ns[I].File, &R2, E2);
+                    // (a node written as a diff from its parent is its parent's state and a few lines: a proof that did not
+                    // hold its whole state has proven nothing of it. The repack's own proof says the same of them)
+                    if (Ok2 && !R2.StateHeld && MustHold.count(fs::path(Ns[I].File).stem().string()))
+                    { Ok2 = false; E2 = "written as a diff from its parent, and its whole state was not held (" + (!R2.NotProven.empty() ? R2.NotProven : R2.NotHeld) + ")"; }
+                    if (Ok2)
                     {
                         ++Done; Files2 += R2.Files; Bytes += R2.Bytes; ByRecord += R2.ByRecord; Held += R2.StateHeld;
                         if (!R2.NotProven.empty()) { if (NotWorkedOut++ < 50) NoState.push_back({ {"node", Ns[I].File}, {"not_proven", R2.NotProven} }); }
@@ -855,7 +868,8 @@ VG_COMMANDS
           AsPath(Opt("parents", "a file of lines <node> TAB <parent node> (labels): each node's parent, where its nodes do not TAKE it (a package's real version history)")),
           Flag("diff-nodes", "write each node that lists its files whole as a diff from its parent (TAKE it, list only what changed), every other node pointed at the new nodes' CIDs; proven before written"),
           Flag("no-proof", "skip the check of the new folder"),
-          Flag("no-reuse", "decode every container again, even one the old storage holds decoded by the same plugin version"), },
+          Flag("no-reuse", "decode every container again, even one the old storage holds decoded by the same plugin version"),
+          Flag("stop-at-gap", "stop after the first node in which a container was refused or made again with kept bytes (a plugin gap): the result names the node, nothing after it is built, and the folder is not a whole package"), },
         { "build10 repack ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/repack/[777]\\ Quake" },
         { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
           "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "Build::D3::Prover::State", "Build::DiffFromParent", "Build::NoteRemovals", "Build::RepackParents", "delta3::Compress", "delta3::Seekable",
@@ -948,6 +962,8 @@ VG_COMMANDS
             // whose state cannot resolve (a node its composition reaches is not in this folder, a condition, a part, an
             // address taken on its own)
             const bool DiffNodes = Command::Bool(A, "diff-nodes", false);
+            const bool StopAtGap = Command::Bool(A, "stop-at-gap", false);
+            std::string StoppedAt;                                   // the node a --stop-at-gap run stopped after
             std::vector<std::string> ParentStemOf;                         // (each node's parent in the package: its stem, "" none)
             {
                 std::vector<Build::RepackNode> Rn;
@@ -1351,6 +1367,9 @@ VG_COMMANDS
                 });
                 LogOut("build10 repack", std::to_string(K + 1) + "/" + std::to_string(Order.size()) + " " + X.Stem + ": " + std::to_string(static_cast<int>(S)) +
                        " s, " + std::to_string(R.Bytes >> 20) + " MB, unit " + std::to_string(R.UnitBytes >> 20) + " MB, " + std::to_string(R.Decoded) + " decoded");
+                // (a package with a plugin gap is not kept by whoever asked for this: the nodes after the first gap are hours
+                // of work thrown away. The node's own gaps are all in the result; the folder is left as far as it got)
+                if (StopAtGap && (Refused || Inexact) && K + 1 < Order.size()) { StoppedAt = X.Stem; break; }
             }
             const double Built = Now() - T0;
             json Proof;
@@ -1367,7 +1386,8 @@ VG_COMMANDS
                          {"bytes", Bytes}, {"old_storage_bytes", OldBytes}, {"unit_bytes", Units}, {"decoded", Decoded}, {"decodes_reused", ReusedAll}, {"opened", Opened}, {"rejoined", RejoinedAll},
                          {"members", Members}, {"patched", Patched}, {"refused", Refused}, {"side_missing", SideMissing}, {"undecoded", Undecoded},
                          {"refused_examples", RefusedEx}, {"undecoded_examples", UndecodedEx},
-                         {"inexact_decodes", Inexact}, {"inexact_record_bytes", InexactBytes}, {"inexact_examples", InexactEx}, {"proof", Proof}, {"by_node", Rows} };
+                         {"inexact_decodes", Inexact}, {"inexact_record_bytes", InexactBytes}, {"inexact_examples", InexactEx},
+                         {"stopped_at_gap", StoppedAt.empty() ? json() : json(StoppedAt)}, {"diff_written", std::vector<std::string>(Diffed.begin(), Diffed.end())}, {"proof", Proof}, {"by_node", Rows} };
         }, {} });
 
     Command::Register({
