@@ -1099,12 +1099,15 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
                 break;
             }
     }
-    //The removals made in their turn, where each is in the sequence (MadeInTurn): the layers beneath each hide its path.
+    //The removals made in their turn, where each is in the sequence (MadeInTurn, and a map's: its chain's, Fold's Removes):
+    //the layers beneath each hide its path.
     std::vector<std::pair<size_t, std::string>> Removals;
     for (size_t J = 0; J < P.Seq.size(); ++J)
         if (P.Seq[J].Kind == "EDIT" && P.Seq[J].Ops.is_array()
             && std::any_of(P.Seq[J].Ops.begin(), P.Seq[J].Ops.end(), [&](const ordered_json &O) { return MadeInTurn(P, P.Seq[J], O); }))
             Removals.emplace_back(J, P.Seq[J].Target);
+        else if (P.Seq[J].Kind == "MAP")                                     //a map stands for its chain: what its chain removes
+            for (const std::string &R : P.Seq[J].Removes) Removals.emplace_back(J, R);
     for (size_t J = 0; J < P.Seq.size(); ++J)
     {
         const Fold::Item &I = P.Seq[J];

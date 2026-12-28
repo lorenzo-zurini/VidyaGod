@@ -685,7 +685,7 @@ public:
             return true;
         };
         const bool PlainChain = Chain && PlainNode(Cid) && std::all_of(Chain->begin(), Chain->end(), PlainNode);
-        if (const std::vector<json> *Ms = PlainChain ? MapLayers(*E, Cid) : nullptr)
+        if (const std::vector<json> *Ms = PlainChain ? MapLayers(*E, Cid, *Chain) : nullptr)
         {
             for (const std::string &A : *Chain) ++Count[A];                  // (its chain's nodes are in the launch: WHEN, INTO)
             if (!ExecOnly)
@@ -729,8 +729,11 @@ public:
     }
 
     //A gen 10 node's MAP layers, when its tree (its file's name, the leading dots dropped, .vgtz, beside it) maps this very
-    //node whole and files only (MapProbe: the application's, delta3.h), else null. Made once per node.
-    const std::vector<json> *MapLayers(const Library::Entry &E, const std::string &Cid)
+    //node whole and files only (MapProbe: the application's, delta3.h), else null. Made once per node. The first carries
+    //what its chain removes (REMOVES: each removal's TARGET, as the node and the nodes below it write it): laid layer by
+    //layer, each of those removals hides its path in everything beneath it, so the map's place hides them in what comes
+    //before it (NodeLower::ContentOps), and a map and its chain laid show the same files.
+    const std::vector<json> *MapLayers(const Library::Entry &E, const std::string &Cid, const std::vector<std::string> &Chain)
     {
         if (const auto M = Maps.find(Cid); M != Maps.end()) return M->second.empty() ? nullptr : &M->second;
         std::vector<json> &Out = Maps[Cid];
@@ -743,6 +746,14 @@ public:
         for (size_t I = 0; I < Roots.size(); ++I)
             Out.push_back({ {"MAP", File}, {"PART", static_cast<int64_t>(I)}, {"TARGET", Roots[I].empty() ? std::string("FILES") : "FILES/" + Roots[I]} });
         if (Out.empty()) Out.push_back({ {"MAP", File}, {"PART", 0}, {"TARGET", "FILES"} });   // (no file at all: an empty layer)
+        json Removes = json::array();
+        std::vector<std::string> Nodes{ Cid };
+        Nodes.insert(Nodes.end(), Chain.begin(), Chain.end());
+        for (const std::string &C : Nodes)
+            if (const Library::Entry *N = Lib.Find(C); N && N->Node && N->Node->contains("LAYERS"))
+                for (const json &L : (*N->Node)["LAYERS"])
+                    if (TypeOf(L) == "EDIT" && L.contains("TARGET") && L["TARGET"].is_string()) Removes.push_back(L["TARGET"]);   // (a plain chain's EDITs are its removals)
+        if (!Removes.empty()) Out.front()["REMOVES"] = std::move(Removes);
         return &Out;
     }
 
@@ -1198,6 +1209,9 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
             if ((S.Kind == "CODED" || S.Kind == "VIEW") && L.contains("SIDES")) It.Sides = L["SIDES"];
             if (S.Kind == "CIDS") It.Files = { {"SUB", L.value("SUB", -1)}, {"PART", L.value("PART", 0)} };   // gen 10: which list of its node's file
             if (S.Kind == "MAP") It.Files = { {"PART", L.value("PART", 0)} };   // gen 10: which root of its node's map
+            if (S.Kind == "MAP" && L.contains("REMOVES"))                      // what its chain removes, placed as an EDIT is
+                for (const auto &R : L["REMOVES"])
+                    if (const auto A = MapFiles(S.Through, "FILES/" + NsPath(Str(R)).second, S.Prefix)) It.Removes.push_back(NsPath(*A).second);
             if (S.Kind == "CODED")
             {   //a coded stream: its format's description (the layer's own) and the name it appears by
                 It.Description = L.contains("DESCRIPTION") ? L["DESCRIPTION"] : json();

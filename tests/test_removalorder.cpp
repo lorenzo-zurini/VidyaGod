@@ -17,11 +17,17 @@
 #include "layerspec.h"   // VidyaGodFS
 #include "overlay.h"
 #include "vfsops.h"
+#include "commit.h"       // the builder: nodes and their trees (maps) as a package is written
+#include "node10.h"
+#include "source.h"
+#include "store.h"
 
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
+#include <set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -210,4 +216,156 @@ TEST(removal_order_a_folder_replaced_by_the_files_the_node_gives_is_those_files)
     CHECK_EQ(Got["%GameDir%/rerelease/baseq2/music/track02.ogg"], std::string("the rerelease's track 2"));
     CHECK_EQ(Got["%GameDir%/quake2.exe"], std::string("the original exe"));
     CHECK_EQ(Got["%GameDir%/Yamagi/yquake2.exe"], std::string("the port"));
+}
+
+// ---- A map and its chain laid: the same files. A chain of plain nodes (files only, reached one way) folds to one MAP layer
+// when its tree maps it whole (Composer::MapLayers); the map carries what its chain removes, and the layers before its place
+// hide those paths, as the chain's removals laid in their turn would hide them. Each case is written by the builder (the nodes
+// and their trees), then launched twice through the same sequence as above: folded as it folds (a map where one stands), and
+// with no map (Fold::MapProbe unset: every chain laid node by node).
+
+namespace {
+
+using FileSet = std::map<std::string, std::string>;
+
+struct Built
+{
+    fs::path R;
+    std::string Dir;
+    std::unique_ptr<Build::Table> Store;
+    int Seq = 0;
+    explicit Built(const char *Tag)
+    {
+        R = fs::temp_directory_path() / (std::string("vg_rmorder_built_") + Tag);
+        fs::remove_all(R);
+        fs::create_directories(R);
+        Dir = (R / "pkg").string();
+        Store = Build::Table::Open((R / "store").string());
+    }
+    ~Built() { std::error_code Ec; Store.reset(); fs::remove_all(R, Ec); }
+    std::string Lay(const FileSet &Files)
+    {
+        const fs::path F = R / ("src" + std::to_string(Seq++));
+        fs::create_directories(F);
+        for (const auto &[P, B] : Files) { fs::create_directories((F / P).parent_path()); std::ofstream(F / P, std::ios::binary) << B; }
+        return F.string();
+    }
+    // a node of its own files
+    Build::CommitResult Folder(const std::string &Label, const FileSet &Files)
+    {
+        Build::CommitResult Res; std::string Err;
+        CHECK(Build::CommitFolder(Lay(Files), Dir, Label, Store.get(), &Res, &Err));
+        if (!Err.empty()) std::fprintf(stderr, "    commit of %s: %s\n", Label.c_str(), Err.c_str());
+        return Res;
+    }
+    // a node as written (its own files laid beside it), following Parent when it takes one node
+    Build::CommitResult Written(const json &N, const FileSet &Own, const std::string &Parent = std::string())
+    {
+        CHECK(Node10::Check(N).empty());
+        Build::FolderSource S(Lay(Own));
+        Build::CommitOptions O; O.NodeBytes = N.dump(); O.Parent = Parent;
+        Build::CommitResult Res; std::string Err;
+        CHECK(Build::Commit(S, Dir, N["LABEL"].get<std::string>(), Store.get(), &Res, &Err, O));
+        if (!Err.empty()) std::fprintf(stderr, "    commit of %s: %s\n", N["LABEL"].get<std::string>().c_str(), Err.c_str());
+        return Res;
+    }
+};
+
+json FileOf(const std::string &B) { return json::array({ B.size(), CidOfText(B) }); }
+
+// The launch of a node of a built package, folded with maps (Map) or every chain laid; Kinds: the kinds of its plan's items
+std::map<std::string, std::string> LaunchBuilt(Built &K, const std::string &NodeFile, const std::vector<std::string> &Ask, bool Map, std::set<std::string> *Kinds)
+{
+    std::map<std::string, json> Ls;
+    for (const auto &X : fs::directory_iterator(K.Dir))
+    {
+        if (X.path().extension() != ".json") continue;
+        json L;
+        if (!NodeGraph::ReadTreeJsonBounded(X.path(), L) || !L.contains("GEN10")) continue;
+        const std::string C = L["GEN10"]["CID"].get<std::string>();
+        Ls[C] = std::move(L);
+    }
+    Fold::Library Lib;
+    for (const auto &[C, L] : Ls) Lib.Nodes[C] = { &L, K.Dir };
+    const Fold::MapProbeFn Probe = Fold::MapProbe();
+    if (!Map) Fold::MapProbe() = nullptr;
+    const Fold::Plan P = Fold::Resolve(Lib, Cid::OfFile(NodeFile));
+    Fold::MapProbe() = Probe;
+    CHECK(P.Error.empty());
+    Kinds->clear();
+    for (const Fold::Item &I : P.Seq) Kinds->insert(I.Kind);
+    const json Ops = NodeLower::LowerPlan(P);
+    json Layers = json::array();
+    for (const auto &Op : Ops)
+    {
+        if (!ManifestModel::IsVfsLayer(Op.value("TYPE", std::string()))) continue;
+        const json L = ManifestModel::MakeVfsSpecLayer(Op, ManifestModel::ResolveLayerSource(Op, fs::path()),
+                                                       ManifestModel::NormalizeTargetPath(Op.value("TARGET", std::string())));
+        if (!L.is_null()) Layers.push_back(L);
+    }
+    const fs::path Wl = K.R / ("writelayer" + std::to_string(K.Seq++));
+    fs::create_directories(Wl);
+    const json Sj = { {"mountpoint", "/m"}, {"readonly", false}, {"writelayer", Wl.string()}, {"layers", Layers} };
+    Spec Sp; std::string Err; VfsState S;
+    std::map<std::string, std::string> Out;
+    if (!ParseSpecText(Sj.dump(), Sp, Err) || !S.Init(Sp, Err)) { CHECK(false); std::fprintf(stderr, "the mount does not start: %s\n", Err.c_str()); return Out; }
+    for (const auto &Op : Ops)
+        if (Op.value("TYPE", std::string()) == "FileEdit" && Op.value("MODE", std::string()) == "Delete") RemoveThrough(S, Op.value("FILE", std::string()));
+    for (const std::string &A : Ask) Out[A] = ReadThrough(S, A);
+    return Out;
+}
+
+} // namespace
+
+// Cases 2a and 2b: a node that removes a folder and gives a file inside it, over its parent. Files only (2a) its chain folds to
+// a map, its removal inside it; with an ENV line (2b) the node is laid over its parent's map. Folded and laid, both show the
+// file it gives and not the parent's. Teeth: make the Delete after the mount (2b, and both laid, lose new.txt).
+TEST(removal_order_map_and_laid_chain_show_the_same_files_a_removed_folder)
+{
+    for (int Fact = 0; Fact < 2; ++Fact)
+    {
+        Built K(Fact ? "map2b" : "map2a");
+        const Build::CommitResult A = K.Folder("Base", { { "Data/old.txt", "old" }, { "keep.txt", "kept" } });
+        json N = { {"LABEL", "Next"}, {"TAKE", Take({ A.NodeCid })}, {"FILES", { {"Data", nullptr}, {"Data/new.txt", FileOf("new")} }} };
+        if (Fact) N["ENV"] = { {"VG_DEMO", "1"} };
+        const Build::CommitResult V = K.Written(N, { { "Data/new.txt", "new" } }, A.Node);
+        const std::vector<std::string> Ask{ "Data/new.txt", "Data/old.txt", "keep.txt" };
+        std::set<std::string> KFolded, KLaid;
+        const auto Folded = LaunchBuilt(K, V.Node, Ask, true, &KFolded);
+        const auto Laid = LaunchBuilt(K, V.Node, Ask, false, &KLaid);
+        CHECK(KFolded.count("MAP") && KFolded.count("EDIT") == static_cast<size_t>(Fact));   // files only: the removal is in a map
+        CHECK(!KLaid.count("MAP") && KLaid.count("EDIT"));
+        CHECK(Folded == Laid);
+        CHECK_EQ(Laid.at("Data/new.txt"), std::string("new"));
+        CHECK_EQ(Laid.at("Data/old.txt"), std::string("(absent)"));
+        CHECK_EQ(Laid.at("keep.txt"), std::string("kept"));
+    }
+}
+
+// Cases 3a and 3b: a parent's own file, then a chain taken after it whose second node removes that path. Files only (3a) the
+// chain folds to a map, which now hides the removed path in what comes before it, the parent's own file too, as the chain laid
+// does (and as the builder's state of the parent says). With an ENV line (3b) Tool 2 is laid over Tool 1's map. Teeth: drop
+// the map's removals (3a folded shows the parent's own file); hide them in the map itself and what follows it.
+TEST(removal_order_map_and_laid_chain_show_the_same_files_a_chain_over_the_parents_own_file)
+{
+    for (int Fact = 0; Fact < 2; ++Fact)
+    {
+        Built K(Fact ? "map3b" : "map3a");
+        const Build::CommitResult T1 = K.Folder("Tool 1", { { "gone.txt", "the tool's, in its first version" }, { "tool.txt", "the tool" } });
+        json N = { {"LABEL", "Tool 2"}, {"TAKE", Take({ T1.NodeCid })}, {"FILES", { {"gone.txt", nullptr} }} };
+        if (Fact) N["ENV"] = { {"VG_DEMO", "1"} };
+        const Build::CommitResult T2 = K.Written(N, {}, T1.Node);
+        json T = json::object(); T["."] = true; T[T2.NodeCid] = true;
+        const json Pn = { {"LABEL", "Parent"}, {"TAKE", T}, {"FILES", { {"gone.txt", FileOf("the parent's own")} }} };
+        const Build::CommitResult Pr = K.Written(Pn, { { "gone.txt", "the parent's own" } });
+        const std::vector<std::string> Ask{ "gone.txt", "tool.txt" };
+        std::set<std::string> KFolded, KLaid;
+        const auto Folded = LaunchBuilt(K, Pr.Node, Ask, true, &KFolded);
+        const auto Laid = LaunchBuilt(K, Pr.Node, Ask, false, &KLaid);
+        CHECK(KFolded.count("MAP") && KFolded.count("EDIT") == static_cast<size_t>(Fact));   // files only: the removal is in a map
+        CHECK(!KLaid.count("MAP") && KLaid.count("EDIT"));
+        CHECK(Folded == Laid);
+        CHECK_EQ(Folded.at("gone.txt"), std::string("(absent)"));
+        CHECK_EQ(Folded.at("tool.txt"), std::string("the tool"));
+    }
 }
