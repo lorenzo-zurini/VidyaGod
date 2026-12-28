@@ -2245,7 +2245,10 @@
      "\\g<1>1.HDR",
      "../*/\\g<1>1.hdr",
      "\\g<2>(Disc *\\g<3>#ISO9660:\\g<4>1.hdr",
-     "\\g<2>(Disc *\\g<3>#CDSECTOR:data#ISO9660:\\g<4>1.hdr"
+     "\\g<2>(Disc *\\g<3>#CDSECTOR:data#ISO9660:\\g<4>1.hdr",
+     "*__\\g<4>1.hdr",
+     "*#ISO9660:\\g<4>1.hdr",
+     "*#CDSECTOR:data#ISO9660:\\g<4>1.hdr"
     ]
    ]
   },

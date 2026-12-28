@@ -353,6 +353,11 @@ TEST(side_inputs_are_looked_for_where_the_rules_say)
     const auto Is = Build::SideCandidates("ISCAB", "disk1/data2.cab");
     // (beside it first, then in a sibling folder; the rules of the archive round add more places after these)
     CHECK(Is && Is->size() == 1 && !(*Is)[0].empty() && (*Is)[0][0] == "disk1/data1.hdr" && std::find((*Is)[0].begin(), (*Is)[0].end(), "*/data1.hdr") != (*Is)[0].end());
+    // (a header the conversion wrote out beside the cabinet under its image's name, and one inside any image beside it:
+    // Grand Theft Auto: Vice City's "(Install).bin__DATA1.HDR", whose images are not named "(Disc N)", 28 December)
+    const auto Vc = Build::SideCandidates("ISCAB", "%GameDir%/DATA2.CAB");
+    CHECK(Vc && std::find((*Vc)[0].begin(), (*Vc)[0].end(), "%GameDir%/*__DATA1.hdr") != (*Vc)[0].end());
+    CHECK(Vc && std::find((*Vc)[0].begin(), (*Vc)[0].end(), "%GameDir%/*#CDSECTOR:data#ISO9660:DATA1.hdr") != (*Vc)[0].end());
     const auto Bx = Build::SideCandidates("BXF", "chr/c1000.tpfbdt.patch");
     CHECK(Bx && *Bx == V({ { "chr/c1000.tpfbhd.patch" } }));
     const auto Bi = Build::SideCandidates("BIFFKEY", "data/AREA.BIF");                 // (any case: the rule's own)
