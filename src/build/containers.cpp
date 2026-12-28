@@ -894,7 +894,13 @@ void Decoder::Rejoin()
 {
     // (a CID some part is closed or joined from: a member with those bytes need not be kept as it is)
     std::unordered_set<std::string> Derived;
-    for (const Part &X : P.Parts) if (X.How == Part::Closed || X.How == Part::Joined) Derived.insert(X.Cid);
+    // (not a content that is one member's bytes end to end: it is made FROM that member, so the member is not derived
+    // by it. A disc image in sector form: the sectors' content is its one member "data", the ISO; taking the ISO for
+    // derived left it whole beside its decoded files. Grand Theft Auto: Vice City, 28 December)
+    auto OfItsOwnMember = [&](const Part &X) {
+        return X.How == Part::Joined && X.Pn == 1 && P.Pieces[X.P0].K == Piece::Own && P.Pieces[X.P0].Of != NoPart && P.Parts[P.Pieces[X.P0].Of].Cid == X.Cid;
+    };
+    for (const Part &X : P.Parts) if (X.How == Part::Closed || (X.How == Part::Joined && !OfItsOwnMember(X))) Derived.insert(X.Cid);
     // (... or that the base holds decoded: an unchanged member of a container that changed is not looked into again,
     // but it is no less decoded. World of Goo 2's second version, 25 December)
     auto BaseDecoded = [&](const std::string &Cid) {

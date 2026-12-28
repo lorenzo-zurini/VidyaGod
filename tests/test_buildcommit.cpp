@@ -2880,6 +2880,54 @@ std::string MakeFsh(const std::vector<std::pair<std::string, std::string>> &Imag
 }
 }
 
+namespace { std::string MakeIsoOfOneFile(const std::string &Name, const std::string &Data); }
+
+// Teeth: a disc image stored whole beside its decoded files (Grand Theft Auto: Vice City, 28 December: both images
+// whole in the unit and their cabinets and music decoded in it too, 0.9 GB over the staged package). An image with a
+// file that is decoded is made of its files and the bytes between them, and holds no bytes of its own but those.
+TEST(a_disc_image_whose_file_is_decoded_is_made_of_its_files)
+{
+    const std::string R = Root("discjoin");
+    fs::create_directories(R + "/src");
+    std::string Text;
+    for (int I = 0; I < 6000; ++I) Text += "line " + std::to_string((I * 104729) % 100003) + " of the manual on the disc\n";
+    const std::string Packed = Zstd(Text);
+    Put(R + "/src/disc.iso", MakeIsoOfOneFile("MANUAL.ZS", Packed));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "DiscJoin", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\nerr %s rejoined %llu decoded %llu opened %llu\n", Tree.c_str(), Err.c_str(), (unsigned long long)Res.Rejoined, (unsigned long long)Res.Decoded, (unsigned long long)Res.Opened);
+    CHECK(Err.empty() && Res.Refused == 0);
+    CHECK(Res.Rejoined == 1);
+    CHECK(Tree.find("\ndisc.iso\t=\tnew\t") == std::string::npos);
+    CHECK(Tree.find("disc.iso#ISO9660#gap\t") != std::string::npos);
+    CHECK(Tree.find("disc.iso#ISO9660:MANUAL.ZS#ZSTD:data\t") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    // the same image inside a wrapper whose content is the image (a bin/cue's sectors; here a zstd stream): the image
+    // is the wrapper's one member, and is made of its files all the same, not kept whole beside them
+    fs::remove_all(R + "/src"); fs::create_directories(R + "/src2");
+    Put(R + "/src2/disc.iso.zs", Zstd(MakeIsoOfOneFile("MANUAL.ZS", Packed)));
+    Build::CommitResult Res2;
+    Build::CommitOptions O2; O2.CacheDir = R + "/cache3";
+    CHECK(Build::CommitFolder(R + "/src2", R + "/pkg2", "DiscJoin2", Store.get(), &Res2, &Err, O2));
+    const auto Ms2 = Members(Read(Res2.Unit));
+    const std::string Tree2 = Ms2.empty() ? std::string() : Ms2[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\nerr %s rejoined %llu decoded %llu\n", Tree2.c_str(), Err.c_str(), (unsigned long long)Res2.Rejoined, (unsigned long long)Res2.Decoded);
+    CHECK(Err.empty() && Res2.Refused == 0 && Res2.Rejoined == 1);
+    CHECK(Tree2.find("disc.iso.zs#ZSTD:data#ISO9660#gap\t") != std::string::npos);
+    CHECK(Tree2.find("disc.iso.zs#ZSTD:data#ISO9660:MANUAL.ZS#ZSTD:data\t") != std::string::npos);
+    {   // (the image's own line is its files and the bytes between, no new bytes of its own)
+        const size_t A = Tree2.find("\ndisc.iso.zs#ZSTD:data\t"), B = A == std::string::npos ? A : Tree2.find('\n', A + 1);
+        CHECK(A != std::string::npos && Tree2.substr(A, B - A).find("\tnew\t") == std::string::npos && Tree2.substr(A, B - A).find("#ISO9660#gap") != std::string::npos);
+    }
+    CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg2", R + "/cache4"));
+    fs::remove_all(R);
+}
+
 // Teeth: a decode whose record holds the original's choices passing for a clean one (USER 12-28: "remove the fallback
 // ... consider such a case a plugin gap"). A Yaz0 stream no encoder makes (its copies chosen by dice) is closed from
 // what the plugin keeps of its choices, a record a sixth of the stream's size: counted and named. A zstd frame our encoder
