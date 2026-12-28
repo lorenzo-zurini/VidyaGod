@@ -636,7 +636,8 @@ VG_COMMANDS
                     for (const size_t K : Ns[I].Kids) Stack.push_back(K);
                 }
                 const auto T0 = std::chrono::steady_clock::now();
-                uint64_t Done = 0, Files2 = 0, Bytes = 0, ByRecord = 0;
+                uint64_t Done = 0, Files2 = 0, Bytes = 0, ByRecord = 0, Held = 0, NotWorkedOut = 0, NotHeld = 0;
+                json NoState = json::array(), NoRecord = json::array();   // proven, but for their whole state: not worked out, or held by no record; each with why (the first fifty)
                 long Peak = 0;
                 double Said = 0, Before = 0;
                 json Bad = json::array();
@@ -644,7 +645,12 @@ VG_COMMANDS
                 {
                     Build::D3::Prover::Result R2;
                     std::string E2;
-                    if (P.Node(Ns[I].File, &R2, E2)) { ++Done; Files2 += R2.Files; Bytes += R2.Bytes; ByRecord += R2.ByRecord; }
+                    if (P.Node(Ns[I].File, &R2, E2))
+                    {
+                        ++Done; Files2 += R2.Files; Bytes += R2.Bytes; ByRecord += R2.ByRecord; Held += R2.StateHeld;
+                        if (!R2.NotProven.empty()) { if (NotWorkedOut++ < 50) NoState.push_back({ {"node", Ns[I].File}, {"not_proven", R2.NotProven} }); }
+                        if (!R2.NotHeld.empty()) { if (NotHeld++ < 50) NoRecord.push_back({ {"node", Ns[I].File}, {"not_held", R2.NotHeld} }); }
+                    }
                     else Bad.push_back({ {"node", Ns[I].File}, {"error", E2} });
                     long Rss = 0;
                     { std::ifstream St("/proc/self/statm"); long Vm = 0; St >> Vm >> Rss; }
@@ -660,14 +666,20 @@ VG_COMMANDS
                     }
                     Before = Now2;
                 }
-                return json{ {"proven", Bad.empty() && Done == Ns.size()}, {"nodes", Ns.size()}, {"nodes_proven", Done}, {"not_proven", Bad}, {"files", Files2}, {"checked_through_records", ByRecord},
+                return json{ {"proven", Bad.empty() && Done == Ns.size()}, {"nodes", Ns.size()}, {"nodes_proven", Done}, {"not_proven", Bad}, {"whole_states_held", Held},
+                             {"state_not_proven", { {"count", NotWorkedOut}, {"first", NoState} }}, {"state_not_held", { {"count", NotHeld}, {"first", NoRecord} }},
+                             {"files", Files2}, {"checked_through_records", ByRecord},
                              {"bytes", Bytes}, {"seconds", std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count()}, {"peak_memory_mb", Peak} };
             }
             const bool Ok = P.Node(N.string(), &R, Err);
             std::string Stem = N.stem().string();
             while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
             const bool Reads = delta3::Readable((N.parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz")).string(), std::string(), Why);
-            return json{ {"proven", Ok}, {"error", Ok ? json() : json(Err)}, {"files", R.Files}, {"checked_through_map", R.Checked}, {"checked_through_records", R.ByRecord}, {"parts_checked", R.Parts},
+            return json{ {"proven", Ok}, {"error", Ok ? json() : json(Err)},
+                         // (its whole state, every file a launch would show: held against its records; or not, with why when it could not be worked out)
+                         {"whole_state_held", Ok && R.StateHeld}, {"state_not_proven", R.NotProven.empty() ? json() : json("not proven: " + R.NotProven)},
+                         {"state_not_held", R.NotHeld.empty() ? json() : json("worked out, and held against no record: " + R.NotHeld)},
+                         {"files", R.Files}, {"checked_through_map", R.Checked}, {"checked_through_records", R.ByRecord}, {"parts_checked", R.Parts},
                          {"bytes", R.Bytes}, {"its_sources_are_here", Reads}, {"missing", Reads ? json() : json(Why)} };
         }, {} });
 
@@ -725,12 +737,17 @@ VG_COMMANDS
             auto T = Build::Table::Open(StoreDir(), &Err);
             if (!T) throw std::runtime_error(Err);
             Build::StateRoot Root;
-            if (!Build::NodeState(*T, Command::Str(A, "node"), &Root, &Err)) throw std::runtime_error(Err);
+            bool Laid = false;
+            if (!Build::NodeState(*T, Command::Str(A, "node"), &Root, &Err, &Laid)) throw std::runtime_error(Err);
             Build::StateRoot Back;
             const bool RoundTrips = Build::ParseStateId(Build::StateId(Root), &Back) && Back == Root;
             Build::StateReader R(*T, Root);
             if (!R.Ok()) throw std::runtime_error("the state's root chunk is not in the store");
             json Out = { {"state", Build::StateId(Root)}, {"entries", R.Count()}, {"id_round_trips", RoundTrips} };
+            // (a composition, or a chain over one: laid down in the fold's order, each removal in its turn. A launch does
+            // not make a removal in its turn, so it may show other files where a removal meets a file another node gives)
+            if (Laid) Out["composed"] = "the node, or a node down its chain, takes other than one node whole: this is the engine's fold laid down in order, each removal in its turn. "
+                                        "A launch may show other files where one of its removals meets a file another node gives (build10 delta prove says whether that is so)";
             const long Limit = A.value("limit", 200);
             if (A.contains("get"))
             {
@@ -841,7 +858,7 @@ VG_COMMANDS
           Flag("no-reuse", "decode every container again, even one the old storage holds decoded by the same plugin version"), },
         { "build10 repack ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/repack/[777]\\ Quake" },
         { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
-          "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "delta3::Compress", "delta3::Seekable",
+          "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "Build::D3::Prover::State", "Build::DiffFromParent", "Build::NoteRemovals", "Build::RepackParents", "delta3::Compress", "delta3::Seekable",
           "Node10::ServedPath",
           "Build::Source::BytesOfCid", "Build::Source::KnownDecode", "Build::StoredSource::BytesOfCid", "Build::StoredSource::KnownDecode", "Build::StoredSource::WriteInto",
           "CidCache::Lookup::Open", "CidCache::Lookup::Of", "CidCache::RecipeInputs", "cidstore::Store::coded",
@@ -861,7 +878,7 @@ VG_COMMANDS
             // JSON beside them, .decoders.json, is no gen 10 node and is left out by that test alone)
             // (only names and CIDs are kept: a node is read and parsed again when its turn comes, never held, since a
             // package of a thousand big nodes would hold gigabytes of parsed JSON)
-            struct N { std::string File, Stem, Cid; std::set<std::string> Takes; };
+            struct N { std::string File, Stem, Cid; std::set<std::string> Takes; json Shape; bool Lists = false; };   // (Shape: the node but for its FILES)
             std::vector<N> Ns;
             uint64_t OldBytes = 0;
             std::vector<fs::path> Files;
@@ -910,6 +927,9 @@ VG_COMMANDS
                     for (auto It = V.begin(); It != V.end(); ++It) { if (ByCid.count(It.key()) && It.key() != X.Cid) X.Takes.insert(It.key()); Walk(It.value()); }
                 };
                 Walk(J);
+                X.Lists = J.contains("FILES") && J["FILES"].is_object();
+                J.erase("FILES");
+                X.Shape = std::move(J);
             });
             // each node's parent (decision 22: its bases, and with --diff-nodes what it is a diff from): --parents, else the
             // one package node it TAKEs
@@ -923,6 +943,18 @@ VG_COMMANDS
             }
             std::map<std::string, size_t> ByStem;
             for (size_t I = 0; I < Ns.size(); ++I) ByStem[Ns[I].Stem] = I;
+            // each node's parent, by one rule (Build::RepackParents), and what is certain to stop the run said now, before
+            // anything is built: a link whose child takes other than its linked parent, and with --diff-nodes a parent
+            // whose state cannot resolve (a node its composition reaches is not in this folder, a condition, a part, an
+            // address taken on its own)
+            const bool DiffNodes = Command::Bool(A, "diff-nodes", false);
+            std::vector<std::string> ParentStemOf;                         // (each node's parent in the package: its stem, "" none)
+            {
+                std::vector<Build::RepackNode> Rn;
+                for (const N &X : Ns) Rn.push_back({ X.Stem, X.Cid, X.Takes, X.Shape, X.Lists });
+                std::string PErr;
+                if (!Build::RepackParents(Rn, ParentOf, DiffNodes, &ParentStemOf, &PErr)) throw std::runtime_error(PErr);
+            }
             // in order: a node after what it takes and after its parent, then by name
             std::vector<size_t> Order;
             std::set<size_t> Done;
@@ -933,7 +965,7 @@ VG_COMMANDS
                 {
                     if (Done.count(I)) continue;
                     if (std::any_of(Ns[I].Takes.begin(), Ns[I].Takes.end(), [&](const std::string &C) { return !Done.count(ByCid[C]); })) continue;
-                    if (const auto P = ParentOf.find(Ns[I].Stem); P != ParentOf.end() && ByStem.count(P->second) && P->second != Ns[I].Stem && !Done.count(ByStem[P->second])) continue;
+                    if (const std::string &Ps = ParentStemOf[I]; !Ps.empty() && !Done.count(ByStem[Ps])) continue;
                     Order.push_back(I); Done.insert(I); Any = true;
                     break;
                 }
@@ -967,7 +999,11 @@ VG_COMMANDS
             // made through the records alone, each hashed against the CID its node lists. The builder is asked nothing.
             Build::D3::Prover Prover3;
             Prover3.KeepTables = ProofTables();
-            auto ProveNode = [&](const json &J, const std::string &NodeFile) {
+            // nodes whose own files are proven and whose whole state is not: not worked out (why), or worked out and held
+            // by no record (why). Each a count, and the first fifty
+            std::vector<std::string> StateNotProven, StateNotHeld;
+            uint64_t StatesHeld = 0, StatesNotProven = 0, StatesNotHeld = 0;
+            auto ProveNode = [&](const json &J, const std::string &NodeFile, bool MustHold = false) {
                 std::set<std::string> Need;
                 std::function<void(const json &)> Walk = [&](const json &V) {
                     if (V.is_array()) { for (const auto &E : V) Walk(E); return; }
@@ -985,7 +1021,16 @@ VG_COMMANDS
                 const double T2 = Now();
                 Build::D3::Prover::Result Pr;
                 std::string PErr;
-                if (Prover3.Node(NodeFile, &Pr, PErr)) Proven += Need.size();
+                bool Ok = Prover3.Node(NodeFile, &Pr, PErr);
+                // (a node written as a diff from its parent is its parent's state and a few lines: a proof that did not
+                // hold its whole state to what a launch composes has proven nothing of it)
+                if (Ok && MustHold && !Pr.StateHeld) { Ok = false; PErr = "written as a diff from its parent, and its whole state was not held" + (Pr.NotProven.empty() ? std::string() : " (" + Pr.NotProven + ")"); }
+                if (Ok)
+                {
+                    Proven += Need.size(); StatesHeld += Pr.StateHeld;
+                    if (!Pr.NotProven.empty()) { if (StatesNotProven++ < 50) StateNotProven.push_back(fs::path(NodeFile).filename().string() + ": " + Pr.NotProven); }
+                    if (!Pr.NotHeld.empty()) { if (StatesNotHeld++ < 50) StateNotHeld.push_back(fs::path(NodeFile).filename().string() + ": " + Pr.NotHeld); }
+                }
                 else { if (ProofErr.empty()) ProofErr = NodeFile + ": " + PErr; if (NotMade.size() < 10) NotMade.push_back(NodeFile); }
                 ProofS += Now() - T2;
             };
@@ -998,16 +1043,13 @@ VG_COMMANDS
             uint64_t ElseSeq = 0;
             std::map<std::string, std::tuple<std::string, std::string, uint64_t, std::string>> Elsewhere;   // a file's address, lowered -> (address, CID, size)
             vgtree::SetFrameKeep(256ull << 20);                    // (the old storage's frames: a fixed quarter GiB, not the app's 1 GiB)
-            const bool DiffNodes = Command::Bool(A, "diff-nodes", false);
-            std::vector<std::string> ParentStemOf(Ns.size());              // (each node's parent in the package, as below)
-            for (size_t I = 0; I < Ns.size(); ++I)
-            {
-                // (a parent given from outside is for a node that takes nothing: one that takes already says what it is over)
-                if (const auto P = ParentOf.find(Ns[I].Stem); P != ParentOf.end() && ByStem.count(P->second) && P->second != Ns[I].Stem && Ns[I].Takes.empty()) ParentStemOf[I] = P->second;
-                else if (Ns[I].Takes.size() == 1 && ByCid.count(*Ns[I].Takes.begin())) ParentStemOf[I] = Ns[ByCid[*Ns[I].Takes.begin()]].Stem;
-            }
+            // (the rewrites' own prover, this thread's, kept for the run: a chain of versions written over one composition
+            // works each parent out from the one before. The proofs' thread has its own)
+            Build::D3::Prover DiffProver;
+            DiffProver.KeepTables = ProofTables();
             std::map<std::string, std::string> WrittenCid;              // a node's stem -> its CID as written (its anchor's name)
             std::map<std::string, std::string> Renamed;              // a node's CID -> its CID as written (a diff, or pointed anew)
+            std::set<std::string> Diffed;                            // the nodes written as a diff from their parent: their proof must hold their whole state
             uint64_t NodeBytesBefore = 0, NodeBytesAfter = 0;
             // AHEAD: the versions after the one being committed are opened, listed and hashed on other threads (the half
             // of a commit that needs nothing of the versions before it); BEHIND: each version written is proven on a
@@ -1102,9 +1144,7 @@ VG_COMMANDS
                 if (!ReadNode(X.File, &XBytes, &XJ)) throw std::runtime_error(X.File + ": no longer reads as a gen 10 node");
                 const json Whole = XJ;                                // (the node as it was: the storage it needs)
                 NodeBytesBefore += XBytes.size();
-                std::string ParentStem;
-                if (const auto P = ParentOf.find(X.Stem); P != ParentOf.end() && ByStem.count(P->second) && P->second != X.Stem) ParentStem = P->second;
-                else if (X.Takes.size() == 1) ParentStem = Ns[ByCid[*X.Takes.begin()]].Stem;
+                const std::string ParentStem = ParentStemOf[Order[K]];
                 if (DiffNodes || !Renamed.empty())
                 {
                     std::function<json(const json &)> Point = [&](const json &V) -> json {
@@ -1117,34 +1157,17 @@ VG_COMMANDS
                     };
                     XJ = Point(XJ);
                     if (DiffNodes && !ParentStem.empty() && !XJ.contains("TAKE") && XJ.contains("FILES") && XJ["FILES"].is_object())
-                    {   // a node listing its files whole: the diff from its parent, proven to give them back
+                    {   // a node listing its files whole: the diff from its parent, proven to give them back. Refused, and
+                        // the build stops, over a parent whose state the builder or the proof does not work out, and
+                        // where a launch would lose a file the diff gives (Build::DiffFromParent says which and why)
                         const fs::path Pp = Into / (ParentStem + ".json");
-                        std::ifstream Pi(Pp, std::ios::binary);
-                        const std::string PB((std::istreambuf_iterator<char>(Pi)), {});
-                        if (PB.empty()) throw std::runtime_error(X.Stem + ": its parent " + ParentStem + " is not written yet");
-                        Build::StateRoot PS{};
-                        std::string SErr;
-                        if (!Build::NodeState(*Store, Pp.string(), &PS, &SErr)) throw std::runtime_error(X.Stem + ": its parent: " + SErr);
-                        const nlohmann::ordered_json Mf = nlohmann::ordered_json::parse(XJ["FILES"].dump());
-                        const Build::StateRoot Mine = Build::ApplyFiles(*Store, nullptr, Mf, &SErr);
-                        if (!SErr.empty()) throw std::runtime_error(X.Stem + ": its files: " + SErr);
-                        const nlohmann::ordered_json D = Build::FilesDiff(*Store, PS, Mine);
-                        const Build::StateRoot Again = Build::ApplyFiles(*Store, &PS, D, &SErr);
-                        if (!SErr.empty() || !(Again == Mine)) throw std::runtime_error(X.Stem + ": the diff from " + ParentStem + " does not give its files back");
-                        size_t Pa = 0;
-                        const std::string PCid = Cid::OfContent([&](char *B, size_t N2) { const size_t K2 = std::min(N2, PB.size() - Pa); std::memcpy(B, PB.data() + Pa, K2); Pa += K2; return K2; });
+                        std::string PCid, DErr;
+                        json D;
+                        if (!Build::DiffFromParent(*Store, Pp.string(), XJ["FILES"], &PCid, &D, &DErr, &DiffProver)) throw std::runtime_error(X.Stem + ": its parent " + ParentStem + ": " + DErr);
                         XJ["TAKE"] = json{ { PCid, true } };
                         if (D.empty()) XJ.erase("FILES");
-                        else
-                        {   // (in convert10's order, as commit writes it: by address, case folded)
-                            std::vector<std::pair<std::string, json>> Fs;
-                            for (auto It = D.begin(); It != D.end(); ++It) Fs.emplace_back(It.key(), It.value());
-                            auto Low = [](std::string S2) { std::transform(S2.begin(), S2.end(), S2.begin(), [](unsigned char C) { return std::tolower(C); }); return S2; };
-                            std::stable_sort(Fs.begin(), Fs.end(), [&](const auto &P1, const auto &P2) { return Low(P1.first) < Low(P2.first); });
-                            json F2 = json::object();
-                            for (auto &[K2, V2] : Fs) F2[K2] = std::move(V2);
-                            XJ["FILES"] = std::move(F2);
-                        }
+                        else XJ["FILES"] = std::move(D);
+                        Diffed.insert(X.Stem);
                     }
                     json Ordered = json::object();                    // (the fields in gen 10's order)
                     for (const std::string &F2 : Node10::FieldOrder()) if (XJ.contains(F2)) Ordered[F2] = XJ[F2];
@@ -1166,7 +1189,7 @@ VG_COMMANDS
                         size_t Na = 0;
                         const std::string NewCid = Cid::OfContent([&](char *B, size_t N2) { const size_t K2 = std::min(N2, XBytes.size() - Na); std::memcpy(B, XBytes.data() + Na, K2); Na += K2; return K2; });
                         (void)Uf;
-                        Proofs.Post([&ProveNode, Whole, F = Nf.string()] { ProveNode(Whole, F); });
+                        Proofs.Post([&ProveNode, Whole, F = Nf.string(), Must = Diffed.count(X.Stem) != 0] { ProveNode(Whole, F, Must); });
                         if (NewCid != X.Cid) Renamed[X.Cid] = NewCid;
                         WrittenCid[X.Stem] = NewCid;
                         continue;
@@ -1300,10 +1323,10 @@ VG_COMMANDS
                                  {"phases", { {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"node", R.NodeS}, {"translate", R.TranslateS}, {"write", R.WriteS} }} });
                 // (proven behind, on the proofs' thread: every file of the version, its map's whole state; then its line
                 // of progress on stderr, with the memory the process holds: a repack must stay small)
-                Proofs.Post([&, Whole, R, S, PrepS, Ahead, K, Extra, Stem = X.Stem, Count = Order.size()] {
+                Proofs.Post([&, Whole, R, S, PrepS, Ahead, K, Extra, Stem = X.Stem, Count = Order.size(), Must = Diffed.count(X.Stem) != 0] {
                     const uint64_t NotBefore = Named - Proven;
                     const double T3 = Now();
-                    ProveNode(Whole, R.Node);
+                    ProveNode(Whole, R.Node, Must);
                     // (memory that is the process's own, and pages of mapped files, its scratch and the bases it reads, which
                     // the kernel takes back whenever it wants memory: the two were one number, and read as all its own)
                     unsigned long long RssOwn = 0, RssFiles = 0;
@@ -1332,7 +1355,9 @@ VG_COMMANDS
             const double Built = Now() - T0;
             json Proof;
             Proofs.Drain();
-            if (Prove) Proof = { {"named", Named}, {"made_and_checked", Proven}, {"not", NotMade}, {"error", ProofErr.empty() ? json() : json(ProofErr)}, {"seconds", ProofS} };
+            if (Prove) Proof = { {"named", Named}, {"made_and_checked", Proven}, {"not", NotMade}, {"error", ProofErr.empty() ? json() : json(ProofErr)}, {"seconds", ProofS},
+                                 {"whole_states_held", StatesHeld}, {"state_not_proven", { {"count", StatesNotProven}, {"first", StateNotProven} }},
+                                 {"state_not_held", { {"count", StatesNotHeld}, {"first", StateNotHeld} }} };
             // every line of the new folder's units checked once (made and hashed): a stronger proof than the nodes' files
             // alone, and the CID cache left complete, so a later scan on this machine checks nothing again
             double ScanS = 0;

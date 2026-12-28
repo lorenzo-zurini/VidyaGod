@@ -69,6 +69,26 @@ bool WriteRecord(const Plan &P, const BaseOf &Base, const NodeOf &Node, const St
             Fill(U0, U1, true);
             Fill(B->Lower(G + "/"), B->Lower(G + "0"), true);        // ('/' + 1)
         }
+        // and, where the node's whole state is known, every file of the base that the state does not have, whether or
+        // not the node says so with a null. Down a chain of single nodes the two are one (the node's nulls are what its
+        // parent's state has and it has not, and the base's record is that state). Over a node that takes several they
+        // are not: the base's record holds that node's own files, and one of them may be covered or removed by a node
+        // it takes after itself, so no null of this node names it. The record is of the files the commit read: a node
+        // that does not compose to them is then caught by its proof, which holds the two to each other.
+        if (Node.WantState)
+        {
+            size_t Si2 = 0;
+            for (size_t Bi2 = 0; Bi2 < Bn; ++Bi2)
+            {
+                const std::string_view A = B->At(Bi2).Addr;
+                if (A.find('#') != std::string_view::npos || A.compare(0, 5, "%WHEN") == 0) continue;   // (a part of a container; a file under a condition)
+                while (Si2 < Node.State.size() && std::string_view(Node.State[Si2].Path) < A) ++Si2;
+                if (Si2 < Node.State.size() && std::string_view(Node.State[Si2].Path) == A && Node.State[Si2].Kind == 0) continue;   // (a folder or a link there is no file)
+                Drop[Bi2] = true;
+                const auto [U0, U1] = B->Under(A);
+                Fill(U0, U1, true);
+            }
+        }
         for (uint32_t I : P.Order)
         {
             const Part &X = P.Parts[I];

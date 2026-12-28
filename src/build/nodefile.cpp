@@ -89,15 +89,12 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
         }
         if (!O.Parent.empty())
         {
-            StateRoot Was{};
+            // what the folder changes of its parent, proven to give the folder back; refused over a parent whose state
+            // is not certain, or where a launch would lose a file the folder has (DiffFromParent says which and why)
             std::string PErr;
-            if (!NodeState(*Store, O.Parent, &Was, &PErr)) return Fail("the parent: " + PErr);
-            ParentCid = std::string(Base.Ix->Node());
-            const ojson D = FilesDiff(*Store, Was, Mine);
-            // proof before anything is written: the parent with this diff is exactly the folder
-            std::string AErr;
-            const StateRoot Again = ApplyFiles(*Store, &Was, D, &AErr);
-            if (!AErr.empty() || !(Again == Mine)) return Fail("the diff from the parent does not give the folder back" + (AErr.empty() ? std::string() : ": " + AErr));
+            ojson D;
+            if (!DiffFromParent(*Store, O.Parent, Mine, &ParentCid, &D, &PErr)) return Fail("the parent: " + PErr);
+            if (ParentCid != std::string(Base.Ix->Node())) return Fail("the parent: " + O.Parent + " is not the node the base was opened for");
             Files.clear();
             for (auto It = D.begin(); It != D.end(); ++It) Files.emplace_back(It.key(), It.value());
         }
@@ -146,10 +143,19 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
         std::sort(Out->Files.begin(), Out->Files.end(), [](const NodeOf::Listed &A, const NodeOf::Listed &B) { return A.Path < B.Path; });
     }
 
-    // ---- its whole state, when the builder resolves it: no TAKE, or one whole TAKE of a node of this package whose
-    // state the store has. (A node taking several has none: a launch lays its parts over one another.)
+    // ---- its whole state, when the builder resolves it: no TAKE, or one whole TAKE of the node this commit is over
+    // (its parent, whose state is asked of NodeState: kept in the store or worked out from the node files, the same
+    // either way, so that what is written never hangs on what an earlier command left in the store). (A node taking
+    // several has none: a launch lays its parts over one another.)
+    // Its record stands for that state only when its anchor holds every file of it. Over a node whose own record is
+    // its whole state that is so by construction. Over one whose record holds its own files only (it takes several:
+    // the nodes it takes hold theirs), it is so when each file of the state is one this commit read, or an entry of
+    // its base, with the state's very bytes (a file of the base's own that a node it takes after itself covers is at
+    // that address with other bytes); as a commit of a folder has them, or of a diff made from a whole listing. A
+    // node given as it is, with a few files of its own, is then written as that parent is: its own files, and no
+    // claim of a state.
     if (!Store || !NO.is_object()) return true;
-    const std::string PkgAbs = fs::absolute(Package, Ec).lexically_normal().string();
+    NoteRemovals(*Store, Out->Cid, NO);
     bool Whole = true;
     std::vector<std::string> Takes;
     StateRoot ListBase{};
@@ -157,10 +163,8 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
     if (NO.contains("TAKE") && NO["TAKE"].is_object())
     {
         for (auto It = NO["TAKE"].begin(); It != NO["TAKE"].end(); ++It) Takes.push_back(It.key());
-        std::string Sid, Where;                                    // (a node of this package: its trees are here)
         if (Takes.size() == 1 && NO["TAKE"].begin().value().is_boolean() && NO["TAKE"].begin().value().get<bool>() && !NO.contains("INTO") && !NO.contains("WHEN")
-            && Store->Get(KeyOf(KindNode, "node:" + Takes[0]), &Where) && fs::path(Where).parent_path().lexically_normal() == fs::path(PkgAbs).lexically_normal()
-            && Store->Get(KeyOf(KindNode, "nodestate:" + Takes[0]), &Sid) && ParseStateId(Sid, &ListBase)) HaveListBase = true;
+            && Base.Ix && std::string(Base.Ix->Node()) == Takes[0] && NodeState(*Store, O.Parent, &ListBase)) HaveListBase = true;
         else Whole = false;
     }
     if (!Whole) return true;
@@ -170,6 +174,36 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
         const StateRoot Listed = ApplyFiles(*Store, HaveListBase ? &ListBase : nullptr, Fs, &SErr);
         if (!SErr.empty()) return Fail(Label + ": its file list: " + SErr);
         if (R.State.empty()) R.State = StateId(Listed);
+        bool BaseWhole = true;
+        if (HaveListBase)
+        {   // (how the parent's record was written is asked of the record, the delta beside the parent's node: one
+            // written with its node's whole state names its roots, or says plain)
+            const fs::path Pn(O.Parent);
+            std::string Stem = Pn.stem().string();
+            while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
+            delta3::Reader Hr;
+            delta3::Record Hd;
+            std::string HErr;
+            Hr.head((Pn.parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz")).string(), Hd, HErr);
+            BaseWhole = Hd.plain || !Hd.roots.empty();                 // (a head that does not read says neither)
+        }
+        bool Held = true;
+        if (!BaseWhole)
+        {
+            std::unordered_map<std::string_view, const Part *> Read;
+            for (const Part &X : P.Parts) if (X.What == Part::File && !X.Dropped) Read.emplace(X.Addr, &X);
+            StateReader(*Store, Listed).ForEach([&](const StateEntry &Se) {
+                if (Se.K != StateEntry::File) return true;
+                // (the same CID: the same bytes, and so the same size)
+                if (const auto Rd = Read.find(Se.Path); Rd != Read.end()) Held = Rd->second->Cid == Se.Cid;
+                else
+                {
+                    const size_t At = Base.Ix->Find(Se.Path);
+                    Held = At != Anchor::None && Base.Ix->At(At).Cid == Se.Cid;
+                }
+                return Held; });
+        }
+        if (!Held) return true;
         Out->WantState = true;
         StateReader(*Store, Listed).ForEach([&](const StateEntry &Se) {
             Out->State.push_back({ Se.Path, Se.K == StateEntry::Link ? Se.Target : std::string(), static_cast<uint8_t>(Se.K == StateEntry::File ? 0 : Se.K == StateEntry::Folder ? 1 : 2), Se.K == StateEntry::File ? Se.Size : 0 });
