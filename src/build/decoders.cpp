@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cstring>
 #include <map>
@@ -197,6 +198,18 @@ int ReadFrom(void *Src, uint64_t At, void *Buf, size_t N)     // vg_reader's rea
 
 } // namespace
 
+// How much of a member's address names the container it is in: through its last "#ENC:" (0: a file, no member)
+static size_t MemberRoot(const std::string &Path)
+{
+    for (size_t H = Path.rfind('#'); H != std::string::npos; H = H ? Path.rfind('#', H - 1) : std::string::npos)
+    {
+        size_t C = H + 1;
+        while (C < Path.size() && (std::isupper(static_cast<unsigned char>(Path[C])) || std::isdigit(static_cast<unsigned char>(Path[C])) || Path[C] == '_')) ++C;
+        if (C > H + 1 && C < Path.size() && Path[C] == ':') return C + 1;
+    }
+    return 0;
+}
+
 std::optional<std::vector<std::vector<std::string>>> SideCandidates(const std::string &Enc, const std::string &Path)
 {
     const auto It = R().Sides.find(Enc);
@@ -215,9 +228,20 @@ std::optional<std::vector<std::vector<std::string>>> SideCandidates(const std::s
             const std::string X = Expand(T, M);
             const size_t H = X.find('#');
             const std::string File = X.substr(0, H), Mem = H == std::string::npos ? std::string() : X.substr(H);
-            const std::string Q = NormPath(!File.empty() && File[0] == '/' ? File.substr(1) : Dir.empty() ? File : Dir + "/" + File);
-            if (Q == "." || Q == ".." || Q.compare(0, 3, "../") == 0) continue;   // (never above the root)
-            Qs.push_back(Q + Mem);
+            std::string Q;
+            if (File.compare(0, 2, ":/") == 0)
+            {   // ":/x": from the root of the container the file is a member of (a console image's file system holds its
+                // own dictionary, Tears of the Kingdom 12-28); the package's root for a file that is no member
+                const std::string In = NormPath(File.substr(2));
+                if (In == "." || In == ".." || In.compare(0, 3, "../") == 0) continue;   // (never out of the container)
+                Q = Path.substr(0, MemberRoot(Path)) + In;
+            }
+            else
+            {
+                Q = NormPath(!File.empty() && File[0] == '/' ? File.substr(1) : Dir.empty() ? File : Dir + "/" + File);
+                if (Q == "." || Q == ".." || Q.compare(0, 3, "../") == 0) continue;   // (never above the root)
+            }
+            if (std::find(Qs.begin(), Qs.end(), Q + Mem) == Qs.end()) Qs.push_back(Q + Mem);   // (one place named two ways is asked once)
         }
         Out.push_back(std::move(Qs));
     }

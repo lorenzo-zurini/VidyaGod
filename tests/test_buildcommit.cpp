@@ -357,7 +357,12 @@ TEST(side_inputs_are_looked_for_where_the_rules_say)
     const auto Bi = Build::SideCandidates("BIFFKEY", "data/AREA.BIF");                 // (any case: the rule's own)
     CHECK(Bi && *Bi == V({ { "chitin.key", "data/chitin.key", "*.key", "data/*.key" } }));   // ../../ is above the root
     const auto Zs = Build::SideCandidates("ZSTDDICT", "romfs.bin#ROMFS:Model/a.bfres.zs");
-    CHECK(Zs && Zs->size() == 1 && (*Zs)[0].size() == 9 && (*Zs)[0][0] == "Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic");
+    // (first at the root of the container the file is in, then at the package's root and under romfs/)
+    CHECK(Zs && Zs->size() == 1 && (*Zs)[0].size() == 12 && (*Zs)[0][0] == "romfs.bin#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic" && (*Zs)[0][3] == "Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic");
+    const auto Zn = Build::SideCandidates("ZSTDDICT", "nand/a#b.nca#NCA:section1.romfs#ROMFS:AI/Node/x.byml.zs");   // (the innermost container's root)
+    CHECK(Zn && (*Zn)[0].size() == 12 && (*Zn)[0][2] == "nand/a#b.nca#NCA:section1.romfs#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:pack.zsdic");
+    const auto Zp = Build::SideCandidates("ZSTDDICT", "Model/a.bfres.zs");            // (no member: the package's root, asked once)
+    CHECK(Zp && (*Zp)[0].size() == 9 && (*Zp)[0][0] == "Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic");
     const auto Pk = Build::SideCandidates("XCOMPCK", "a.zip#ZIP:units/xcom.pck");      // (a member's sibling member)
     CHECK(Pk && *Pk == V({ { "a.zip#ZIP:units/xcom.tab", "a.zip#ZIP:units/xcom.TAB" } }));
     CHECK(!Build::SideCandidates("BXF", "chr/c1000.tpf"));                             // not one of its containers
@@ -614,6 +619,39 @@ TEST(a_side_inside_a_container_decoded_later_is_waited_for)
     if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree2.c_str());
     CHECK(Tree2.find("\t=\t/Model/a.bfres.zs#ZSTDDICT") != std::string::npos);   // (the changed file's content: its parent's, and a few new bytes)
     CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg", R + "/cache3"));
+    fs::remove_all(R);
+}
+
+// Teeth: the dictionary looked for at the package's root only (a console image's file system holds its own: Tears of
+// the Kingdom's 23,350 files kept whole for want of it, 28 December); a file read with another container's dictionary.
+TEST(a_dictionary_is_found_at_the_root_of_the_container_its_file_is_in)
+{
+    const std::string R = Root("sideroot");
+    std::string Dict[2], Text[2];
+    for (int D = 0; D < 2; ++D)
+    {
+        const std::string Word = D ? "_bfevfl_event_flow_node " : "_bfres_model_texture_shader ";
+        for (int I = 0; I < 200; ++I) Dict[D] += "actor_" + std::to_string(I * 7919 % 1000) + Word;
+        for (int I = 0; I < 400; ++I) Text[D] += "actor_" + std::to_string(I * 104729 % 1000) + Word + std::to_string(I) + "\n";
+        Text[D] += Noise(6000, 9 + D);
+    }
+    // the game and its update, each a pack with its own dictionary at its own root
+    fs::create_directories(R + "/b1/nand");
+    MakeZip(R + "/b1/nand/base.zip", { { "Pack/ZsDic.pack.zs", Zstd(MakeSarc({ { "zs.zsdic", Dict[0] } })) }, { "Model/a.bfres.zs", Zstd(Text[0], Dict[0]) } });
+    MakeZip(R + "/b1/nand/update.zip", { { "Pack/ZsDic.pack.zs", Zstd(MakeSarc({ { "zs.zsdic", Dict[1] } })) }, { "Event/a.bfevfl.zs", Zstd(Text[1], Dict[1]) } });
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/b1", R + "/pkg", "One", Store.get(), &Res, &Err, O));
+    CHECK(Err.empty());
+    CHECK(Res.SideMissing == 0 && Res.Refused == 0);
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Tree.find("\tnand/base.zip#ZIP:Model/a.bfres.zs#ZSTDDICT#rec\tnand/base.zip#ZIP:Pack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\n") != std::string::npos);
+    CHECK(Tree.find("\tnand/update.zip#ZIP:Event/a.bfevfl.zs#ZSTDDICT#rec\tnand/update.zip#ZIP:Pack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\n") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
 
