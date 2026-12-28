@@ -121,7 +121,7 @@ struct Plan
     // ---- while containers are decoded
     std::map<std::string, uint32_t> ByLower;                             // a part by its address, any case (the first found wins)
     std::unordered_map<std::string, std::vector<uint32_t>> MembersOf;    // "<container address>#<ENC>" -> its members
-    struct Open { uint32_t K; std::string Enc; std::shared_ptr<Flat> Bytes; bool Coded = false, Void = false; };   // (Coded: counted as decoded, its content being itself. Void: closed again, one media file inside)
+    struct Open { uint32_t K; std::string Enc; std::shared_ptr<Flat> Bytes; bool Coded = false; };   // (Coded: counted as decoded, its content being itself)
     std::vector<Open> Opens;                                             // containers read in place
     std::unordered_set<std::string> SideUsed;                            // CIDs some container reads as a side input
     std::vector<std::shared_ptr<Flat>> Held;                             // bytes the parts' windows look into

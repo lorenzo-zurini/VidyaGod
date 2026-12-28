@@ -95,21 +95,6 @@ bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, con
 bool ProveDecoded(const Candidate &C, const Decoded &D, uint64_t Size, const std::string &Cid, std::string *Error,
                   std::atomic<uint64_t> *Made = nullptr);   // (Made: counted there, by the proof itself, when it holds)
 
-// Whether a file is a picture, a sound, a film or a font: by its first bytes (H, N of them; decoders.json
-// media_magic_hex) or by its name (media_ext). Such a file is itself whatever wraps it: a container that holds one of
-// them and no other file is no archive, and stays whole (USER 12-18 and 12-27: only archives get decoded).
-bool Media(const unsigned char *H, size_t N, const std::string &Path);
-// The two halves of it: by the first bytes alone, and by the name alone (a name decides only for a file no plugin opens:
-// "x.mod" is a tracker module or a Neverwinter Nights archive).
-bool MediaBytes(const unsigned char *H, size_t N);
-bool MediaName(const std::string &Path);
-// Whether an encoding is, by what it is, one picture or one sound in a costume (decoders.json media_encs: a picture
-// codec, a head around a sound file): its files are recognised and left whole, without being decoded.
-bool MediaEnc(const std::string &Enc);
-// Whether an encoding is a stream (decoders.json stream_encs): one file under compression, encryption or a head, with
-// no name of its own. Only a stream around one picture is that picture in a costume; an archive of one file is an
-// archive (USER 12-28).
-bool StreamEnc(const std::string &Enc);
 // Whether an encoding has, in some version, a closing that keeps the original's bytes, its parse, a model or
 // corrections when no encoder of the plugin makes the container again (decoders.json fallback_encs). A large record
 // from one of them is a plugin gap (USER 12-28); from any other it is layout.

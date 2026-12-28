@@ -25,6 +25,7 @@
 #include <cstring>
 #include <vector>
 #include <zstd.h>
+#include <zlib.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -2776,61 +2777,42 @@ TEST(the_flat_cache_gives_back_what_no_wanted_anchor_names)
     fs::remove_all(R);
 }
 
-// ---- only archives are decoded (27 December; USER: "images (as in pictures, not disk images) whole, only archives get
-// decoded"): a file that holds one picture, sound, film or font and no other file is that file, in whatever costume.
+// ---- compressed files are decoded like any other container (28 December). The rule of 27 December that left a
+// container of one picture, sound, film or font whole is withdrawn (USER: "dont special case for pictures, it was only
+// an example"). What made World of Goo 2 come out 3.7 times its size decoded was a zstd encoder the plugin did not
+// have, which ZSTD 2 is. A file that IS a picture or a sound is no container, and is left alone as it always was.
 
-// Teeth: a picture as a head and a zstd frame around a texture (World of Goo 2's .image: 1,898 of them were opened and
-// stored as 5.2 GB of pixels, each read back through the plugin's model at half a megabyte a second; its proof took ten
-// hours). Beside it in the same archive, the same costume around text and around an archive: those are still opened.
-TEST(a_file_that_holds_one_picture_under_a_head_and_a_stream_stays_whole)
+// Teeth: a compressed picture left whole again, by the builder or by the rules (decoders.json had the heads of such
+// files as plain: "boyi", "BAMC"). A zstd frame of a DDS, a head and a zstd frame around a KTX texture (World of Goo 2's
+// .image, 1,898 of them), a zlib stream of an Infinity Engine sprite and a picture codec's file (X-COM's run-length
+// pictures) are decoded as the compressed text beside them is: a coded line and a content entry each. The frames are
+// made again by the plugin's encoder from their parameters alone, so their records are small and nothing is counted as
+// a plugin gap. Two heads around the same frame are both read, the frame decoded once.
+TEST(a_compressed_picture_is_decoded_like_any_other_compressed_file)
 {
-    const std::string R = Root("onemedia");
+    const std::string R = Root("pictures");
     fs::create_directories(R + "/src/game");
-    std::string Txt, Pix;
-    for (int I = 0; I < 3000; ++I) Txt += "a line of the sheet, number " + std::to_string(I * 7919 % 100003) + ", said once\n";
-    for (int I = 0; I < 3000; ++I) Pix += "pixel row " + std::to_string(I * 104729 % 100003) + " of the picture\n";
-    const std::string Ktx = std::string("\xABKTX 11\xBB\r\n\x1A\n", 12) + Pix;
-    const std::string Head("IMG1 a head of thirty-two bytes.", 32);
-    const std::string Pack = MakeSarc({ { "a.bin", Noise(5000, 91) }, { "b.bin", Noise(6000, 92) } });
-    MakeMixedZip(R + "/src/game/res.goo", { { "res/picture.image", Head + Zstd(Ktx), true }, { "res/sheet.bin", Head + Zstd(Txt), true }, { "res/pack.bin", Head + Zstd(Pack), true } });
-    auto Store = Build::Table::Open(R + "/store");
-    Build::CommitResult Res;
-    std::string Err;
-    Build::CommitOptions O; O.CacheDir = R + "/cache";
-    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "OneMedia", Store.get(), &Res, &Err, O));
-    const auto Ms = Members(Read(Res.Unit));
-    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
-    CHECK(Err.empty() && Res.Refused == 0 && Res.MediaWhole == 1);
-    CHECK(Res.MediaExamples.size() == 1 && Res.MediaExamples[0].find("res/picture.image (ZSTWRAP)") != std::string::npos);
-    // (the picture: a member of the archive and nothing more; no entry inside it)
-    CHECK(Tree.find("game/res.goo#ZIP:res/picture.image\t") != std::string::npos && Tree.find("picture.image#") == std::string::npos);
-    // (the text and the archive under the same head and stream: opened as before)
-    CHECK(Tree.find("res/sheet.bin#ZSTWRAP:data.zst#ZSTD:data\t") != std::string::npos);
-    CHECK(Tree.find("res/pack.bin#ZSTWRAP:data.zst#ZSTD:data#SARC:a.bin\t") != std::string::npos);
-    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
-    fs::remove_all(R);
-}
-
-// Teeth: the other shapes of one picture. A compressed texture (a zstd frame of a DDS: media by its first bytes) and a
-// picture codec's file (decoders.json media_encs: X-COM's run-length pictures, whose pixels have no mark and no name)
-// stay whole. An archive is an archive with one file as with two (USER 12-28: "an archive with just one file is still
-// an archive", "only real archives"): a pack of one picture is opened, and so is a pack of one sound inside a stream.
-// A compressed text is no picture and is decoded.
-TEST(one_picture_in_a_stream_stays_whole_and_an_archive_of_one_picture_is_opened)
-{
-    const std::string R = Root("onemedia2");
-    fs::create_directories(R + "/src");
-    std::string Txt, Pix;
+    std::string Txt, Pix, PixB;
     for (int I = 0; I < 3000; ++I) Txt += "a line of the manual, number " + std::to_string(I * 7919 % 100003) + ", said once\n";
     for (int I = 0; I < 3000; ++I) Pix += "texel row " + std::to_string(I * 104729 % 100003) + " of the texture\n";
+    for (int I = 0; I < 3000; ++I) PixB += "pixel row " + std::to_string(I * 7919 % 100003) + " of the second picture\n";
+    const std::string Ktx("\xABKTX 11\xBB\r\n\x1A\n", 12);
+    const std::string HeadA("IMG1 a head of thirty-two bytes.", 32), HeadB("IMG1 another head, 32 bytes too.", 32), Goo("boyi, the game's own head of 32.", 32);
     Put(R + "/src/tex.zs", Zstd(std::string("DDS |\0\0\0", 8) + Pix));
     Put(R + "/src/text.zs", Zstd(Txt));
-    Put(R + "/src/one.sarc", MakeSarc({ { "only.png", Noise(6000, 93) } }));
-    Put(R + "/src/two.sarc", MakeSarc({ { "a.png", Noise(6000, 94) }, { "b.png", Noise(5000, 95) } }));
-    // (a compressed pack of one sound: the pack is read in place inside the stream's content, so the stream's own turn
-    // sees the sound through it. A FromSoftware texture: a DCX stream around a pack of one DDS)
-    Put(R + "/src/voice.zs", Zstd(MakeBif({ std::string("OggS") + Noise(7000, 97) })));
+    MakeMixedZip(R + "/src/game/res.goo", { { "res/picture.image", Goo + Zstd(Ktx + Pix), true }, { "res/sheet.bin", HeadA + Zstd(Txt + Txt), true } });
+    {   // ("BAMCV1  ", the decoded size, a zlib stream of the sprite)
+        const std::string Bam = "BAM V1  " + PixB;
+        std::string Z(compressBound(Bam.size()), '\0');
+        uLongf Zn = Z.size();
+        CHECK(compress2(reinterpret_cast<Bytef *>(Z.data()), &Zn, reinterpret_cast<const Bytef *>(Bam.data()), Bam.size(), 9) == Z_OK);
+        std::string Head = "BAMCV1  ";
+        W(Head, Bam.size(), 4, false);
+        Put(R + "/src/sprite.bam", Head + Z.substr(0, Zn));
+    }
+    const std::string Frame = Zstd(Ktx + PixB);
+    Put(R + "/src/twin_a.image", HeadA + Frame);
+    Put(R + "/src/twin_b.image", HeadB + Frame);
     {   // (one code of 64,000 pixels, then the end code)
         std::string Spk("\xFE\xFF\x00\x7D", 4);
         Spk += Noise(64000, 96);
@@ -2841,21 +2823,34 @@ TEST(one_picture_in_a_stream_stays_whole_and_an_archive_of_one_picture_is_opened
     Build::CommitResult Res;
     std::string Err;
     Build::CommitOptions O; O.CacheDir = R + "/cache";
-    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "OneMedia2", Store.get(), &Res, &Err, O));
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Pictures", Store.get(), &Res, &Err, O));
     const auto Ms = Members(Read(Res.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\nopened %llu decoded %llu members %llu proven %llu inexact %llu\n", Tree.c_str(), (unsigned long long)Res.Opened, (unsigned long long)Res.Decoded, (unsigned long long)Res.Members, (unsigned long long)Res.ProvenDecodes, (unsigned long long)Res.InexactDecodes);
     CHECK(Err.empty() && Res.Refused == 0);
-    CHECK(Res.MediaWhole == 2);
-    CHECK(Tree.find("one.sarc#SARC:only.png\t") != std::string::npos);
-    CHECK(Tree.find("voice.zs#ZSTD:data#BIFF:") != std::string::npos);
-    for (const char *Whole : { "tex.zs", "pic.spk" })
+    // (the compressed texture: a coded line, its content an entry, as the compressed text's)
+    for (const char *Coded : { "tex.zs", "text.zs" })
     {
-        CHECK(Tree.find(std::string("\n") + Whole + "\t=\tnew\t") != std::string::npos);
-        CHECK(Tree.find(std::string(Whole) + "#") == std::string::npos);
+        CHECK(Tree.find(std::string("\n") + Coded + "\t=\tZSTD/") != std::string::npos);
+        CHECK(Tree.find(std::string(Coded) + "#ZSTD:data\t") != std::string::npos);
     }
-    CHECK(Tree.find("two.sarc#SARC:a.png\t") != std::string::npos && Tree.find("two.sarc#SARC:b.png\t") != std::string::npos);
-    CHECK(Tree.find("\ntext.zs\t=\tZSTD/") != std::string::npos && Tree.find("text.zs#ZSTD:data\t") != std::string::npos);
+    {   // (its record: the encoder's parameters, a few bytes against a frame of thousands)
+        const size_t A = Tree.find("\ntex.zs#ZSTD#rec\t");
+        const uint64_t Rec = A == std::string::npos ? UINT64_MAX : std::stoull(Tree.substr(A + 16));
+        CHECK(Rec < 256 && Rec * 50 < Read(R + "/src/tex.zs").size());
+    }
+    CHECK(Res.InexactDecodes == 0 && Res.InexactExamples.empty());
+    // (the head and the stream around a texture are opened as they are around a text)
+    CHECK(Tree.find("game/res.goo#ZIP:res/picture.image#ZSTWRAP:data.zst#ZSTD:data\t") != std::string::npos);
+    CHECK(Tree.find("game/res.goo#ZIP:res/sheet.bin#ZSTWRAP:data.zst#ZSTD:data\t") != std::string::npos);
+    // (the twins: each head read in place, the second's frame the first's, its content and record with it)
+    CHECK(Tree.find("\ntwin_a.image#ZSTWRAP:data.zst\t") != std::string::npos && Tree.find("\t=\tZSTD/2\t7303\ttwin_a.image#ZSTWRAP:data.zst#ZSTD\t") != std::string::npos);
+    CHECK(Tree.find("\t=\t./twin_a.image#ZSTWRAP:data.zst\t0..") != std::string::npos && Tree.find("\ntwin_b.image#ZSTWRAP:data.zst#ZSTD:data\t") != std::string::npos);
+    // (read in place: the four heads. Decoded, each made again by its encoder and held to its CID: the archive, the
+    // sprite, the picture codec's file and five frames, the twins' one once)
+    CHECK(Res.Opened == 4 && Res.Decoded == 8 && Res.ProvenDecodes == 8 && Res.ReusedDecodes == 0);
+    CHECK(Tree.find("\npic.spk\t=\tUFOSPK/") != std::string::npos && Tree.find("pic.spk#UFOSPK:image\t") != std::string::npos);
+    CHECK(Tree.find("\nsprite.bam\t=\tZLIBWRAP/") != std::string::npos && Tree.find("sprite.bam#ZLIBWRAP:data\t") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -2880,10 +2875,10 @@ std::string MakeFsh(const std::vector<std::pair<std::string, std::string>> &Imag
 }
 }
 
-// Teeth: a decode whose record holds the original's choices passing for a clean one (World of Goo 2's zstd frames,
-// made by an encoder none of ours is: the record as large as the frame, the package 3.7 times its size; USER 12-28:
-// "remove the fallback ... consider such a case a plugin gap"). A frame of the level our encoder makes is exact and is
-// not counted; one of another level is closed by the plugin's model, and is counted and named.
+// Teeth: a decode whose record holds the original's choices passing for a clean one (USER 12-28: "remove the fallback
+// ... consider such a case a plugin gap"). A Yaz0 stream no encoder makes (its copies chosen by dice) is closed from
+// what the plugin keeps of its choices, a record a sixth of the stream's size: counted and named. A zstd frame our encoder
+// makes again is exact and is not counted, nor is a pack of many small files, whose large record is only layout.
 TEST(a_decode_whose_record_is_large_against_its_container_is_counted_as_a_plugin_gap)
 {
     const std::string R = Root("inexact");
@@ -2891,12 +2886,35 @@ TEST(a_decode_whose_record_is_large_against_its_container_is_counted_as_a_plugin
     std::string Text;
     for (int I = 0; I < 20000; ++I) Text += "line " + std::to_string((I * 104729) % 100003) + " of a table, with words that come back: actor model texture shader\n";
     Put(R + "/src/exact.zs", Zstd(Text));
-    {
-        std::string Out(ZSTD_compressBound(Text.size()), '\0');
-        const size_t N = ZSTD_compress(Out.data(), Out.size(), Text.data(), Text.size(), 5);
-        CHECK(!ZSTD_isError(N));
-        Out.resize(ZSTD_isError(N) ? 0 : N);
-        Put(R + "/src/other.zs", Out);
+    {   // (the head, then groups of a flag byte and eight chunks. After a start of literals each chunk is, as the dice
+        // fall, the text's next byte or a copy of any length from any distance back: the decoded file is whatever
+        // those copies give, and no matcher looking for the best copy chooses them)
+        const size_t Groups = 4000;
+        const std::string Dice = Noise(Groups * 8 * 3, 97);
+        std::string Body;
+        uint64_t Made = 0;
+        size_t Lit = 0;
+        for (size_t G = 0; G < Groups; ++G)
+        {
+            unsigned char Flags = 0;
+            std::string Chunks;
+            for (int Bit = 0; Bit < 8; ++Bit)
+            {
+                const size_t At = (G * 8 + Bit) * 3;
+                const unsigned D0 = static_cast<unsigned char>(Dice[At]), D1 = static_cast<unsigned char>(Dice[At + 1]), D2 = static_cast<unsigned char>(Dice[At + 2]);
+                if (Made < 64 || D0 % 2) { Flags |= static_cast<unsigned char>(0x80 >> Bit); Chunks += Text[Lit++]; ++Made; continue; }
+                const uint64_t Dist = 1 + (D1 | (D2 & 0x0F) << 8) % std::min<uint64_t>(Made, 4096), Len = 3 + (D2 >> 4) % 15;
+                Chunks += static_cast<char>((Len - 2) << 4 | (Dist - 1) >> 8);
+                Chunks += static_cast<char>((Dist - 1) & 0xFF);
+                Made += Len;
+            }
+            Body += static_cast<char>(Flags);
+            Body += Chunks;
+        }
+        std::string Yaz = "Yaz0";
+        W(Yaz, Made, 4, true);
+        Yaz += std::string(8, '\0');
+        Put(R + "/src/dice.szs", Yaz + Body);
     }
     {   // (a pack of many small files: its record, their names and places, is large against it, and is only layout)
         std::vector<std::pair<std::string, std::string>> Small;
@@ -2911,21 +2929,57 @@ TEST(a_decode_whose_record_is_large_against_its_container_is_counted_as_a_plugin
     {   // (the pack's record is indeed over both bounds)
         const auto Ms0 = Members(Read(Res.Unit));
         const std::string Tree0 = Ms0.empty() ? std::string() : Ms0[0].Data;
+        if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree0.c_str());
         const size_t A = Tree0.find("\nmany.sarc#SARC#rec\t");
         const uint64_t Rec = A == std::string::npos ? 0 : std::stoull(Tree0.substr(A + 19));
         if (getenv("VG_SHOW_TREE")) fprintf(stderr, "sarc record %llu of %zu\n", (unsigned long long)Rec, Read(R + "/src/many.sarc").size());
         CHECK(Rec > 4096 && Rec * 50 > Read(R + "/src/many.sarc").size());
     }
-    if (getenv("VG_SHOW_TREE")) { fprintf(stderr, "err %s decoded %llu refused %llu inexact %llu bytes %llu\n", Err.c_str(), (unsigned long long)Res.Decoded, (unsigned long long)Res.Refused, (unsigned long long)Res.InexactDecodes, (unsigned long long)Res.InexactRecordBytes); for (const auto &E : Res.InexactExamples) fprintf(stderr, "inexact: %s\n", E.c_str()); }
+    if (getenv("VG_SHOW_TREE")) { fprintf(stderr, "err %s decoded %llu refused %llu inexact %llu bytes %llu\n", Err.c_str(), (unsigned long long)Res.Decoded, (unsigned long long)Res.Refused, (unsigned long long)Res.InexactDecodes, (unsigned long long)Res.InexactRecordBytes); for (const auto &E : Res.InexactExamples) fprintf(stderr, "inexact: %s\n", E.c_str()); for (const auto &E : Res.RefusedExamples) fprintf(stderr, "refused: %s\n", E.c_str()); }
     CHECK(Err.empty() && Res.Refused == 0 && Res.Decoded == 3);
     CHECK(Res.InexactDecodes == 1 && Res.InexactRecordBytes > 4096);
-    CHECK(Res.InexactExamples.size() == 1 && Res.InexactExamples[0].find("other.zs (ZSTD: a record of ") == 0);
+    CHECK(Res.InexactExamples.size() == 1 && Res.InexactExamples[0].find("dice.szs (YAZ0: a record of ") == 0);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
 
-// Teeth: a texture set left whole because its name says picture (.fsh was plain by name), or a set of one texture
-// taken for a picture in a costume (USER 12-28: "open", and "an archive with just one file is still an archive").
+// Teeth: the rules' "versions" key ignored (decoders.json: ZSTD and ZSTDDICT name version 2 alone; USER 12-28: no
+// fallback). A frame no exact encoder makes is refused, not closed by an older version's model: version 1 would read a
+// frame of a level none of our encoders has to its sequences and keep them, a record as large as the frame. The file
+// stays whole, the refusal names it, and the frame our encoder makes beside it is decoded.
+TEST(a_frame_no_exact_encoder_makes_is_refused_not_closed_by_an_older_versions_model)
+{
+    const std::string R = Root("versions");
+    fs::create_directories(R + "/src");
+    std::string Text;
+    for (int I = 0; I < 20000; ++I) Text += "line " + std::to_string((I * 104729) % 100003) + " of a table, with words that come back: actor model texture shader\n";
+    Put(R + "/src/exact.zs", Zstd(Text));
+    {
+        std::string Out(ZSTD_compressBound(Text.size()), '\0');
+        const size_t N = ZSTD_compress(Out.data(), Out.size(), Text.data(), Text.size(), 5);
+        CHECK(!ZSTD_isError(N));
+        Out.resize(ZSTD_isError(N) ? 0 : N);
+        Put(R + "/src/other.zs", Out);
+    }
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Versions", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) { fprintf(stderr, "%s\nerr %s decoded %llu refused %llu inexact %llu\n", Tree.c_str(), Err.c_str(), (unsigned long long)Res.Decoded, (unsigned long long)Res.Refused, (unsigned long long)Res.InexactDecodes); for (const auto &E : Res.RefusedExamples) fprintf(stderr, "refused: %s\n", E.c_str()); }
+    CHECK(Err.empty() && Res.Decoded == 1 && Res.Refused == 1);
+    CHECK(Res.RefusedExamples.size() == 1 && Res.RefusedExamples[0].find("other.zs: ") == 0);
+    CHECK(Tree.find("\nother.zs\t=\tnew\t") != std::string::npos && Tree.find("other.zs#") == std::string::npos);
+    CHECK(Tree.find("\nexact.zs\t=\tZSTD/2\t") != std::string::npos && Tree.find("exact.zs#ZSTD:data\t") != std::string::npos);
+    CHECK(Res.InexactDecodes == 0);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: a texture set left whole because its name says picture (.fsh was plain by name until 28 December; USER:
+// "open", and "an archive with just one file is still an archive"): a set of one texture is opened as a set of three is.
 TEST(a_texture_set_is_opened_whether_it_holds_one_texture_or_several)
 {
     const std::string R = Root("fsh");
@@ -2941,7 +2995,6 @@ TEST(a_texture_set_is_opened_whether_it_holds_one_texture_or_several)
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
     if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
     CHECK(Err.empty() && Res.Refused == 0);
-    CHECK(Res.MediaWhole == 0);
     CHECK(Tree.find("logo.fsh#EASHPI:tp00\t") != std::string::npos);
     for (const char *Tex : { "tp00", "skcd", "seat" }) CHECK(Tree.find(std::string("stadium.fsh#EASHPI:") + Tex + "\t") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
@@ -2990,92 +3043,73 @@ std::string MakeIsoOfOneFile(const std::string &Name, const std::string &Data)
 }
 }
 
-// Teeth: a disc image is absorbed whatever it holds (USER: "images (as in pictures, not disk images) whole"): a disc
-// whose only file is a film is still a disc, read in place, its file a member. Without the exemption the one-media rule
-// would leave it whole, like a head around a sound.
-TEST(a_disc_image_of_one_film_is_still_absorbed)
+// Teeth: an archive or a disc judged by what it holds. An archive is opened with one file as with many (USER 12-28:
+// "an archive with just one file is still an archive"), a picture or not, and so is one inside a stream or named like a
+// tracker module. A disc image is absorbed whatever is on it: a disc of one film is read in place, the film a member
+// and no container; a disc of one compressed picture is read in place and the picture decoded inside it, as it is
+// inside an archive. Each decode kept is made again by its plugin's encoder and held to its CID by the builder itself.
+TEST(an_archive_of_one_picture_is_opened_and_a_disc_of_one_film_is_absorbed)
 {
-    const std::string R = Root("discmedia");
+    const std::string R = Root("onefile");
     fs::create_directories(R + "/src");
-    Put(R + "/src/film.iso", MakeIsoOfOneFile("INTRO.OGG", std::string("OggS") + Noise(9000, 98)));
-    auto Store = Build::Table::Open(R + "/store");
-    Build::CommitResult Res;
-    std::string Err;
-    Build::CommitOptions O; O.CacheDir = R + "/cache";
-    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "DiscMedia", Store.get(), &Res, &Err, O));
-    const auto Ms = Members(Read(Res.Unit));
-    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
-    CHECK(Err.empty() && Res.Refused == 0 && Res.MediaWhole == 0 && Res.Opened == 1);
-    CHECK(Tree.find("film.iso#ISO9660:INTRO.OGG\t") != std::string::npos);
-    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
-    fs::remove_all(R);
-}
-
-// Teeth (the review of 27 December): the rule followed all the way, and no further (USER 12-28: only streams). An
-// archive read in place whose one file is a picture in a stream stays open, the picture whole inside it. Two pictures of different heads around the same
-// stream are both left whole, though only the first stream is looked into. A disc whose one file is such a picture
-// stays a disc: the picture whole, the disc absorbed. And a name alone does not make a file media: an archive named
-// like a tracker module is opened.
-TEST(the_one_media_rule_is_followed_up_through_packs_across_copies_and_stops_at_a_disc)
-{
-    const std::string R = Root("onemedia3");
-    fs::create_directories(R + "/src");
-    std::string PixA, PixB, PixC;
+    std::string PixA, PixC;
     for (int I = 0; I < 3000; ++I) PixA += "pixel row " + std::to_string(I * 104729 % 100003) + " of the first picture\n";
-    for (int I = 0; I < 3000; ++I) PixB += "pixel row " + std::to_string(I * 7919 % 100003) + " of the second picture\n";
     for (int I = 0; I < 3000; ++I) PixC += "pixel row " + std::to_string((I * 104729 + 17) % 100003) + " of the third picture\n";
-    const std::string Ktx("\xABKTX 11\xBB\r\n\x1A\n", 12);
-    const std::string HeadA("IMG1 a head of thirty-two bytes.", 32), HeadB("IMG1 another head, 32 bytes too.", 32);
-    MakeMixedZip(R + "/src/onepack.zip", { { "tex.image", HeadA + Zstd(Ktx + PixA), true } });
-    const std::string Frame = Zstd(Ktx + PixB);
-    Put(R + "/src/twin_a.image", HeadA + Frame);
-    Put(R + "/src/twin_b.image", HeadB + Frame);
-    Put(R + "/src/disc.iso", MakeIsoOfOneFile("PIC.TEX", HeadA + Zstd(Ktx + PixC)));
+    const std::string Ktx("\xABKTX 11\xBB\r\n\x1A\n", 12), Head("IMG1 a head of thirty-two bytes.", 32);
+    Put(R + "/src/one.sarc", MakeSarc({ { "only.png", std::string("\x89PNG\r\n\x1A\n", 8) + Noise(6000, 93) } }));
+    Put(R + "/src/two.sarc", MakeSarc({ { "a.png", Noise(6000, 94) }, { "b.png", Noise(5000, 95) } }));
+    // (a compressed pack of one sound. A FromSoftware texture is the like: a DCX stream around a pack of one DDS)
+    Put(R + "/src/voice.zs", Zstd(MakeBif({ std::string("OggS") + Noise(7000, 97) })));
+    MakeMixedZip(R + "/src/onepack.zip", { { "tex.image", Head + Zstd(Ktx + PixA), true } });
     MakeMixedZip(R + "/src/holder.zip", { { "pack.it", MakeSarc({ { "a.bin", Noise(5000, 101) }, { "b.bin", Noise(6000, 102) } }), true } });
+    Put(R + "/src/film.iso", MakeIsoOfOneFile("INTRO.OGG", std::string("OggS") + Noise(9000, 98)));
+    Put(R + "/src/disc.iso", MakeIsoOfOneFile("PIC.TEX", Head + Zstd(Ktx + PixC)));
     auto Store = Build::Table::Open(R + "/store");
     Build::CommitResult Res;
     std::string Err;
     Build::CommitOptions O; O.CacheDir = R + "/cache";
-    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "OneMedia3", Store.get(), &Res, &Err, O));
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "OneFile", Store.get(), &Res, &Err, O));
     const auto Ms = Members(Read(Res.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\nmedia %llu opened %llu decoded %llu members %llu\n", Tree.c_str(), (unsigned long long)Res.MediaWhole, (unsigned long long)Res.Opened, (unsigned long long)Res.Decoded, (unsigned long long)Res.Members);
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\nopened %llu decoded %llu members %llu proven %llu reused %llu\n", Tree.c_str(), (unsigned long long)Res.Opened, (unsigned long long)Res.Decoded, (unsigned long long)Res.Members, (unsigned long long)Res.ProvenDecodes, (unsigned long long)Res.ReusedDecodes);
     CHECK(Err.empty() && Res.Refused == 0);
-    if (getenv("VG_SHOW_TREE")) for (const std::string &E : Res.MediaExamples) fprintf(stderr, "left whole: %s\n", E.c_str());
-    CHECK(Res.MediaWhole == 4);
-    CHECK(Tree.find("onepack.zip#ZIP:tex.image\t") != std::string::npos && Tree.find("tex.image#") == std::string::npos);
-    for (const char *Whole : { "twin_a.image", "twin_b.image" })
-    {
-        CHECK(Tree.find(std::string("\n") + Whole + "\t=\tnew\t") != std::string::npos);
-        CHECK(Tree.find(std::string(Whole) + "#") == std::string::npos);
-    }
-    CHECK(Tree.find("disc.iso#ISO9660:PIC.TEX\t") != std::string::npos && Tree.find("PIC.TEX#") == std::string::npos);
+    CHECK(Tree.find("one.sarc#SARC:only.png\t") != std::string::npos && Tree.find("only.png#") == std::string::npos);
+    CHECK(Tree.find("two.sarc#SARC:a.png\t") != std::string::npos && Tree.find("two.sarc#SARC:b.png\t") != std::string::npos);
+    CHECK(Tree.find("voice.zs#ZSTD:data#BIFF:") != std::string::npos);
+    CHECK(Tree.find("onepack.zip#ZIP:tex.image#ZSTWRAP:data.zst#ZSTD:data\t") != std::string::npos);
     CHECK(Tree.find("holder.zip#ZIP:pack.it#SARC:a.bin\t") != std::string::npos);
-    // (what stays open: the disc, the holder with its archive, and the archive of one picture; nothing is counted for
-    // the pictures' heads, closed again)
-    CHECK(Res.Opened == 1 && Res.Decoded == 3 && Res.Members == 4);
-    // (each decode kept was made again by its plugin's encoder and held to its CID by the builder itself: the holder, its
-    // archive, and the archive of one picture. The four pictures' streams, decoded only to be looked at, were not)
-    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "proven %llu reused %llu\n", (unsigned long long)Res.ProvenDecodes, (unsigned long long)Res.ReusedDecodes);
-    CHECK(Res.ProvenDecodes == 3 && Res.ReusedDecodes == 0);
+    CHECK(Tree.find("film.iso#ISO9660:INTRO.OGG\t") != std::string::npos && Tree.find("INTRO.OGG#") == std::string::npos);
+    CHECK(Tree.find("disc.iso#ISO9660:PIC.TEX#ZSTWRAP:data.zst#ZSTD:data\t") != std::string::npos);
+    // (read in place: the two discs, the two heads and the pack of one sound. Decoded: the three archives of files, the
+    // archive inside one of them, the two zip archives and three frames, the sound pack's among them)
+    CHECK(Res.Opened == 5 && Res.Decoded == 8 && Res.Members == 10);
+    CHECK(Res.ProvenDecodes == 8 && Res.ReusedDecodes == 0);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
 
-// Teeth: the same over versions. A picture in a stream that changes in the next version is stored whole again there
-// (nothing of it was decoded for the new one to be matched against), an unchanged one is not stored again, and every
-// file of both versions is made.
-TEST(a_picture_left_whole_is_whole_in_the_next_version_too)
+// Teeth: the same over versions. A compressed picture that changes by a few rows is, in the next version, a few rows
+// over its parent's decoded content: the new frame is made by the plugin from that content and is not stored. Left
+// whole, the new frame would be stored again in full, nothing of it being like the old frame's bytes. An unchanged
+// picture is not stored again, and every file of both versions is made.
+TEST(a_compressed_picture_that_changes_is_a_delta_over_its_parents_decoded_content)
 {
-    const std::string R = Root("onemedia4");
+    const std::string R = Root("picversions");
     fs::create_directories(R);
     const std::string Ktx("\xABKTX 11\xBB\r\n\x1A\n", 12), Head("IMG1 a head of thirty-two bytes.", 32);
-    auto Pix = [](int Seed) { std::string S; for (int I = 0; I < 3000; ++I) S += "pixel row " + std::to_string((I * 104729 + Seed) % 100003) + " of a picture\n"; return S; };
-    const std::string Same = Head + Zstd(Ktx + Pix(1)), One = Head + Zstd(Ktx + Pix(2)), Two = Head + Zstd(Ktx + Pix(3));
+    auto Pix = [](int Seed, int Changed) {
+        std::string S;
+        for (int I = 0; I < 3000; ++I) S += "pixel row " + std::to_string((I * 104729 + Seed + (I % 500 == 7 ? Changed : 0)) % 100003) + " of a picture\n";
+        return S;
+    };
+    const std::string Same = Head + Zstd(Ktx + Pix(1, 0)), One = Head + Zstd(Ktx + Pix(2, 0)), Two = Head + Zstd(Ktx + Pix(2, 31));
+    {   // (the two frames share next to nothing as bytes: the change is early, and the stream's codes differ from there on)
+        size_t Alike = 0;
+        for (size_t I = 0; I < std::min(One.size(), Two.size()); ++I) Alike += One[I] == Two[I];
+        CHECK(Alike < One.size() / 4);
+    }
     auto Store = Build::Table::Open(R + "/store");
     std::string Prev;
-    std::vector<Build::CommitResult> Rs;
     for (int V = 0; V < 2; ++V)
     {
         fs::remove_all(R + "/v");
@@ -3089,13 +3123,14 @@ TEST(a_picture_left_whole_is_whole_in_the_next_version_too)
         const auto Ms = Members(Read(Res.Unit));
         const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
         if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
-        CHECK(Tree.find(".image#") == std::string::npos);
+        CHECK(Tree.find("res/changes.image#ZSTWRAP:data.zst#ZSTD:data\t") != std::string::npos);
         uint64_t Stored = 0;
         for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
         if (getenv("VG_SHOW_TREE")) fprintf(stderr, "version %d stored %llu, the changed picture %zu\n", V, (unsigned long long)Stored, Two.size());
-        if (V) CHECK(Stored > Two.size() * 9 / 10 && Stored < Two.size() + 2500);
+        // (the changed picture's content: a few new bytes between stretches of the parent's content, not a frame stored again)
+        if (V) CHECK(Tree.find("\t/game/res.goo#ZIP:res/changes.image#ZSTWRAP:data.zst#ZSTD:data\t") != std::string::npos);
+        if (V) CHECK(Stored < Two.size() / 4);
         CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2-" + std::to_string(V)));
-        Rs.push_back(Res);
         Prev = Res.Node;
     }
     fs::remove_all(R);
@@ -3103,7 +3138,7 @@ TEST(a_picture_left_whole_is_whole_in_the_next_version_too)
 
 // Teeth: the builder's own proof of a decode, apart from the decode (ProveDecoded). A container decoded without a proof
 // is made again by its plugin's encoder and its bytes held to the CID asked for: the right one passes, any other is
-// refused with what the rebuild made. (The proof used to be the tail of the decode; it now runs after the look inside.)
+// refused with what the rebuild made. (The proof used to be the tail of the decode; it now runs once its members are found.)
 TEST(a_decode_is_proven_against_the_containers_cid_and_refused_against_another)
 {
     const std::string R = Root("prove");

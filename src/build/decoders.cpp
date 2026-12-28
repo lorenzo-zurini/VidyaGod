@@ -27,14 +27,12 @@ struct Rules
     uint64_t Min = 4096;
     unsigned Depth = 8;
     std::vector<std::pair<std::string, bool>> Decoders;       // (encoding, list-only), best first
+    std::map<std::string, std::set<uint32_t>> Versions;       // an encoding whose row names its versions: only those are tried
     std::map<std::string, std::vector<std::string>> EncExt;
     std::vector<std::string> PlainMagic, PlainExt, UndecodedExt;
     std::vector<std::pair<std::string, std::string>> UndecodedMagic, Unreadable;
     std::set<std::string> ImageEncs, SideAbsentNone;
-    struct Pattern { std::string Bytes, Care; };              // (Care: 1 where the byte counts)
-    std::vector<Pattern> MediaMagic;
-    std::vector<std::string> MediaExt;
-    std::set<std::string> MediaEncs, StreamEncs, FallbackEncs;
+    std::set<std::string> FallbackEncs;
     struct JoinRow { std::regex Pattern; std::vector<std::string> Next; uint64_t Start = 2, End = UINT64_MAX; };
     std::vector<std::pair<std::string, std::vector<JoinRow>>> Joins;   // (encoding, its rows in order), in the file's order
     struct SideRule { std::regex Pattern; std::vector<std::vector<std::string>> Slots; bool ByName = false; };   // (ByName: the plugin cannot tell its file by its bytes; the name picks it)
@@ -46,7 +44,13 @@ struct Rules
         auto Unhex = [](const std::string &H) { std::string B; for (size_t I = 0; I + 1 < H.size(); I += 2) B += static_cast<char>(std::stoi(H.substr(I, 2), nullptr, 16)); return B; };
         Min = J["decode_min"].get<uint64_t>();
         Depth = J["decode_depth"].get<unsigned>();
-        for (const auto &D : J["decoders"]) Decoders.emplace_back(D["enc"].get<std::string>(), D["mode"] == "list");
+        for (const auto &D : J["decoders"])
+        {
+            Decoders.emplace_back(D["enc"].get<std::string>(), D["mode"] == "list");
+            // ("versions": the plugin versions the builder may use. USER 12-28: no fallback. A version that models or keeps
+            // what it cannot make again is not tried behind a newer one that is exact or refuses: ZSTD 1 behind ZSTD 2)
+            if (D.contains("versions")) for (const auto &V : D["versions"]) Versions[D["enc"].get<std::string>()].insert(V.get<uint32_t>());
+        }
         for (auto It = J["enc_ext"].begin(); It != J["enc_ext"].end(); ++It) EncExt[It.key()] = It.value().get<std::vector<std::string>>();
         for (const auto &H : J["plain_magic_hex"]) PlainMagic.push_back(Unhex(H.get<std::string>()));
         PlainExt = J["plain_ext"].get<std::vector<std::string>>();
@@ -54,21 +58,6 @@ struct Rules
         for (const auto &M : J["undecoded_magic"]) UndecodedMagic.emplace_back(Unhex(M["hex"].get<std::string>()), M["type"].get<std::string>());
         for (const auto &U : J["unreadable"]) Unreadable.emplace_back(U["enc"].get<std::string>(), U["message"].get<std::string>());
         for (const auto &E : J["image_encs"]) ImageEncs.insert(E.get<std::string>());
-        for (const auto &H : J["media_magic_hex"])
-        {   // (hex from byte 0, ".." for a byte that may be anything)
-            const std::string X = H.get<std::string>();
-            Pattern Pt;
-            for (size_t I = 0; I + 1 < X.size(); I += 2)
-            {
-                const bool Any = X[I] == '.';
-                Pt.Bytes += Any ? '\0' : static_cast<char>(std::stoi(X.substr(I, 2), nullptr, 16));
-                Pt.Care += Any ? '\0' : '\1';
-            }
-            MediaMagic.push_back(std::move(Pt));
-        }
-        MediaExt = J["media_ext"].get<std::vector<std::string>>();
-        for (const auto &E : J["media_encs"]) MediaEncs.insert(E.get<std::string>());
-        for (const auto &E : J["stream_encs"]) StreamEncs.insert(E.get<std::string>());
         for (const auto &E : J["fallback_encs"]) FallbackEncs.insert(E.get<std::string>());
         // (Python's re syntax as the migration proved it; these patterns read alike as ECMAScript)
         for (auto It = J["side_rules"].begin(); It != J["side_rules"].end(); ++It)
@@ -257,29 +246,6 @@ bool SideProvider(const std::string &Path)
     return std::any_of(R().SideProviders.begin(), R().SideProviders.end(), [&](const std::regex &X) { return std::regex_search(Path, X); });
 }
 
-bool MediaBytes(const unsigned char *H, size_t N)
-{
-    for (const auto &M : R().MediaMagic)
-    {
-        if (N < M.Bytes.size()) continue;
-        bool Is = true;
-        for (size_t I = 0; I < M.Bytes.size() && Is; ++I) Is = !M.Care[I] || H[I] == static_cast<unsigned char>(M.Bytes[I]);
-        if (Is) return true;
-    }
-    return false;
-}
-
-bool MediaName(const std::string &Path)
-{
-    const std::string L = Lower(Path);
-    for (const auto &E : R().MediaExt) if (EndsWith(L, E)) return true;
-    return false;
-}
-
-bool Media(const unsigned char *H, size_t N, const std::string &Path) { return MediaBytes(H, N) || MediaName(Path); }
-
-bool MediaEnc(const std::string &Enc) { return R().MediaEncs.count(Enc) != 0; }
-bool StreamEnc(const std::string &Enc) { return R().StreamEncs.count(Enc) != 0; }
 bool FallbackEnc(const std::string &Enc) { return R().FallbackEncs.count(Enc) != 0; }
 
 std::vector<JoinSet> JoinSets(const std::string &Name, size_t Most)
@@ -376,7 +342,9 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path,
             if (std::none_of(It->second.begin(), It->second.end(), [&](const std::string &E) { return EndsWith(L, E); })) continue;
         // every version of this encoding the build has, newest first
         std::vector<const vg_plugin *> Ps;
-        for (const vg_plugin *const *P = vg_plugins; *P; ++P) if (Enc == (*P)->name) Ps.push_back(*P);
+        const auto Allowed = R().Versions.find(Enc);
+        for (const vg_plugin *const *P = vg_plugins; *P; ++P)
+            if (Enc == (*P)->name && (Allowed == R().Versions.end() || Allowed->second.count((*P)->version))) Ps.push_back(*P);
         std::sort(Ps.begin(), Ps.end(), [](const vg_plugin *A, const vg_plugin *X) { return A->version > X->version; });
         for (const vg_plugin *P : Ps)
         {

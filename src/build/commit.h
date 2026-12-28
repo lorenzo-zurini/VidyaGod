@@ -46,8 +46,6 @@ struct CommitResult
     uint64_t Probed = 0;                                // side providers the package made already, opened again for their members
     uint64_t JoinedSets = 0;                            // sets of volumes joined into one entry and decoded as one (an installer's slices, a RAR's volumes)
     std::vector<std::string> RefusedExamples, UndecodedExamples;
-    uint64_t MediaWhole = 0;                            // files a plugin reads that hold one picture, sound, film or font and no other file: left whole
-    std::vector<std::string> MediaExamples;
     // PLUGIN GAPS (USER 12-28: "remove the fallback ... consider such a case a plugin gap"): containers decoded with a
     // record large against the container (over 4 KiB and over 2% of it), by an encoding that has such a fallback
     // (decoders.json fallback_encs): the record holds the original's bytes, its parse or its choices, because no

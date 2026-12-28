@@ -402,7 +402,7 @@ VG_COMMANDS
           "Build::Resolve", "Build::Plan::Add", "Build::Plan::SetPieces", "Build::StoreNew", "Build::MakeNode", "Build::WriteRecord",
           "Build::KnownByRecipe", "Build::Forget", "Build::Arena::Take", "Build::Arena::Open", "Build::Arena::Writer::Write", "Build::Arena::Writer::Finish",
           "Build::Arena::Where", "Build::Arena::Used", "Build::Arena::Keep", "Build::PlainScratch", "Build::WriteLayout", "Build::ReadLayout", "Build::BaseOf::Spans",
-          "Build::Source::WriteInto", "Build::BootId", "Build::AnchorId", "Build::Arena::Release", "Build::Arena::KeepOnly", "Build::Arena::OnDisk", "Build::CloseAgain", "Build::OpenFlat", "Build::CutRings", "Build::Media", "Build::MediaBytes", "Build::MediaName", "Build::MediaEnc", "Build::StreamEnc", "Build::FallbackEnc", "Build::DiscEnc", "Build::ProveDecoded", "Build::JoinSets", "Build::Recognises", "Build::SetPhase", "Build::PhaseNow", "Build::PhaseOwner::PhaseOwner", "Build::PhaseOwner::~PhaseOwner", "Build::Gather::Append", "Build::Gather::Finish", "Build::Gather::Size",
+          "Build::Source::WriteInto", "Build::BootId", "Build::AnchorId", "Build::Arena::Release", "Build::Arena::KeepOnly", "Build::Arena::OnDisk", "Build::CloseAgain", "Build::OpenFlat", "Build::CutRings", "Build::FallbackEnc", "Build::DiscEnc", "Build::ProveDecoded", "Build::JoinSets", "Build::Recognises", "Build::SetPhase", "Build::PhaseNow", "Build::PhaseOwner::PhaseOwner", "Build::PhaseOwner::~PhaseOwner", "Build::Gather::Append", "Build::Gather::Finish", "Build::Gather::Size",
           "Build::Anchor::Node", "Build::Anchor::Under", "Build::Anchor::Find", "Build::Anchor::FindCid", "Build::Anchor::Lower", "Build::Anchor::Laid", "Build::Anchor::LaidBefore", "Build::AnchorWriter::Add", "Build::AnchorWriter::Finish", "Build::StoreAnchor",
           "Build::WriteDelta", "delta3::RecordHead", "delta3::AppendEntry",
           "Build::Commit", "Build::FolderSource::List", "Build::FolderSource::Bytes", "Build::FolderSource::Name", "Build::MapFile",
@@ -812,7 +812,7 @@ VG_COMMANDS
                          {"new_bytes", R.NewBytes}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"listed", R.Listed},
                          {"unread_ops", json(V->Unread())}, {"plan_facts", Facts}, {"resolve_seconds", TResolve}, {"seconds", S},
                          {"decoded", R.Decoded}, {"opened", R.Opened}, {"rejoined", R.Rejoined}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing}, {"probed", R.Probed}, {"undecoded", R.Undecoded},
-                         {"refused_examples", R.RefusedExamples}, {"undecoded_examples", R.UndecodedExamples}, {"media_whole", R.MediaWhole}, {"media_examples", R.MediaExamples},
+                         {"refused_examples", R.RefusedExamples}, {"undecoded_examples", R.UndecodedExamples},
                          {"inexact_decodes", R.InexactDecodes}, {"inexact_record_bytes", R.InexactRecordBytes}, {"inexact_examples", R.InexactExamples},
                          {"phases", { {"list", R.ListS}, {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"node", R.NodeS}, {"translate", R.TranslateS}, {"write", R.WriteS} }},
                          {"mb_per_s", S > 0 ? R.Bytes / S / 1e6 : 0.0} };
@@ -951,9 +951,9 @@ VG_COMMANDS
             O.Threads = static_cast<unsigned>(A.value("threads", 0));
             fs::create_directories(O.FlatCache, Ec);
             json Rows = json::array();
-            uint64_t Bytes = 0, Units = 0, Decoded = 0, Opened = 0, Members = 0, Refused = 0, SideMissing = 0, Undecoded = 0, Patched = 0, MediaWhole = 0;
+            uint64_t Bytes = 0, Units = 0, Decoded = 0, Opened = 0, Members = 0, Refused = 0, SideMissing = 0, Undecoded = 0, Patched = 0;
             uint64_t Inexact = 0, InexactBytes = 0;
-            std::vector<std::string> RefusedEx, UndecodedEx, MediaEx, InexactEx;
+            std::vector<std::string> RefusedEx, UndecodedEx, InexactEx;
             // the proof, node by node, right after each is made: the engine's cache over the new folder alone makes and
             // hashes every file the node names (what nothing there makes, or makes wrong, is missing). Nothing is
             // gathered across nodes: a repack's memory is one node's, whatever the package's size.
@@ -1291,14 +1291,12 @@ VG_COMMANDS
                 Refused += R.Refused; SideMissing += R.SideMissing; Undecoded += R.Undecoded; Patched += R.Patched;
                 for (const auto &E : R.RefusedExamples) if (RefusedEx.size() < 10) RefusedEx.push_back(E);
                 for (const auto &E : R.UndecodedExamples) if (UndecodedEx.size() < 10) UndecodedEx.push_back(E);
-                MediaWhole += R.MediaWhole;
-                for (const auto &E : R.MediaExamples) if (MediaEx.size() < 10) MediaEx.push_back(E);
                 Inexact += R.InexactDecodes; InexactBytes += R.InexactRecordBytes;
                 for (const auto &E : R.InexactExamples) if (InexactEx.size() < 10) InexactEx.push_back(E);
                 Rows.push_back({ {"node", X.Stem}, {"seconds", S}, {"files", R.Files}, {"bytes", R.Bytes}, {"known_by_recipe", R.KnownByRecipe},
                                  {"new_files", R.NewFiles}, {"patched", R.Patched}, {"unit_bytes", R.UnitBytes}, {"scratch_bytes", R.ScratchBytes}, {"scratch_peak", R.ScratchPeak}, {"decoded", R.Decoded},
                                  {"opened", R.Opened}, {"rejoined", R.Rejoined}, {"members", R.Members}, {"refused", R.Refused}, {"side_missing", R.SideMissing},
-                                 {"undecoded", R.Undecoded}, {"media_whole", R.MediaWhole}, {"proven_decodes", R.ProvenDecodes}, {"joined_sets", R.JoinedSets}, {"prepared_ahead", Ahead},
+                                 {"undecoded", R.Undecoded}, {"proven_decodes", R.ProvenDecodes}, {"joined_sets", R.JoinedSets}, {"prepared_ahead", Ahead},
                                  {"phases", { {"hash", R.HashS}, {"decode", R.DecodeS}, {"bases", R.BasesS}, {"store_new", R.StoreS}, {"node", R.NodeS}, {"translate", R.TranslateS}, {"write", R.WriteS} }} });
                 // (proven behind, on the proofs' thread: every file of the version, its map's whole state; then its line
                 // of progress on stderr, with the memory the process holds: a repack must stay small)
@@ -1343,7 +1341,7 @@ VG_COMMANDS
             return json{ {"package", Old.string()}, {"into", Into.string()}, {"nodes", Order.size()}, {"scan_seconds", ScanS}, {"scan_error", ScanErr}, {"node_bytes_before", NodeBytesBefore}, {"node_bytes", NodeBytesAfter}, {"resumed", Resumed}, {"seconds", Now() - T0}, {"build_seconds", Built},
                          {"bytes", Bytes}, {"old_storage_bytes", OldBytes}, {"unit_bytes", Units}, {"decoded", Decoded}, {"decodes_reused", ReusedAll}, {"opened", Opened}, {"rejoined", RejoinedAll},
                          {"members", Members}, {"patched", Patched}, {"refused", Refused}, {"side_missing", SideMissing}, {"undecoded", Undecoded},
-                         {"refused_examples", RefusedEx}, {"undecoded_examples", UndecodedEx}, {"media_whole", MediaWhole}, {"media_examples", MediaEx},
+                         {"refused_examples", RefusedEx}, {"undecoded_examples", UndecodedEx},
                          {"inexact_decodes", Inexact}, {"inexact_record_bytes", InexactBytes}, {"inexact_examples", InexactEx}, {"proof", Proof}, {"by_node", Rows} };
         }, {} });
 
