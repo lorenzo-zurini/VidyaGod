@@ -107,20 +107,6 @@ bool PlainHead(const unsigned char *H, size_t N, const std::string &Path)
     return false;
 }
 
-// tree2's _cut_short for a CAB or ZIP signature: a file cut short is no container (TimeSplitters' mime fixtures).
-bool CutShort(const std::string &Enc, const unsigned char *B, uint64_t Size)
-{
-    if (Enc == "CAB") return Size >= 12 && std::memcmp(B, "MSCF", 4) == 0 && U(B, 8, 4) > Size;
-    if (Enc == "ZIP")
-    {   // no end-of-central-directory record in its last 64 KiB + 22 bytes
-        if (Size < 22) return true;
-        const uint64_t From = Size > 65558 ? Size - 65558 : 0;
-        for (uint64_t I = Size - 4 + 1; I-- > From;) if (std::memcmp(B + I, "PK\x05\x06", 4) == 0) return false;
-        return true;
-    }
-    return false;
-}
-
 // posixpath.normpath of a relative path ("." when nothing is left)
 std::string NormPath(const std::string &P)
 {
@@ -304,6 +290,17 @@ bool Recognises(const std::string &Enc, const unsigned char *B, uint64_t Size)
     for (const vg_plugin *const *P = vg_plugins; *P; ++P) if (Enc == (*P)->name && (*P)->recognise(&Rd) == 1) return true;
     return false;
 }
+// The bytes of a record that are kept stream, parse, model or corrections, as the plugin that wrote it counts them
+// (vg_plugin::record_kept, plugin ABI 2): 0 for a record of layout and parameters only; every bit set for a record
+// its own plugin does not read, which counts as kept in full. Nothing: this plugin version cannot say.
+std::optional<uint64_t> RecordKept(const std::string &Enc, uint32_t Version, const unsigned char *Rec, uint64_t Size)
+{
+    const vg_plugin *Pl = plugins::Find(Enc, Version);
+    if (!Pl || !Pl->record_kept) return std::nullopt;
+    BytesSource Bs(Rec, Size);
+    vg_reader Rd{ &Bs, Size, &ReadFrom };
+    return Pl->record_kept(&Rd);
+}
 bool DiscEnc(const std::string &Enc) { return R().ImageEncs.count(Enc) != 0; }
 
 namespace {
@@ -354,7 +351,6 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path,
             if (!ByBytes && !Named(Enc, Path)) continue;
             Recognised.insert(Enc);
             if (!ListOnly && !(P->nsides ? P->decode_sides != nullptr : P->decode != nullptr)) continue;
-            if (CutShort(Enc, B, Size)) continue;
             // the sets of side files to try (one empty set for a format without them), best first
             std::vector<std::vector<SideFile>> Sets(1);
             if (P->nsides)

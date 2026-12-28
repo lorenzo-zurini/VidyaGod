@@ -99,6 +99,9 @@ bool ProveDecoded(const Candidate &C, const Decoded &D, uint64_t Size, const std
 // corrections when no encoder of the plugin makes the container again (decoders.json fallback_encs). A large record
 // from one of them is a plugin gap (USER 12-28); from any other it is layout.
 bool FallbackEnc(const std::string &Enc);
+// The bytes of a record that its own plugin counts as kept stream, parse, model or corrections (0: layout only).
+// Nothing when the plugin version cannot say: the list above and the record's size against its container decide then.
+std::optional<uint64_t> RecordKept(const std::string &Enc, uint32_t Version, const unsigned char *Rec, uint64_t Size);
 // Whether an encoding is a disc image's (decoders.json image_encs): a disc is absorbed whatever it holds.
 bool DiscEnc(const std::string &Enc);
 

@@ -745,10 +745,16 @@ bool Decoder::Apply(uint32_t K, Outcome &Oc)
             Gone(Oc.Content); Gone(Oc.Record); Gone(Oc.Gap);
             return true;
         }
-        if (!Itself && Oc.Record && FallbackEnc(Oc.Enc) && Oc.Record->N > 4096 && Oc.Record->N * 50 > P.Parts[K].Size)
-        {   // (a plugin gap: commit.h, InexactDecodes)
-            ++R.InexactDecodes; R.InexactRecordBytes += Oc.Record->N;
-            Example(R.InexactExamples, P.Parts[K].Addr + " (" + Oc.Enc + ": a record of " + std::to_string(Oc.Record->N * 100 / std::max<uint64_t>(1, P.Parts[K].Size)) + "% of it)");
+        if (!Itself && Oc.Record)
+        {   // (a plugin gap: commit.h, InexactDecodes. The plugin says what its record keeps; one that cannot is judged by
+            // its encoding having a fallback at all and the record's size against the container)
+            const std::optional<uint64_t> Kept = RecordKept(Oc.Enc, Oc.Version, Oc.Record->P, Oc.Record->N);
+            const bool Gap = Kept ? *Kept > 0 : FallbackEnc(Oc.Enc) && Oc.Record->N > 4096 && Oc.Record->N * 50 > P.Parts[K].Size;
+            if (Gap)
+            {
+                ++R.InexactDecodes; R.InexactRecordBytes += Kept && *Kept <= Oc.Record->N ? *Kept : Oc.Record->N;
+                Example(R.InexactExamples, P.Parts[K].Addr + " (" + Oc.Enc + ": " + (Kept ? std::to_string(*Kept) + " kept bytes in its record" : "a record of " + std::to_string(Oc.Record->N * 100 / std::max<uint64_t>(1, P.Parts[K].Size)) + "% of it") + ")");
+            }
         }
         // (25 December) A container whose content is itself, with no member in that content (a zip of stored members
         // only: World of Goo 2's res.goo), is a container read in place, and is treated as one.

@@ -2928,6 +2928,44 @@ TEST(a_disc_image_whose_file_is_decoded_is_made_of_its_files)
     fs::remove_all(R);
 }
 
+// Teeth: an archive cut short as shipped counted as a refusal or as a container nothing reads, so that its package is
+// held for it (TimeSplitters: Future Perfect's file-type test samples, each the first 128 KiB of a real file, 28
+// December). The plugin says "cut short: the format says N bytes, the file has M", and the rules leave such a file
+// whole, counted as nothing. A whole archive beside it is decoded as ever.
+TEST(an_archive_cut_short_as_shipped_stays_whole_and_is_no_refusal)
+{
+    const std::string R = Root("cutshort");
+    fs::create_directories(R + "/src");
+    std::string Text;
+    for (int I = 0; I < 5000; ++I) Text += "line " + std::to_string((I * 104729) % 100003) + " of a sample\n";
+    MakeMixedZip(R + "/whole.zip", { { "a.txt", Text, false }, { "b.bin", Noise(20000, 77), true } });
+    const std::string Zip = Read(R + "/whole.zip");
+    Put(R + "/src/whole.zip", Zip);
+    Put(R + "/src/test.key", Zip.substr(0, Zip.size() / 2));               // (its first entries, no directory)
+    {   // (a cabinet's head that says 827,518 bytes, and 20,000 of them)
+        std::string Cab = "MSCF";
+        W(Cab, 0, 4, false); W(Cab, 827518, 4, false); W(Cab, 0, 4, false); W(Cab, 44, 4, false); W(Cab, 0, 4, false);
+        Cab += '\x03'; Cab += '\x01'; W(Cab, 1, 2, false); W(Cab, 1, 2, false); W(Cab, 0, 2, false); W(Cab, 0x1234, 2, false); W(Cab, 0, 2, false);
+        Cab += Noise(20000 - Cab.size(), 78);
+        Put(R + "/src/fuji.themepack", Cab);
+    }
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "CutShort", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) { fprintf(stderr, "%s\nerr %s refused %llu undecoded %llu decoded %llu\n", Tree.c_str(), Err.c_str(), (unsigned long long)Res.Refused, (unsigned long long)Res.Undecoded, (unsigned long long)Res.Decoded); for (const auto &E : Res.RefusedExamples) fprintf(stderr, "refused: %s\n", E.c_str()); for (const auto &E : Res.UndecodedExamples) fprintf(stderr, "undecoded: %s\n", E.c_str()); }
+    CHECK(Err.empty());
+    CHECK(Res.Refused == 0 && Res.Undecoded == 0 && Res.InexactDecodes == 0);
+    CHECK(Tree.find("\ntest.key\t=\tnew\t") != std::string::npos && Tree.find("test.key#") == std::string::npos);
+    CHECK(Tree.find("\nfuji.themepack\t=\tnew\t") != std::string::npos && Tree.find("fuji.themepack#") == std::string::npos);
+    CHECK(Tree.find("whole.zip#ZIP:a.txt\t") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
 // Teeth: a decode whose record holds the original's choices passing for a clean one (USER 12-28: "remove the fallback
 // ... consider such a case a plugin gap"). A Yaz0 stream no encoder makes (its copies chosen by dice) is closed from
 // what the plugin keeps of its choices, a record a sixth of the stream's size: counted and named. A zstd frame our encoder
@@ -2991,7 +3029,7 @@ TEST(a_decode_whose_record_is_large_against_its_container_is_counted_as_a_plugin
     if (getenv("VG_SHOW_TREE")) { fprintf(stderr, "err %s decoded %llu refused %llu inexact %llu bytes %llu\n", Err.c_str(), (unsigned long long)Res.Decoded, (unsigned long long)Res.Refused, (unsigned long long)Res.InexactDecodes, (unsigned long long)Res.InexactRecordBytes); for (const auto &E : Res.InexactExamples) fprintf(stderr, "inexact: %s\n", E.c_str()); for (const auto &E : Res.RefusedExamples) fprintf(stderr, "refused: %s\n", E.c_str()); }
     CHECK(Err.empty() && Res.Refused == 0 && Res.Decoded == 3);
     CHECK(Res.InexactDecodes == 1 && Res.InexactRecordBytes > 4096);
-    CHECK(Res.InexactExamples.size() == 1 && Res.InexactExamples[0].find("dice.szs (YAZ0: a record of ") == 0);
+    CHECK(Res.InexactExamples.size() == 1 && Res.InexactExamples[0].find("dice.szs (YAZ0: ") == 0 && Res.InexactExamples[0].find(" kept bytes in its record)") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }

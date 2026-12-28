@@ -47,9 +47,10 @@ struct CommitResult
     uint64_t JoinedSets = 0;                            // sets of volumes joined into one entry and decoded as one (an installer's slices, a RAR's volumes)
     std::vector<std::string> RefusedExamples, UndecodedExamples;
     // PLUGIN GAPS (USER 12-28: "remove the fallback ... consider such a case a plugin gap"): containers decoded with a
-    // record large against the container (over 4 KiB and over 2% of it), by an encoding that has such a fallback
-    // (decoders.json fallback_encs): the record holds the original's bytes, its parse or its choices, because no
-    // encoder of the plugin makes the container again. A large record of any other encoding is layout. Counted and named until the
+    // record that holds the original's bytes, its parse or its choices, because no encoder of the plugin makes the
+    // container again. The plugin counts the kept bytes of its own record (record_kept); for a plugin version that
+    // cannot, a record over 4 KiB and over 2% of the container by an encoding with such a fallback
+    // (decoders.json fallback_encs) counts, and a large record of any other encoding is layout. Counted and named until the
     // plugins have no such fallback left (archives_1221/GAPS_1228.md).
     uint64_t InexactDecodes = 0, InexactRecordBytes = 0;
     std::vector<std::string> InexactExamples;
