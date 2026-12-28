@@ -344,17 +344,20 @@ TEST(removal_order_map_and_laid_chain_show_the_same_files_a_removed_folder)
 
 // Cases 3a and 3b: a parent's own file, then a chain taken after it whose second node removes that path. Files only (3a) the
 // chain folds to a map, which now hides the removed path in what comes before it, the parent's own file too, as the chain laid
-// does (and as the builder's state of the parent says). With an ENV line (3b) Tool 2 is laid over Tool 1's map. Teeth: drop
-// the map's removals (3a folded shows the parent's own file); hide them in the map itself and what follows it.
+// does (and as the builder's state of the parent says). With an ENV line (3b) Tool 2 is laid over Tool 1's map. In 3c a third
+// node over Tool 2 is the one the map is of: the removal is one node down its chain. Teeth: drop the map's removals (3a and 3c
+// folded show the parent's own file); take only the map node's own removals (3c).
 TEST(removal_order_map_and_laid_chain_show_the_same_files_a_chain_over_the_parents_own_file)
 {
-    for (int Fact = 0; Fact < 2; ++Fact)
+    for (int Fact = 0; Fact < 3; ++Fact)
     {
-        Built K(Fact ? "map3b" : "map3a");
+        Built K(Fact == 1 ? "map3b" : Fact == 2 ? "map3c" : "map3a");
         const Build::CommitResult T1 = K.Folder("Tool 1", { { "gone.txt", "the tool's, in its first version" }, { "tool.txt", "the tool" } });
         json N = { {"LABEL", "Tool 2"}, {"TAKE", Take({ T1.NodeCid })}, {"FILES", { {"gone.txt", nullptr} }} };
-        if (Fact) N["ENV"] = { {"VG_DEMO", "1"} };
-        const Build::CommitResult T2 = K.Written(N, {}, T1.Node);
+        if (Fact == 1) N["ENV"] = { {"VG_DEMO", "1"} };
+        Build::CommitResult T2 = K.Written(N, {}, T1.Node);
+        if (Fact == 2)                                                     // (3c: the removal one node down the map's chain)
+            T2 = K.Written({ {"LABEL", "Tool 3"}, {"TAKE", Take({ T2.NodeCid })}, {"FILES", { {"more.txt", FileOf("more")} }} }, { { "more.txt", "more" } }, T2.Node);
         json T = json::object(); T["."] = true; T[T2.NodeCid] = true;
         const json Pn = { {"LABEL", "Parent"}, {"TAKE", T}, {"FILES", { {"gone.txt", FileOf("the parent's own")} }} };
         const Build::CommitResult Pr = K.Written(Pn, { { "gone.txt", "the parent's own" } });
@@ -362,7 +365,7 @@ TEST(removal_order_map_and_laid_chain_show_the_same_files_a_chain_over_the_paren
         std::set<std::string> KFolded, KLaid;
         const auto Folded = LaunchBuilt(K, Pr.Node, Ask, true, &KFolded);
         const auto Laid = LaunchBuilt(K, Pr.Node, Ask, false, &KLaid);
-        CHECK(KFolded.count("MAP") && KFolded.count("EDIT") == static_cast<size_t>(Fact));   // files only: the removal is in a map
+        CHECK(KFolded.count("MAP") && KFolded.count("EDIT") == static_cast<size_t>(Fact == 1));   // files only: the removal is in a map
         CHECK(!KLaid.count("MAP") && KLaid.count("EDIT"));
         CHECK(Folded == Laid);
         CHECK_EQ(Folded.at("gone.txt"), std::string("(absent)"));
