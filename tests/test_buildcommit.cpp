@@ -358,9 +358,12 @@ TEST(side_inputs_are_looked_for_where_the_rules_say)
     CHECK(Bi && *Bi == V({ { "chitin.key", "data/chitin.key", "*.key", "data/*.key" } }));   // ../../ is above the root
     const auto Zs = Build::SideCandidates("ZSTDDICT", "romfs.bin#ROMFS:Model/a.bfres.zs");
     // (first at the root of the container the file is in, then at the package's root and under romfs/)
-    CHECK(Zs && Zs->size() == 1 && (*Zs)[0].size() == 12 && (*Zs)[0][0] == "romfs.bin#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic" && (*Zs)[0][3] == "Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic");
-    const auto Zn = Build::SideCandidates("ZSTDDICT", "nand/a#b.nca#NCA:section1.romfs#ROMFS:AI/Node/x.byml.zs");   // (the innermost container's root)
-    CHECK(Zn && (*Zn)[0].size() == 12 && (*Zn)[0][2] == "nand/a#b.nca#NCA:section1.romfs#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:pack.zsdic");
+    CHECK(Zs && Zs->size() == 1 && (*Zs)[0].size() == 12 && (*Zs)[0][0] == "romfs.bin#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic" && (*Zs)[0][1] == "Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic");
+    // (each container it is inside, the innermost first, then the package's root: a file in a pack in the file system)
+    const auto Zn = Build::SideCandidates("ZSTDDICT", "nand/a#b.nca#NCA:section1.romfs#ROMFS:AI/Node/x.byml.zs");
+    CHECK(Zn && (*Zn)[0].size() == 15 && (*Zn)[0][0] == "nand/a#b.nca#NCA:section1.romfs#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic");
+    CHECK(Zn && (*Zn)[0].size() == 15 && (*Zn)[0][1] == "nand/a#b.nca#NCA:Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic" && (*Zn)[0][2] == "Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic");
+    CHECK(Zn && (*Zn)[0].size() == 15 && (*Zn)[0][6] == "nand/a#b.nca#NCA:section1.romfs#ROMFS:Pack/ZsDic.pack.zs#ZSTD#SARC:pack.zsdic");
     const auto Zp = Build::SideCandidates("ZSTDDICT", "Model/a.bfres.zs");            // (no member: the package's root, asked once)
     CHECK(Zp && (*Zp)[0].size() == 9 && (*Zp)[0][0] == "Pack/ZsDic.pack.zs#ZSTD#SARC:zs.zsdic");
     const auto Pk = Build::SideCandidates("XCOMPCK", "a.zip#ZIP:units/xcom.pck");      // (a member's sibling member)
@@ -2855,6 +2858,50 @@ TEST(one_picture_in_a_wrapper_or_alone_in_a_pack_is_no_archive)
 }
 
 namespace {
+// An EA "SHPI" image file (.fsh): the head, a table of 4-byte names and offsets, then each image (a 16-byte head whose
+// next-block offset is 0, and its pixels)
+std::string MakeFsh(const std::vector<std::pair<std::string, std::string>> &Images)
+{
+    std::string Tab, Body;
+    const size_t First = 16 + Images.size() * 8;
+    for (const auto &[Name, Pixels] : Images)
+    {
+        std::string N4 = (Name + "    ").substr(0, 4);
+        Tab += N4;
+        W(Tab, First + Body.size(), 4, false);
+        Body += std::string("\x7D\0\0\0", 4) + std::string(12, '\0') + Pixels;
+    }
+    std::string B = "SHPI";
+    W(B, First + Body.size(), 4, false); W(B, Images.size(), 4, false); B += "G354";
+    return B + Tab + Body;
+}
+}
+
+// Teeth: a texture set left whole because its name says picture (.fsh was plain by name), or a set of one texture
+// taken for a picture in a costume (USER 12-28: "open", and "an archive with just one file is still an archive").
+TEST(a_texture_set_is_opened_whether_it_holds_one_texture_or_several)
+{
+    const std::string R = Root("fsh");
+    fs::create_directories(R + "/src");
+    Put(R + "/src/stadium.fsh", MakeFsh({ { "tp00", Noise(6000, 201) }, { "skcd", Noise(5000, 202) }, { "seat", Noise(7000, 203) } }));
+    Put(R + "/src/logo.fsh", MakeFsh({ { "tp00", Noise(9000, 204) } }));
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Fsh", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
+    CHECK(Err.empty() && Res.Refused == 0);
+    CHECK(Res.MediaWhole == 0);
+    CHECK(Tree.find("logo.fsh#EASHPI:tp00\t") != std::string::npos);
+    for (const char *Tex : { "tp00", "skcd", "seat" }) CHECK(Tree.find(std::string("stadium.fsh#EASHPI:") + Tex + "\t") != std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+namespace {
 // A one-file ISO 9660 image: 16 empty sectors, the primary volume descriptor, the terminator, a path table, the root
 // folder, the file.
 std::string MakeIsoOfOneFile(const std::string &Name, const std::string &Data)
@@ -3114,6 +3161,47 @@ TEST(an_archive_in_volumes_is_joined_and_decoded_as_one)
     CHECK(Tree.find("\ndl/broken.zip.002\t=\tnew\t") != std::string::npos);
     if (getenv("VG_SHOW_TREE")) fprintf(stderr, "counts: refused %llu decoded %llu members %llu\n", (unsigned long long)Res.Refused, (unsigned long long)Res.Decoded, (unsigned long long)Res.Members);
     CHECK(Res.Refused == 0 && Res.Decoded == 2 && Res.Members == 4);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+}
+
+// Teeth: the volumes of a set inside a DECODED archive given back to the disk when the set is joined (they have no
+// source to be read from again: a set then taken apart left files with no bytes, "its bytes do not read"; adversary
+// review, 28 December). A compressed zip holding a set that is joined and decoded, and one joined and taken apart.
+TEST(a_volume_set_inside_a_decoded_archive_is_joined_and_one_taken_apart_keeps_its_bytes)
+{
+    const std::string R = Root("joininside");
+    fs::create_directories(R + "/src");
+    std::string T0, T1;
+    for (int I = 0; I < 4000; ++I) T0 += "chapter one, line " + std::to_string((I * 104729) % 100003) + " of the manual\n";
+    for (int I = 0; I < 4000; ++I) T1 += "chapter two, line " + std::to_string((I * 7919 + 3) % 100003) + " of the manual\n";
+    MakeMixedZip(R + "/whole.zip", { { "doc/part0.txt", T0, false }, { "doc/part1.txt", T1, false } });
+    const std::string Zip = Read(R + "/whole.zip");
+    MakeMixedZip(R + "/tiny.zip", { { "t.txt", std::string("a small file, stored"), true } });
+    const std::string Tz = Read(R + "/tiny.zip");
+    const size_t Cut = Zip.size() / 2;
+    std::map<std::string, std::string> Outer;
+    Outer["dl/game.zip.001"] = Zip.substr(0, Cut);
+    Outer["dl/game.zip.002"] = Zip.substr(Cut);
+    Outer["dl/tiny.zip.001"] = Tz.substr(0, Tz.size() / 2);     // (joined, an archive too small to be looked into: taken apart)
+    Outer["dl/tiny.zip.002"] = Tz.substr(Tz.size() / 2);
+    std::string Pad;
+    for (int I = 0; I < 3000; ++I) Pad += "the read-me, line " + std::to_string((I * 31337) % 100003) + "\n";
+    Outer["readme.txt"] = Pad;
+    MakeZip(R + "/src/bundle.zip", Outer);
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "JoinInside", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\nerr %s joined %llu refused %llu\n", Tree.c_str(), Err.c_str(), (unsigned long long)Res.JoinedSets, (unsigned long long)Res.Refused);
+    CHECK(Err.empty() && Res.Refused == 0);
+    CHECK(Res.JoinedSets == 1);
+    CHECK(Tree.find("bundle.zip#ZIP:dl/game.zip.001#JOIN#ZIP:doc/part1.txt\t") != std::string::npos);
+    CHECK(Tree.find("\nbundle.zip#ZIP:dl/game.zip.002\t") != std::string::npos && Tree.find("game.zip.002#") == std::string::npos);
+    CHECK(Tree.find("\nbundle.zip#ZIP:dl/tiny.zip.001\t") != std::string::npos && Tree.find("tiny.zip.001#") == std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }

@@ -1,5 +1,5 @@
 {
- "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. 12-23: every encoding of VidyaGodFS archives-1221 at d23569c (298 encodings, 386 plugin versions), with the round's converter rows and preflight rules (archives_1221/COVERAGE.md sections 5 and 6, ROUND2.md, the group reports); what this shape cannot say is in archives_1221/decoders_NOTES.md. Fields the builder does not read yet: side_rules[*].by_name (NOTES 1). 12-27 (USER: pictures whole, only archives get decoded): media_magic_hex, media_ext and media_encs say what a picture, a sound, a film or a font is; a container whose only file is one of those, through any layers, stays whole (containers.cpp, Media). A media_magic_hex entry is hex from byte 0, '..' for any byte. ZLIBWRAP no longer takes pictures, Flash or music by name. 12-27: join_rules (archives_1221/JOIN_DESIGN_1227.md): per encoding, how a first volume's NAME gives the names of the next ones ({n} the volume number, {n:2} padded to 2 digits, {n:w2} padded to the width of group 2; each template runs n from start to end, then the next); the builder joins the volumes that exist, in order, into one entry <first volume>#JOIN that the plugin reads (containers.cpp, Joins).",
+ "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. 12-23: every encoding of VidyaGodFS archives-1221 at d23569c (298 encodings, 386 plugin versions), with the round's converter rows and preflight rules (archives_1221/COVERAGE.md sections 5 and 6, ROUND2.md, the group reports); what this shape cannot say is in archives_1221/decoders_NOTES.md. Fields the builder does not read yet: side_rules[*].by_name (NOTES 1). 12-27 (USER: pictures whole, only archives get decoded): media_magic_hex, media_ext and media_encs say what a picture, a sound, a film or a font is; a container whose only file is one of those, through any layers, stays whole (containers.cpp, Media). A media_magic_hex entry is hex from byte 0, '..' for any byte. ZLIBWRAP no longer takes pictures, Flash or music by name. 12-27: join_rules (archives_1221/JOIN_DESIGN_1227.md): per encoding, how a first volume's NAME gives the names of the next ones ({n} the volume number, {n:2} padded to 2 digits, {n:w2} padded to the width of group 2; each template runs n from start to end, then the next); the builder joins the volumes that exist, in order, into one entry <first volume>#JOIN that the plugin reads (containers.cpp, Joins). 12-28 (USER on EA's .fsh: \"open\", and \"an archive with just one file is still an archive\"): EASHPI opens every .fsh texture set, of one texture or of many; .fsh is no longer plain by name.",
  "decode_min": 4096,
  "decode_depth": 8,
  "decoders": [
@@ -769,6 +769,10 @@
   },
   {
    "enc": "PIKBUN",
+   "mode": "list"
+  },
+  {
+   "enc": "EASHPI",
    "mode": "list"
   },
   {
@@ -1644,7 +1648,6 @@
   ".webp",
   ".tif",
   ".tiff",
-  ".fsh",
   ".opus",
   ".m4a",
   ".aif",

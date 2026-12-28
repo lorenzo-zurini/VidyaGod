@@ -653,8 +653,7 @@ void Decoder::Joins(const std::vector<uint32_t> &Idx)
         if (Name.find('#') != std::string::npos) continue;
         const std::vector<JoinSet> Sets = JoinSets(Name);
         if (Sets.empty()) continue;
-        std::shared_ptr<Flat> B0 = BytesOf(K);
-        if (!B0 || B0->N != It.Size) continue;
+        std::shared_ptr<Flat> B0;                            // (read once a next volume is there: not every "x-1.bin" begins a set)
         for (const JoinSet &Js : Sets)
         {
             // the next volumes that are parts beside it, in order (the same folder of the same tree; no volume in two sets)
@@ -672,6 +671,8 @@ void Decoder::Joins(const std::vector<uint32_t> &Idx)
             // (a set the base holds whole is the base's: nothing to do. One with a volume that changed is joined anew, the
             // first volume's change or not: a later volume read alone would be refused)
             if (std::all_of(Vols.begin(), Vols.end(), [&](uint32_t V) { return Base.Holds(P.Parts[V].Cid); })) continue;
+            if (!B0) B0 = BytesOf(K);
+            if (!B0 || B0->N != It.Size) break;
             Gather G(Scratch);
             std::vector<std::shared_ptr<Flat>> Hold;
             bool Have = true;
@@ -702,7 +703,9 @@ void Decoder::Joins(const std::vector<uint32_t> &Idx)
                 At += P.Parts[V].Size;
                 Claimed.insert(V);
                 std::lock_guard<std::mutex> Gd(BytesMu[V % BytesMu.size()]);
-                P.Parts[V].Bytes.reset();                    // (read again from the source if ever asked for)
+                // (a file is read again from the source if ever asked for. A member of a decoded container has no source:
+                // its bytes are the only ones, and a set taken apart again needs them)
+                if (P.Parts[V].S) P.Parts[V].Bytes.reset();
             }
             JoinFirst.emplace(J, First);
             JoinVols.emplace(J, std::move(Vols));
@@ -724,6 +727,7 @@ void Decoder::Unjoin()
         if (Jp.How == Part::Closed || Jp.How == Part::Joined || ReadInPlace) continue;
         for (uint32_t V : Vols) { P.Parts[V].How = Part::Found; P.Parts[V].Pn = 0; }
         P.Parts[J].Dropped = true;
+        Gone(P.Parts[J].Bytes);                              // (the joined copy goes back to the builder's disk now)
         P.Parts[J].Bytes.reset();
         P.ByLower.erase(Lower(Jp.Addr));
         --R.JoinedSets;
