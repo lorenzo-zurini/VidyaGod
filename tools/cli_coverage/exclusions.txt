@@ -226,6 +226,8 @@ ConcatByteSource::describe                # as MmapByteSource::describe
 vgdelta::DeltaByteSource::describe        # as MmapByteSource::describe: a delta view's recipe
 # ---- deep chains in bounded memory (VidyaGodFS a6dafd7): budgets set from the environment, the rest internal ----
 ZipIndexHandle::*                         # the mount's lazily built, evictable zip index: reached by every mount and read
+RemovalHides                              # the mount's index of a plan's removals: asked through LayerMasked (`vfs lookup`) and PlanTree (`vfs plan`), every mount and read
+ManifestModel::SpecRemovals               # a plan's removals into the mount spec's list, beside MakeVfsSpecLayer: every launch (VfsMount builds its spec through it) and `validate`/`fold bases` (LaunchTree)
 ZipIndexBytes                             # accounting inside the index cache (every mount)
 ZipIndexCachedBytes                       # accounting inside the index cache; a test probe (vgfs_tests)
 ZipIndexBudget                            # read from VGFS_INDEX_CACHE_MB at mount start: no command

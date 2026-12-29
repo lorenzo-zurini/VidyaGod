@@ -366,6 +366,27 @@ struct Slot
     std::vector<std::string> Exc;   // a re-provided copy: the addresses it leaves to what is below (sorted)
 };
 
+//A composition being built: its slots in order, those a later re-provided copy replaced marked dead in place (nothing is moved
+//or copied per layer), and an index of the live ones by identity (newest last). It is handed down a chain whole, not built
+//again for every layer: a chain of N layers costs N, not N squared (a laid chain of 900 nodes and 600,000 removals).
+struct Comp
+{
+    std::vector<Slot> S;
+    std::vector<char> Dead;                                         // 1: replaced by a later copy (2: in the Combine that replaces it)
+    std::unordered_map<std::string, std::vector<size_t>> Live;      // identity -> its live slots, oldest first
+    size_t Gone = 0;
+    bool Empty() const { return S.size() == Gone; }
+    //The live slots, in order
+    std::vector<Slot> Slots() &&
+    {
+        if (!Gone) return std::move(S);
+        std::vector<Slot> Out;
+        Out.reserve(S.size() - Gone);
+        for (size_t I = 0; I < S.size(); ++I) if (!Dead[I]) Out.push_back(std::move(S[I]));
+        return Out;
+    }
+};
+
 std::string OccKey(const std::string &Cid, const View &V, const std::string &Prefix) { return Cid + '\x1f' + ViewKey(V) + '\x1f' + Prefix; }
 
 std::string ArchKey(const json &Arch) { return Arch.is_null() ? std::string() : Str(Arch); }
@@ -390,10 +411,12 @@ struct ChainGraph
     std::unordered_map<std::string, std::set<std::string>> Parents;
     std::unordered_map<std::string, std::vector<std::string>> Below;     // a node's private chain (nodes below it); absent: not private
     std::unordered_set<std::string> Shared;
+    std::unordered_map<std::string, int> Refs;                          // how many NODE layers (and roots) name a node
     ChainGraph(const Library &Lib, const std::vector<std::string> &Roots)
     {
         std::vector<std::string> Todo = Roots;
         std::unordered_set<std::string> Seen(Roots.begin(), Roots.end());
+        for (const std::string &R : Roots) ++Refs[R];
         while (!Todo.empty())
         {
             const std::string C = std::move(Todo.back()); Todo.pop_back();
@@ -405,6 +428,7 @@ struct ChainGraph
                 const std::string K = L["NODE"].get<std::string>();
                 Kids[C].push_back(K);
                 Parents[K].insert(C);
+                ++Refs[K];
                 if (Seen.insert(K).second) Todo.push_back(K);
             }
         }
@@ -541,8 +565,9 @@ public:
     }
 
     //Does re-providing X change what wins: something after its old place writes where it writes?
-    static bool Overrides(const Slot &X, const std::vector<Slot> &Cur, size_t From)
+    static bool Overrides(const Slot &X, const Comp &C, size_t From)
     {
+        const std::vector<Slot> &Cur = C.S;
         if (IsContent(X.Kind))
         {
             const std::string T = Lower(ContentTarget(X));
@@ -552,6 +577,7 @@ public:
             };
             for (size_t I = From; I < Cur.size(); ++I)
             {
+                if (C.Dead[I] == 1) continue;                            // (replaced before: not in the composition)
                 const Slot &Y = Cur[I];
                 if (IsContent(Y.Kind) && Under(ContentTarget(Y))) return true;
                 if (Y.Kind == "EDIT" && Under(Place(NsPath(Str((*Y.Layer)["TARGET"])).second, Y.Prefix))) return true;
@@ -560,6 +586,7 @@ public:
         }
         const auto Mine = Addrs(X);
         for (size_t I = From; I < Cur.size(); ++I)
+            if (C.Dead[I] != 1)
             for (const auto &A : Addrs(Cur[I]))
                 for (const auto &M : Mine) if (Covers(A, M) || Covers(M, A)) return true;
         return false;
@@ -595,48 +622,77 @@ public:
     }
 
     //An item's composition laid over what was composed BEFORE it: its slots are matched against that only, never
-    //against each other (an item's composition is already decided — its own re-provided copy among it).
-    std::vector<Slot> Combine(std::vector<Slot> Cur, const std::vector<Slot> &Sub, const std::string &Owner, bool TakeAll)
+    //against each other (an item's composition is already decided — its own re-provided copy among it). The index is the
+    //composition's own, kept up to date here (a slot replaced leaves it, a new one joins it once the item is laid), so a
+    //layer costs its own slots, never the whole composition again.
+    Comp Combine(Comp Cur, const std::vector<const Slot *> &Sub, const std::string &Owner, bool TakeAll)
     {
-        std::unordered_map<std::string, size_t> Idx;
-        for (size_t I = 0; I < Cur.size(); ++I) Idx[Identity(Cur[I])] = I;
-        std::vector<char> Drop(Cur.size(), 0);
+        std::vector<size_t> Replaced;                                   // live at the start, replaced by this item
+        std::vector<std::pair<size_t, std::string>> Added;
         for (size_t J = 0; J < Sub.size(); ++J)
         {
-            Slot X = Sub[J];
-            const std::string K = Identity(X);
+            Slot X = *Sub[J];
+            std::string K = Identity(X);
             const bool Provided = TakeAll || X.Owner == Owner;
-            const auto It = Idx.find(K);
-            if (It != Idx.end() && !Drop[It->second])
+            const auto It = Cur.Live.find(K);
+            //(the newest live slot of that identity when this item began: one this item replaced already is no match)
+            if (It != Cur.Live.end() && !It->second.empty() && Cur.Dead[It->second.back()] == 0)
             {
+                const size_t At = It->second.back();
                 if (!Provided) continue;
-                if (Overrides(X, Cur, It->second + 1))
+                if (Overrides(X, Cur, At + 1))
                 {
                     const std::pair<std::string, std::string> Ev{ "raise", X.From };
                     if (std::find(Events.begin(), Events.end(), Ev) == Events.end()) Events.push_back(Ev);
                 }
                 std::vector<const Slot *> Later;
-                for (size_t L2 = J + 1; L2 < Sub.size(); ++L2) if (!(TakeAll || Sub[L2].Owner == Owner)) Later.push_back(&Sub[L2]);
+                for (size_t L2 = J + 1; L2 < Sub.size(); ++L2) if (!(TakeAll || Sub[L2]->Owner == Owner)) Later.push_back(Sub[L2]);
                 auto Exc = ExceptFor(X, Later);
+                bool Drop = true;
                 if (!Exc.empty())
                 {
                     Exc.insert(X.Exc.begin(), X.Exc.end());
                     X.Exc.assign(Exc.begin(), Exc.end());
-                    const Slot &Prev = Cur[It->second];          // an earlier re-provided copy this one covers goes
-                    if (!Prev.Exc.empty() && std::includes(X.Exc.begin(), X.Exc.end(), Prev.Exc.begin(), Prev.Exc.end())) Drop[It->second] = 1;
+                    const Slot &Prev = Cur.S[At];                    // an earlier re-provided copy this one covers goes
+                    Drop = !Prev.Exc.empty() && std::includes(X.Exc.begin(), X.Exc.end(), Prev.Exc.begin(), Prev.Exc.end());
                 }
-                else Drop[It->second] = 1;
+                if (Drop) { Cur.Dead[At] = 2; Replaced.push_back(At); }
             }
-            Cur.push_back(std::move(X));
-            Drop.push_back(0);
+            Added.emplace_back(Cur.S.size(), std::move(K));
+            Cur.S.push_back(std::move(X));
+            Cur.Dead.push_back(0);
         }
-        std::vector<Slot> Out;
-        Out.reserve(Cur.size());
-        for (size_t I = 0; I < Cur.size(); ++I) if (!Drop[I]) Out.push_back(std::move(Cur[I]));
-        return Out;
+        for (const size_t At : Replaced)                                // (each was the newest of its identity: no new one joined yet)
+        {
+            Cur.Dead[At] = 1;
+            ++Cur.Gone;
+            auto It = Cur.Live.find(Identity(Cur.S[At]));
+            It->second.pop_back();
+            if (It->second.empty()) Cur.Live.erase(It);
+        }
+        for (auto &[At, K] : Added) Cur.Live[std::move(K)].push_back(At);
+        return Cur;
+    }
+    Comp Combine(Comp Cur, const std::vector<Slot> &Sub, const std::string &Owner, bool TakeAll)
+    {
+        std::vector<const Slot *> P;
+        P.reserve(Sub.size());
+        for (const Slot &X : Sub) P.push_back(&X);
+        return Combine(std::move(Cur), P, Owner, TakeAll);
+    }
+    //A composition laid over another: over nothing, it is that composition, taken whole (a chain's first layer, its parent)
+    Comp Combine(Comp Cur, Comp Sub, const std::string &Owner, bool TakeAll)
+    {
+        if (Cur.Empty()) return Sub;
+        std::vector<const Slot *> P;
+        P.reserve(Sub.S.size() - Sub.Gone);
+        for (size_t I = 0; I < Sub.S.size(); ++I) if (!Sub.Dead[I]) P.push_back(&Sub.S[I]);
+        return Combine(std::move(Cur), P, Owner, TakeAll);
     }
 
-    std::vector<Slot> Compose(const std::string &Cid, View Through, const std::string &Prefix, int Depth = 0)
+    //The composition of a node, kept (Memo) when more than one NODE layer names it — a node named once is composed once
+    //and handed to its parent whole, not copied: a chain keeps no copy of itself per node.
+    Comp Compose(const std::string &Cid, View Through, const std::string &Prefix, int Depth = 0)
     {
         const std::string Key = OccKey(Cid, Through, Prefix);
         if (auto M = Memo.find(Key); M != Memo.end()) return M->second;
@@ -658,7 +714,12 @@ public:
         ++Count[Cid];
         ++OnPath[Cid];
         struct Leave { std::unordered_map<std::string, int> &M; const std::string &C; ~Leave() { if (--M[C] == 0) M.erase(C); } } L_{ OnPath, Cid };
-        std::vector<Slot> Res;
+        Comp Res;
+        const auto Keep = [&]() {
+            bool Again = true;                                           // (unknown: kept, as before)
+            if (Graph) { const auto R = Graph->Refs.find(Cid); Again = R == Graph->Refs.end() || R->second > 1; }
+            if (Again) Memo[Key] = Res;
+        };
         //GEN 10 (PLAN_REBUILD 4d, decision 29): a node whose tree carries its whole map, its chain holding nothing but files
         //and private to it (ChainGraph), is one MAP layer per root of it: its chain is not composed nor its lists read from its
         //nodes' files (a thousand versions deep: a thousand layers otherwise); the library's nodes are still walked in
@@ -667,7 +728,7 @@ public:
         //(a map's own word that its chain is plain is a peer's: the chain's nodes are here, in the library, and are asked.
         //A chain with anything but files in it, REG, VARS, ENV, EXEC, a condition, is composed node by node, or those
         //would be dropped without a word)
-        const auto PlainNode = [&](const std::string &C) {
+        const auto PlainOf = [&](const std::string &C) {
             const Library::Entry *N = Lib.Find(C);
             if (!N || !N->Node || !N->Node->contains("LAYERS") || !(*N->Node)["LAYERS"].is_array()) return false;   // (not here: not known plain)
             for (const json &L : (*N->Node)["LAYERS"])
@@ -684,14 +745,21 @@ public:
             }
             return true;
         };
-        const bool PlainChain = Chain && PlainNode(Cid) && std::all_of(Chain->begin(), Chain->end(), PlainNode);
-        if (const std::vector<json> *Ms = PlainChain ? MapLayers(*E, Cid) : nullptr)
+        const auto PlainNode = [&](const std::string &C) {
+            if (const auto M = Plain.find(C); M != Plain.end()) return M->second;   // (asked once a node: a chain asks each node below it)
+            bool &Is = Plain[C];
+            Is = PlainOf(C);
+            return Is;
+        };
+        //(a map can stand for a chain only where a tree may map it: a folder and the probe, else nothing is asked)
+        const bool PlainChain = Chain && MapProbe() && !E->Dir.empty() && PlainNode(Cid) && std::all_of(Chain->begin(), Chain->end(), PlainNode);
+        if (const std::vector<json> *Ms = PlainChain ? MapLayers(*E, Cid, *Chain) : nullptr)
         {
             for (const std::string &A : *Chain) ++Count[A];                  // (its chain's nodes are in the launch: WHEN, INTO)
             if (!ExecOnly)
                 for (size_t I = 0; I < Ms->size(); ++I)
                     Res = Combine(std::move(Res), { Slot{ "MAP", &(*Ms)[I], static_cast<int>(I), Key, Cid, E->Dir, Prefix, Through, Depth, {}, {} } }, Key, true);
-            Memo[Key] = Res;
+            Keep();
             return Res;
         }
         for (int I = 0; I < static_cast<int>(Layers.size()); ++I)
@@ -724,13 +792,16 @@ public:
             else if (!ExecOnly || T == "EXEC" || T == "VARS")          // (the declarations: what the layer WHENs read, settled)
                 Res = Combine(std::move(Res), { Slot{ T, &L, I, Key, Cid, E->Dir, Prefix, Through, Depth, {}, {} } }, Key, true);
         }
-        Memo[Key] = Res;
+        Keep();
         return Res;
     }
 
     //A gen 10 node's MAP layers, when its tree (its file's name, the leading dots dropped, .vgtz, beside it) maps this very
-    //node whole and files only (MapProbe: the application's, delta3.h), else null. Made once per node.
-    const std::vector<json> *MapLayers(const Library::Entry &E, const std::string &Cid)
+    //node whole and files only (MapProbe: the application's, delta3.h), else null. Made once per node. The first carries
+    //what its chain removes (REMOVES: each removal's TARGET, as the node and the nodes below it write it): laid layer by
+    //layer, each of those removals hides its path in everything beneath it, so the map's place hides them in what comes
+    //before it (NodeLower::ContentOps), and a map and its chain laid show the same files.
+    const std::vector<json> *MapLayers(const Library::Entry &E, const std::string &Cid, const std::vector<std::string> &Chain)
     {
         if (const auto M = Maps.find(Cid); M != Maps.end()) return M->second.empty() ? nullptr : &M->second;
         std::vector<json> &Out = Maps[Cid];
@@ -743,6 +814,14 @@ public:
         for (size_t I = 0; I < Roots.size(); ++I)
             Out.push_back({ {"MAP", File}, {"PART", static_cast<int64_t>(I)}, {"TARGET", Roots[I].empty() ? std::string("FILES") : "FILES/" + Roots[I]} });
         if (Out.empty()) Out.push_back({ {"MAP", File}, {"PART", 0}, {"TARGET", "FILES"} });   // (no file at all: an empty layer)
+        json Removes = json::array();
+        std::vector<std::string> Nodes{ Cid };
+        Nodes.insert(Nodes.end(), Chain.begin(), Chain.end());
+        for (const std::string &C : Nodes)
+            if (const Library::Entry *N = Lib.Find(C); N && N->Node && N->Node->contains("LAYERS"))
+                for (const json &L : (*N->Node)["LAYERS"])
+                    if (TypeOf(L) == "EDIT" && L.contains("TARGET") && L["TARGET"].is_string()) Removes.push_back(L["TARGET"]);   // (a plain chain's EDITs are its removals)
+        if (!Removes.empty()) Out.front()["REMOVES"] = std::move(Removes);
         return &Out;
     }
 
@@ -754,7 +833,8 @@ public:
     const std::set<std::string> *Selected;                                  // the parts selected for the launch (WHEN presence)
     std::unordered_map<std::string, int> Count;                             // compositions per node
     std::deque<json> Footprints;            // the footprints views point into (a deque: they never move)
-    std::unordered_map<std::string, std::vector<Slot>> Memo;
+    std::unordered_map<std::string, Comp> Memo;
+    std::unordered_map<std::string, bool> Plain;                             // a node holds nothing but files (decision 29's maps)
     std::unordered_map<std::string, int> OnPath;                             // nodes being composed right now (cycle guard)
     std::unordered_set<std::string> InOrder;
     std::vector<std::pair<std::string, std::string>> Order;                  // (occurrence key, cid), first composition order
@@ -1127,11 +1207,14 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
         bool Settled = false;
         for (int Round = 0; Round < MembershipRounds; ++Round)
         {
+            X.reset();                                                   // (the last round's composer and composition go first:
+            std::vector<Slot>().swap(Res);                               // a round never holds two compositions of a long chain)
             X = std::make_unique<Composer>(Lib, Wv, ExecOnly, &Members, &Selected);
             X->Graph = &Chains;
-            Res = X->Compose(Root, nullptr, std::string());
+            Comp R = X->Compose(Root, nullptr, std::string());
             //Parts follow the end, each after what it goes into (ApplyGrafts' order: a part after its target, siblings by CID).
-            for (const auto &G : Grafts) Res = X->Combine(std::move(Res), X->Compose(G, nullptr, std::string()), OccKey(G, nullptr, std::string()), true);
+            for (const auto &G : Grafts) R = X->Combine(std::move(R), X->Compose(G, nullptr, std::string()), OccKey(G, nullptr, std::string()), true);
+            Res = std::move(R).Slots();
             std::set<std::string> Got;
             for (const auto &[C, N] : X->Count) Got.insert(C);
             if (Got == Members) { Settled = true; break; }
@@ -1198,6 +1281,9 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
             if ((S.Kind == "CODED" || S.Kind == "VIEW") && L.contains("SIDES")) It.Sides = L["SIDES"];
             if (S.Kind == "CIDS") It.Files = { {"SUB", L.value("SUB", -1)}, {"PART", L.value("PART", 0)} };   // gen 10: which list of its node's file
             if (S.Kind == "MAP") It.Files = { {"PART", L.value("PART", 0)} };   // gen 10: which root of its node's map
+            if (S.Kind == "MAP" && L.contains("REMOVES"))                      // what its chain removes, placed as an EDIT is
+                for (const auto &R : L["REMOVES"])
+                    if (const auto A = MapFiles(S.Through, "FILES/" + NsPath(Str(R)).second, S.Prefix)) It.Removes.push_back(NsPath(*A).second);
             if (S.Kind == "CODED")
             {   //a coded stream: its format's description (the layer's own) and the name it appears by
                 It.Description = L.contains("DESCRIPTION") ? L["DESCRIPTION"] : json();

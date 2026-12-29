@@ -155,7 +155,6 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
     // node given as it is, with a few files of its own, is then written as that parent is: its own files, and no
     // claim of a state.
     if (!Store || !NO.is_object()) return true;
-    NoteRemovals(*Store, Out->Cid, NO);
     bool Whole = true;
     std::vector<std::string> Takes;
     StateRoot ListBase{};

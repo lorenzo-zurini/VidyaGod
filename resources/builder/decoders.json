@@ -130,7 +130,7 @@
    "enc": "CAB",
    "mode": "code",
    "versions": [
-    11
+    12
    ]
   },
   {
@@ -317,7 +317,10 @@
   },
   {
    "enc": "CHM",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    4
+   ]
   },
   {
    "enc": "WINHELP",
@@ -639,7 +642,10 @@
   },
   {
    "enc": "XCOMPRESS",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "IPK",

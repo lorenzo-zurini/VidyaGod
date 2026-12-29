@@ -17,12 +17,14 @@
 //     and for a file the node that last wrote it and its number there;
 //   - where the chain comes to a node that takes other than one node whole, that node's state is composed as a launch
 //     composes it: the folder's nodes as the engine's reader lowers them (NodeGraph::ReadNodeBytes), folded
-//     (Fold::Resolve), each list laid where the launch mounts it and without what the mount hides
-//     (NodeLower::ContentOps), each removal made in its turn. A node over it whose record holds its whole state (it
-//     names roots) is then held to that state path by path, each file by its CID. Nothing of the builder's is asked:
-//     no function of src/build/resolve.cpp is called here;
+//     (Fold::Resolve), each list laid where the launch mounts it and each removal made in its turn, in the fold's order
+//     (a removal is the fold's to say, by where it stands in the sequence); and the places the mount hides of a list
+//     for what its TAKE leaves out are held to the fold's view, file by file. A node over it whose record holds its
+//     whole state (it names roots) is then held to that state path by path, each file by its CID. Nothing of the
+//     builder's is asked: no function of src/build/resolve.cpp is called here;
 //   - a state that cannot be worked out (a condition, a part, an address of a node taken on its own, a node taken at
-//     several places, a node that is not in the folder) is said in the result, with why: never passed in silence;
+//     several places, a node that is not in the folder, edits or a letter case that leave what a launch shows unsure)
+//     is said in the result, with why: never passed in silence;
 //   - every file of that state is made through WHERE (what a launch reads) and hashed against the CID its own node
 //     lists; so is every file the node lists itself, under a WHEN branch too;
 //   - every file the node lists is made through the records alone (what enter-anywhere rests on) and hashed;
@@ -47,11 +49,13 @@ public:
         // file's size and CID, its bytes made and hashed. When it was not, one of the two below says why: the files
         // the node lists are proven all the same.
         bool StateHeld = false;
-        // Why the node's whole state could not be worked out here ("" when it was).
+        // Why the node's whole state could not be worked out here ("" when it was, or when it was not asked for:
+        // below).
         std::string NotProven;
-        // Why the state, worked out, was held against no record ("" when it was held, or not worked out): the node
-        // takes other than one node whole (no record stands for such a state: each node it takes is proven with its
-        // own delta), or its record holds its own files only, over such a node.
+        // Why the state was held against no record ("" when it was held, or could not be worked out): the node takes
+        // other than one node whole, or one node of another folder (no record stands for such a state, so it is not
+        // even worked out: each node it takes is proven with its own delta), or its record holds its own files only,
+        // over such a node.
         std::string NotHeld;
     };
     // Every file a node lists also made down its whole chain of records, to new bytes (what a proof otherwise shows a
@@ -78,15 +82,13 @@ private:
     using StateMap = std::map<std::string, Row>;
     std::shared_ptr<NodeFiles> filesOf(const std::string &Delta, std::string &Err);
     std::shared_ptr<const StateMap> stateOf(const std::string &Delta, std::string &Err, bool &Plain, std::string *WhyNot = nullptr);
-    using PathSet = std::set<std::string>;
-    std::shared_ptr<const StateMap> composedOf(const NodeFiles &N, std::string &WhyNot, std::shared_ptr<const PathSet> *Removed);
+    std::shared_ptr<const StateMap> composedOf(const NodeFiles &N, std::string &WhyNot);
     std::unique_ptr<delta3::Reader> Rd;
     bool NodeHere(const std::string &Folder, const std::string &Cid);
     std::map<std::string, std::set<std::string>> HereOf;      // a folder's node CIDs
     std::map<std::string, std::map<std::string, std::string>> FileOf;   // and each one's file
     std::map<std::string, bool> ServedOf;                     // (with each state kept: its paths are as a mount serves them, not addresses: it is over a composition)
     std::set<std::string> Held;                               // the deltas whose whole state was held here
-    std::map<std::string, std::shared_ptr<const PathSet>> GoneOf;   // (with each such state: every path a node of it removed, a node of the composition or of the chain over it)
     std::map<std::string, std::string> HereCid;               // a node file (name, size, time) -> its CID
     // What is kept between nodes is bounded, whatever the package's size:
     std::set<std::string> Whole;                                              // the deltas proven here (one name a node)

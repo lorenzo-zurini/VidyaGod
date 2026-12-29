@@ -5,6 +5,8 @@
 // and that hostile, type-confused input is refused rather than thrown on (a node file arrives from a peer).
 
 #include "vgtest.h"
+#include <algorithm>
+#include <chrono>
 #include "nodelower.h"
 #include "fold.h"
 #include "manifestmodel.h"
@@ -424,26 +426,135 @@ TEST(kept_under_finds_the_users_state_a_delete_would_reach)
     CHECK(NodeLower::KeptUnder(Keep, "FILES/%Documents%/X/readme.txt").empty());      // outside the pattern
 }
 
-// LowerPlan carries a Delete that would reach the user's state with the kept address (the launch refuses it), and never
-// lowers a Delete as a package default (IF_UNSAVED). Teeth: drop the KEPT mark (the first op lowers clean).
+// A package's removal under a kept address is made in its turn like any other: removed from the layer beneath (the user's
+// copy lives in the write layer above it), no edit. A Delete an option decides (WHEN) stays an edit, carried with the
+// kept address it meets (the launch refuses it), never a package default (IF_UNSAVED); one that meets no kept address has
+// no mark. Teeth: leave a kept removal as an edit (the launch refuses it and is marked failed); drop the KEPT mark from the
+// WHEN Delete; make the WHEN Delete in its turn.
 TEST(lower_plan_marks_a_delete_that_reaches_kept_state)
 {
     Fold::Plan P;
     P.Keep = { {"FILES/%GameDir%/Saves/", true}, {"FILES/%GameDir%/profile.dat", true} };
-    const auto Edit = [](const std::string &Target) {
-        Fold::Item I; I.Kind = "EDIT"; I.Target = Target; I.Ops = ordered_json::array({ {{"MODE", "Delete"}} }); return I; };
-    P.Seq = { Edit("%GameDir%/Saves/a.sav"), Edit("%GameDir%/profile.dat"), Edit("%GameDir%/videos/intro.bik") };
+    const auto Edit = [](const std::string &Target, ordered_json Op = {{"MODE", "Delete"}}) {
+        Fold::Item I; I.Kind = "EDIT"; I.Target = Target; I.Ops = ordered_json::array({ std::move(Op) }); return I; };
+    Fold::Item Z; Z.Kind = "ZIP"; Z.Payload = "game.zip"; Z.Dir = "/lib/pkg"; Z.Target = "%GameDir%";
+    const ordered_json When = {{"MODE", "Delete"}, {"WHEN", "%reset% == 1"}};
+    P.Seq = { Z, Edit("%GameDir%/Saves/a.sav"), Edit("%GameDir%/profile.dat"), Edit("%GameDir%/videos/intro.bik"),
+              Edit("%GameDir%/Saves/b.sav", When), Edit("%GameDir%/videos/outro.bik", When) };
     const ordered_json L = NodeLower::LowerPlan(P);
-    int Edits = 0;
+    std::vector<std::string> Edits;
     for (const auto &O : L)
     {
+        if (O.value("TYPE", std::string()) == "VFSZipLayer")
+            CHECK_EQ(O.value("REMOVES", ordered_json()), ordered_json::array({ "%GameDir%/Saves/a.sav", "%GameDir%/profile.dat", "%GameDir%/videos/intro.bik" }));
         if (O.value("TYPE", std::string()) != "FileEdit") continue;
-        ++Edits;
+        Edits.push_back(O["FILE"].get<std::string>());
         CHECK(O.value("OVERRIDE", false));
         CHECK(!O.contains("IF_UNSAVED"));
-        CHECK_EQ(O.contains("KEPT"), O["FILE"] != "%GameDir%/videos/intro.bik");
+        CHECK_EQ(O.contains("KEPT"), O["FILE"] == "%GameDir%/Saves/b.sav");
     }
-    CHECK_EQ(Edits, 3);
+    CHECK_EQ(Edits, std::vector<std::string>({ "%GameDir%/Saves/b.sav", "%GameDir%/videos/outro.bik" }));
+}
+
+// Asked without the removals (the builder's proof: it places the lists and makes the removals itself), the content ops carry
+// no removal's path, the plan no removal's edit, and the rest is as a launch has it: a re-provided copy's places stay hidden,
+// an option's Delete stays an edit. Teeth: ignore the flag (the removals come back); drop the other hides with it.
+TEST(content_ops_without_removal_hides_give_the_mount_places_alone)
+{
+    Fold::Plan P;
+    const auto Edit = [](const std::string &Target, ordered_json Op = {{"MODE", "Delete"}}) {
+        Fold::Item I; I.Kind = "EDIT"; I.Target = Target; I.Ops = ordered_json::array({ std::move(Op) }); return I; };
+    Fold::Item Z; Z.Kind = "ZIP"; Z.Payload = "v1.zip"; Z.Dir = "/lib/pkg"; Z.Target = "%GameDir%"; Z.Except = { "%GameDir%/dgVoodoo.conf" };
+    Fold::Item Z2 = Z; Z2.Payload = "v2.zip"; Z2.Except.clear();
+    P.Seq = { Z, Edit("%GameDir%/Data"), Z2, Edit("%GameDir%/intro.bik", {{"MODE", "Delete"}, {"WHEN", "%skip% == 1"}}) };
+    const auto With = NodeLower::ContentOps(P), Without = NodeLower::ContentOps(P, false);
+    CHECK_EQ(With.size(), (size_t)2);
+    CHECK_EQ(Without.size(), (size_t)2);
+    if (With.size() != 2 || Without.size() != 2) return;
+    CHECK_EQ(With[0].second.value("HIDE", ordered_json()), ordered_json::array({ "%GameDir%/dgVoodoo.conf" }));
+    CHECK_EQ(With[0].second.value("REMOVES", ordered_json()), ordered_json::array({ "%GameDir%/Data" }));
+    CHECK_EQ(Without[0].second.value("HIDE", ordered_json()), ordered_json::array({ "%GameDir%/dgVoodoo.conf" }));
+    CHECK(!Without[0].second.contains("REMOVES") && !Without[0].second.contains("PLAN_START"));
+    CHECK(!Without[1].second.contains("HIDE") && !Without[1].second.contains("REMOVES"));
+    CHECK_EQ(Without[0].first, With[0].first);
+    CHECK_EQ(Without[1].second.value("TARGET", std::string()), With[1].second.value("TARGET", std::string()));
+    std::vector<std::string> Edits;
+    for (const auto &O : NodeLower::LowerPlan(P, false)) if (O.value("TYPE", std::string()) == "FileEdit") Edits.push_back(O["FILE"].get<std::string>());
+    CHECK_EQ(Edits, std::vector<std::string>({ "%GameDir%/intro.bik" }));
+}
+
+// A removal made in its turn (a Delete with no WHEN: gen 10's "path": null) lowers to no edit but to one entry on the content
+// op laid last before it (REMOVES: gone from that layer and every one of its plan beneath, never from one laid after), the
+// plan's first op marked PLAN_START. Each removal is held once, not copied into every layer beneath. A removal a folder at the
+// same place already covers is not named again (by its name as written: another case is another name). A Delete an option decides (its WHEN) stays an edit after the
+// mount. Teeth: keep the Delete as an edit; carry it on the op after it; copy it onto every op beneath; name a covered place
+// again (or let a folder be skipped because a file inside it is held); cover in any letter case; make the WHEN Delete in
+// its turn.
+TEST(lower_plan_makes_a_removal_in_its_turn_as_the_layers_beneath_hide_it)
+{
+    Fold::Plan P;
+    const auto Edit = [](const std::string &Target, ordered_json Op = {{"MODE", "Delete"}}) {
+        Fold::Item I; I.Kind = "EDIT"; I.Target = Target; I.Ops = ordered_json::array({ std::move(Op) }); return I; };
+    const auto Zip = [](const char *Payload) {
+        Fold::Item I; I.Kind = "ZIP"; I.Payload = Payload; I.Dir = "/lib/pkg"; I.Target = "%GameDir%"; return I; };
+    P.Seq = { Zip("v1.zip"), Edit("%GameDir%/Data"), Zip("v2.zip"), Edit("%GameDir%/data/X.txt"), Edit("%GameDir%/data/y.txt"),
+              Zip("v3.zip"), Edit("%GameDir%/intro.bik", {{"MODE", "Delete"}, {"WHEN", "%skip_intro% == 1"}}), Zip("v4.zip") };
+    const ordered_json L = NodeLower::LowerPlan(P);
+    std::vector<ordered_json> Removes, Hides;
+    std::vector<bool> Starts;
+    std::vector<std::string> Edits;
+    for (const auto &O : L)
+    {
+        if (O.value("TYPE", std::string()) == "VFSZipLayer")
+        { Removes.push_back(O.value("REMOVES", ordered_json())); Hides.push_back(O.value("HIDE", ordered_json())); Starts.push_back(O.value("PLAN_START", false)); }
+        if (O.value("TYPE", std::string()) == "FileEdit") Edits.push_back(O.value("FILE", std::string()));
+    }
+    CHECK_EQ(Removes.size(), (size_t)4);
+    if (Removes.size() != 4) return;
+    CHECK_EQ(Removes[0], ordered_json::array({ "%GameDir%/Data" }));
+    CHECK_EQ(Removes[1], ordered_json::array({ "%GameDir%/data/X.txt", "%GameDir%/data/y.txt" }));
+    CHECK(Removes[2].is_null() && Removes[3].is_null());                         // no removal after them; the WHEN one is an edit
+    CHECK(std::all_of(Hides.begin(), Hides.end(), [](const ordered_json &H) { return H.is_null(); }));   // never copied into hides
+    CHECK(Starts == std::vector<bool>({ true, false, false, false }));
+    CHECK_EQ(Edits, std::vector<std::string>({ "%GameDir%/intro.bik" }));
+    //at one place: the folder, then a file inside it (covered: not named), and the other way (both named)
+    P.Seq = { Zip("v1.zip"), Edit("%GameDir%/Data"), Edit("%GameDir%/Data/x.txt") };
+    const ordered_json L1 = NodeLower::LowerPlan(P);
+    CHECK_EQ(L1.size(), (size_t)1);
+    if (L1.size() == 1) CHECK_EQ(L1[0].value("REMOVES", ordered_json()), ordered_json::array({ "%GameDir%/Data" }));
+    //another case is another name: kept, both ways (the mount on Linux, the builder and the proof match names exactly)
+    P.Seq = { Zip("v1.zip"), Edit("%GameDir%/Data"), Edit("%GameDir%/data/x.txt"), Edit("%GameDir%/README.TXT"), Edit("%GameDir%/readme.txt") };
+    const ordered_json Lc = NodeLower::LowerPlan(P);
+    CHECK_EQ(Lc.size(), (size_t)1);
+    if (Lc.size() == 1)
+        CHECK_EQ(Lc[0].value("REMOVES", ordered_json()), ordered_json::array({ "%GameDir%/Data", "%GameDir%/data/x.txt", "%GameDir%/README.TXT", "%GameDir%/readme.txt" }));
+    P.Seq = { Zip("v1.zip"), Edit("%GameDir%/data/x.txt"), Edit("%GameDir%/Data") };
+    const ordered_json L2 = NodeLower::LowerPlan(P);
+    CHECK_EQ(L2.size(), (size_t)1);
+    if (L2.size() == 1) CHECK_EQ(L2[0].value("REMOVES", ordered_json()), ordered_json::array({ "%GameDir%/data/x.txt", "%GameDir%/Data" }));
+    //a removal with nothing laid before it removes nothing
+    P.Seq = { Edit("%GameDir%/x.txt"), Zip("v1.zip") };
+    const ordered_json L3 = NodeLower::LowerPlan(P);
+    CHECK_EQ(L3.size(), (size_t)1);
+    if (L3.size() == 1) CHECK(!L3[0].contains("REMOVES"));
+}
+
+// The mount's spec holds a plan's removals as one list (ManifestModel::SpecRemovals): each path gone from the layers of its
+// plan from the one PLAN_START marks up to the one that carries it; a second plan laid above (a game over a unified runner)
+// starts its own; a path is placed as the caller maps it. Teeth: start every plan at 0 (a game's removal reaches the runner's
+// layers); end one layer early (the carrier keeps the file); drop the mapping.
+TEST(spec_removals_list_each_removal_once_with_the_layers_it_takes)
+{
+    const ordered_json A = { {"TYPE", "VFSZipLayer"}, {"PLAN_START", true} };
+    const ordered_json B = { {"TYPE", "VFSZipLayer"}, {"REMOVES", ordered_json::array({ "%GameDir%/Data/", "x.txt" })} };
+    const ordered_json C = { {"TYPE", "VFSZipLayer"}, {"PLAN_START", true}, {"REMOVES", ordered_json::array({ "y.txt" })} };
+    ordered_json Removals;
+    size_t Start = 0;
+    const auto Map = [](const std::string &P) { return P.rfind("%GameDir%", 0) == 0 ? "drive_c/9" + P.substr(9) : P; };
+    ManifestModel::SpecRemovals(A, 0, Start, Removals, Map);
+    ManifestModel::SpecRemovals(B, 1, Start, Removals, Map);
+    ManifestModel::SpecRemovals(C, 2, Start, Removals, Map);
+    CHECK_EQ(Removals, ordered_json::parse(R"J([{"path":"drive_c/9/Data","from":0,"to":2},{"path":"x.txt","from":0,"to":2},{"path":"y.txt","from":2,"to":3}])J"));
 }
 
 // A content file whose name holds a '%' that names no variable ("100%25.zip", a URL-escaped download) is the
@@ -502,6 +613,31 @@ TEST(a_re_provided_copy_hides_what_later_layers_rewrote)
     ordered_json Op = Ops.back().second;                                // a hidden path is a tree path, however written
     Op["HIDE"] = ordered_json::array({ "C:\\g\\dgVoodoo.conf" });
     CHECK(ManifestModel::MakeVfsSpecLayer(Op, "/x/dgv.zip", "C:/g")["hide"] == ordered_json::array({"C:/g/dgVoodoo.conf"}));
+}
+
+// A part laid over an end that already holds what it re-provides, twice (the dgVoodoo shape: c holds dgv and its re-provided
+// copy, applied as a graft over an end that took dgv): the first copy replaces the end's, the second, matching a slot the
+// part itself just replaced, is laid as it is — never matched again (the fold keeps one index for the whole composition,
+// and a slot replaced in an item leaves it only once the item is laid). Teeth: match the replaced slot again (the index
+// gives up a slot twice).
+TEST(a_part_re_providing_one_copy_twice_replaces_the_ends_copy_once)
+{
+    auto N = [](ordered_json L) { return ordered_json{ {"LAYERS", std::move(L)} }; };
+    auto Z = [](const char *Name) { return ordered_json{ {"ZIP", Name}, {"SOURCE", std::string("Qm") + Name}, {"TARGET", "FILES/C:/g"} }; };
+    const ordered_json Dgv = N({ Z("dgv"), {{"NODE", "cfg"}} });
+    const ordered_json Cfg = N({ {{"EDIT", ordered_json::array({ {{"MODE", "AppendLine"}, {"VALUE", "x"}} })}, {"TARGET", "FILES/C:/g/dgVoodoo.conf"}} });
+    const ordered_json A = N({ Z("game"), {{"NODE", "dgv"}} }), B = N({ {{"NODE", "a"}}, Z("b-over") });
+    const ordered_json C = N({ {{"NODE", "b"}}, {{"NODE", "dgv"}} });
+    const ordered_json R = N({ {{"NODE", "dgv"}} });
+    Fold::Library L;
+    for (const auto &[K, J] : std::vector<std::pair<std::string, const ordered_json *>>{
+             {"dgv", &Dgv}, {"cfg", &Cfg}, {"a", &A}, {"b", &B}, {"c", &C}, {"r", &R}})
+        L.Nodes[K] = { J, "/b" };
+    const Fold::Plan P = Fold::Resolve(L, "r", {}, {}, { "c" });
+    CHECK(P.Error.empty());
+    std::vector<std::string> Seq;
+    for (const auto &I : P.Seq) Seq.push_back(I.Kind == "EDIT" ? std::string("edit") : I.Payload + (I.Except.empty() ? "" : "*"));
+    CHECK(Seq == std::vector<std::string>({ "game", "dgv", "edit", "b-over", "dgv*" }));
 }
 
 // A VIEW layer (ISA 10, 04): its listing mounts as a folder over its one content, which mounts for its bytes when nothing
@@ -661,4 +797,35 @@ TEST(a_node_taken_with_an_empty_take_shows_nothing)
     }
     CHECK(!ViewShown);
     CHECK(T2 && T2->value("BYTES_ONLY", false));
+}
+
+// A laid chain the size of Minecraft's worst end (907 layers, 589,442 removals): 900 layers and 600,000 removals lower to
+// 600,000 entries in all (each removal once), not one in the list of every layer beneath it (some 270 million), and fast.
+// Teeth: copy each removal onto every op beneath it.
+TEST(a_minecraft_sized_chain_lowers_each_removal_once)
+{
+    Fold::Plan P;
+    const size_t Layers = 900, PerVersion = 667;
+    P.Seq.reserve(Layers * 2);
+    size_t Made = 0;
+    for (size_t V = 0; V < Layers; ++V)
+    {
+        Fold::Item Z; Z.Kind = "ZIP"; Z.Payload = "v" + std::to_string(V) + ".zip"; Z.Dir = "/lib/pkg"; Z.Target = "%GameDir%";
+        if (V) for (size_t R = 0; R < PerVersion && Made < 600000; ++R, ++Made)
+        {   //(one EDIT item per removal, as a node's nulls lower)
+            Fold::Item E; E.Kind = "EDIT"; E.Target = "%GameDir%/assets/v" + std::to_string(V) + "/f" + std::to_string(R);
+            E.Ops = ordered_json::array({ {{"MODE", "Delete"}} });
+            P.Seq.push_back(std::move(E));
+        }
+        P.Seq.push_back(std::move(Z));
+    }
+    const auto T0 = std::chrono::steady_clock::now();
+    const ordered_json L = NodeLower::LowerPlan(P);
+    const double S = std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
+    size_t Entries = 0, Hides = 0;
+    for (const auto &O : L) { if (O.contains("REMOVES")) Entries += O["REMOVES"].size(); if (O.contains("HIDE")) Hides += O["HIDE"].size(); }
+    std::printf("    %zu layers, %zu removals: %zu entries, lowered in %.2f s\n", Layers, Made, Entries, S);
+    CHECK_EQ(Entries, Made);
+    CHECK_EQ(Hides, (size_t)0);
+    CHECK(S < 60.0);
 }

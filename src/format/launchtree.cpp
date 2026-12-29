@@ -13,16 +13,18 @@
 LaunchTree LaunchTree::Of(const Fold::Plan &P)
 {
     LaunchTree L;
-    nlohmann::ordered_json Layers = nlohmann::ordered_json::array();
+    nlohmann::ordered_json Layers = nlohmann::ordered_json::array(), Removals = nlohmann::ordered_json::array();
+    size_t PlanStart = 0;
     for (const auto &[J, Op] : NodeLower::ContentOps(P))
     {
         nlohmann::ordered_json X = ManifestModel::MakeVfsSpecLayer(Op, Op.value("PATH", std::string()), Op.value("TARGET", std::string()));
         if (X.is_null()) continue;
         L.LayerOf[J] = L.ItemOf.size();
         L.ItemOf.push_back(J);
+        ManifestModel::SpecRemovals(Op, Layers.size(), PlanStart, Removals);   // the plan's removals, as the mount has them
         Layers.push_back(std::move(X));
     }
-    const nlohmann::ordered_json Spec = { {"mountpoint", "/"}, {"readonly", true}, {"layers", Layers} };   // never mounted
+    const nlohmann::ordered_json Spec = { {"mountpoint", "/"}, {"readonly", true}, {"layers", Layers}, {"removals", Removals} };   // never mounted
     std::string Err;
     const bool Parsed = ParseSpecText(Spec.dump(), L.S, Err);
     if (!Parsed) { L.S = {}; L.ItemOf.clear(); L.LayerOf.clear(); }

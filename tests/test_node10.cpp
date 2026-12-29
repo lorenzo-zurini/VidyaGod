@@ -543,6 +543,44 @@ TEST(node10_validate_reads_a_left_out_file_as_the_mount_does)
     fs::remove_all(D);
 }
 
+//A removal under what the package keeps for the user is no error: the mount makes it in its turn (the package's own file
+//is gone from its layers; the user's copy, above them, stays), written as a null or as an edit's Delete. A Delete that an
+//option decides is an edit after the mount, and the launch refuses one that reaches the user's state: that one is still
+//said, and only where it reaches kept state. Teeth: a removal in its turn reported; an option's Delete let by.
+TEST(node10_validate_takes_a_removal_under_keep_for_the_mounts_and_refuses_an_options_delete_there)
+{
+    const fs::path D = Fresh("keepremove");
+    const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/g.txt":[1,"bafyG"],"%GameDir%/h.txt":[1,"bafyH"],"%GameDir%/Saves/s.sav":[1,"bafyS"]},
+        "VARS":{"clean":{"DEFAULT":"0"}},"KEEP":{"FILES/%GameDir%/Saves/":true}})J");
+    const std::string BaseCid = CidOf(Write(D / "Base.json", Base));
+    std::map<std::string, std::string> Cids;
+    const auto End = [&](const std::string &Name, const std::string &Key, const json &Value) {
+        json N = { {"LABEL", Name}, {"VARIANT", "1"}, {"TAKE", { {BaseCid, true} }} };
+        N["FILES"] = json::object();
+        N["FILES"][Key] = Value;
+        N["EXEC"] = { {Name + " v1", { {"HOST", "win32"}, {"EXE", "%GameDir%/g.txt"} }} };
+        Cids[Name] = CidOf(Write(D / (Name + ".json"), N));
+    };
+    End("Null", "%GameDir%/Saves/s.sav", nullptr);
+    End("Edit", "%GameDir%/Saves/s.sav#TEXT", { {"MODE", "Delete"} });
+    End("Option", "%GameDir%/Saves/s.sav#TEXT", { {"MODE", "Delete"}, {"WHEN", "%clean%==1"} });
+    End("Elsewhere", "%GameDir%/h.txt#TEXT", { {"MODE", "Delete"}, {"WHEN", "%clean%==1"} });
+    NodeIndex Idx;
+    ManifestModel::ScanBundleNodes(D, Idx);
+    ManifestModel::DeriveFacts(Idx);
+    std::vector<std::string> E, W;
+    Validate::Nodes(Idx, E, W);
+    const auto Has = [&](const std::string &Name, const std::string &What) {
+        for (const auto &X : E) if (X.find("'" + Cids[Name] + "'") != std::string::npos && X.find(What) != std::string::npos) return true;
+        return false;
+    };
+    CHECK(!Has("Null", "which the user keeps"));
+    CHECK(!Has("Edit", "which the user keeps"));
+    CHECK(Has("Option", "that an option decides reaches 'FILES/%GameDir%/Saves/', which the user keeps"));
+    CHECK(!Has("Elsewhere", "which the user keeps"));
+    fs::remove_all(D);
+}
+
 //A layer WHEN reads the FINAL variables, after every applied part's declarations, gated ones included (HoMM3: the HD Mod
 //graft sets the end's h3_ddraw_redirect to 0 on Complete only, and the end's own BinaryPatch of Heroes3.exe under
 //"%h3_ddraw_redirect%==1" stayed, read with the end's default). Without the graft, or on another game, the patch is

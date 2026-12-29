@@ -1,0 +1,168 @@
+{
+  "AppliedParts": [],
+  "ComposedExec": {
+    "CONTENTPATH": "%GameDir%/bin/rmprobe.sh",
+    "EXEARGS": [
+      "--removals"
+    ],
+    "LABEL": "Play",
+    "PLATFORM": "linux64",
+    "WORKDIR": "%GameDir%"
+  },
+  "Content": "<TMP>/90000000000001/DefaultInstance/RUNTIME/drive_c/90000000000001/bin/rmprobe.sh",
+  "ContentPath": "drive_c/90000000000001/bin/rmprobe.sh",
+  "ContentRoot": "",
+  "CustomVariables": {
+    "VIDYAGOD_PEER_NAMES": "<volatile>",
+    "VIDYAGOD_PEER_VIPS": "<volatile>",
+    "VIDYAGOD_SANDBOX_NET": "isolated",
+    "VIDYAGOD_SELF_NAME": "<volatile>",
+    "VIDYAGOD_SELF_VIP": "<volatile>",
+    "VIDYAGOD_SUBNET": "<volatile>"
+  },
+  "DLLOverrides": [],
+  "Drives": {
+    "C:": "%PrefixRoot%/drive_c"
+  },
+  "DroppedParts": [],
+  "ExeArgs": [
+    "--removals"
+  ],
+  "GameName": "Launch Matrix",
+  "GuestRoots": {
+    "%Documents%": "C:\\users\\player\\Documents",
+    "%GameDir%": "C:\\%PackageUID%"
+  },
+  "KeepDirs": [
+    {
+      "cloud": true,
+      "path": "drive_c/90000000000001/rm4/saves",
+      "target": "RmSaves"
+    }
+  ],
+  "KeepFiles": [],
+  "KeepRegKeys": [],
+  "LaunchEnv": {},
+  "LaunchRemoveEnv": [],
+  "PackageUID": "90000000000001",
+  "PartConflicts": [],
+  "Platform": "linux64",
+  "PrefixGenerate": false,
+  "PrefixRoot": "",
+  "RunnerArgs": [
+    "%Content%"
+  ],
+  "RunnerChain": [
+    {
+      "Executable": "/bin/sh",
+      "Guests": [
+        "linux64"
+      ],
+      "Host": "linux64",
+      "Native": true,
+      "NodeId": "bafkreieri4ra2xodlvbs7r2sxzfjhlzg3jecw6yhs7ar37ezl6ni4mgniq",
+      "WorkDir": ""
+    }
+  ],
+  "RunnerEnv": {
+    "LM_EXEC_ENV": "runner-loses",
+    "LM_RUNNER_ONLY": "from-runner",
+    "LM_SHOULD_BE_GONE": "runner-set-this"
+  },
+  "RunnerExecutable": "/bin/sh",
+  "RunnerLayers": [],
+  "RunnerName": "lm_runner_native",
+  "RunnerOps": [],
+  "RunnerPersistLayers": [],
+  "RunnerRemoveEnv": [
+    "LM_GAME_KEEPS_THIS"
+  ],
+  "RunnerShipsBuild": false,
+  "Stack": [
+    "lm_removals"
+  ],
+  "SubComponentsArray": [
+    {
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm1a",
+      "PLAN_START": true,
+      "TARGET": "/drive_c/90000000000001/rm1",
+      "TYPE": "VFSDirLayer"
+    },
+    {
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm1b",
+      "REMOVES": [
+        "C:\\90000000000001/rm1/x.txt"
+      ],
+      "TARGET": "/drive_c/90000000000001/rm1",
+      "TYPE": "VFSDirLayer"
+    },
+    {
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm1v2",
+      "TARGET": "/drive_c/90000000000001/rm1",
+      "TYPE": "VFSDirLayer"
+    },
+    {
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm2base",
+      "REMOVES": [
+        "C:\\90000000000001/rm2/Data"
+      ],
+      "TARGET": "/drive_c/90000000000001/rm2",
+      "TYPE": "VFSDirLayer"
+    },
+    {
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm2next",
+      "TARGET": "/drive_c/90000000000001/rm2",
+      "TYPE": "VFSDirLayer"
+    },
+    {
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm3own",
+      "TARGET": "/drive_c/90000000000001/rm3",
+      "TYPE": "VFSDirLayer"
+    },
+    {
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm3tool",
+      "REMOVES": [
+        "C:\\90000000000001/rm3/gone.txt"
+      ],
+      "TARGET": "/drive_c/90000000000001/rm3",
+      "TYPE": "VFSDirLayer"
+    },
+    {
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm4base",
+      "REMOVES": [
+        "C:\\90000000000001/rm4/saves/old.sav"
+      ],
+      "TARGET": "/drive_c/90000000000001/rm4",
+      "TYPE": "VFSDirLayer"
+    },
+    {
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rmprobe.sh",
+      "TARGET": "/drive_c/90000000000001/bin",
+      "TYPE": "VFSFileLayer"
+    }
+  ],
+  "UnifiedRuntime": false,
+  "Variables": {
+    "Content": "<TMP>/90000000000001/DefaultInstance/RUNTIME/drive_c/90000000000001/bin/rmprobe.sh",
+    "ContentPath": "drive_c/90000000000001/bin/rmprobe.sh",
+    "Documents": "C:\\users\\player\\Documents",
+    "GameDir": "C:\\90000000000001",
+    "GameName": "Launch Matrix",
+    "PackageName": "Launch Matrix",
+    "PackageUID": "90000000000001",
+    "PrefixRoot": "",
+    "RunnerMount": "",
+    "RuntimePath": "<TMP>/90000000000001/DefaultInstance/RUNTIME",
+    "ScreenHeight": "<volatile>",
+    "ScreenWidth": "<volatile>",
+    "SteamAppId": "0",
+    "TempPath": "<TMP>/90000000000001/DefaultInstance",
+    "VIDYAGOD_PEER_NAMES": "<volatile>",
+    "VIDYAGOD_PEER_VIPS": "<volatile>",
+    "VIDYAGOD_SANDBOX_NET": "isolated",
+    "VIDYAGOD_SELF_NAME": "<volatile>",
+    "VIDYAGOD_SELF_VIP": "<volatile>",
+    "VIDYAGOD_SUBNET": "<volatile>"
+  },
+  "WorkDir": "<TMP>/90000000000001/DefaultInstance/RUNTIME/drive_c/90000000000001"
+}

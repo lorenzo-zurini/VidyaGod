@@ -65,6 +65,74 @@ bool MountPath(const std::string &Address, std::string &Out)
     Out = Root.empty() ? Rel : Root + "/" + Rel;
     return true;
 }
+
+// The delta beside a node file: its name without its leading dots, or "unit" when nothing is left.
+std::string DeltaBeside(const std::string &NodeFile)
+{
+    const fs::path NP(NodeFile);
+    std::string Stem = NP.stem().string();
+    while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
+    return (NP.parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz")).string();
+}
+
+// Where a launch mounts each list of a fold, by the list's place in the fold: its op, with the place it mounts at
+// (TARGET) and the places its TAKE leaves out of it (HIDE). The one question the proof asks of the lowering, and it is
+// asked without the removals (NodeLower::ContentOps, RemovalHides false): what a removal takes is the fold's own
+// sequence to say (composedOf).
+std::map<size_t, nlohmann::ordered_json> ListPlaces(const Fold::Plan &P)
+{
+    std::map<size_t, nlohmann::ordered_json> Out;
+    for (auto &[K, Op] : NodeLower::ContentOps(P, false)) Out.emplace(K, std::move(Op));
+    return Out;
+}
+
+// What a node's edits (the keys of its FILES with a '#': each an op on the file named before the '#') mean for a state.
+// An edit is made at launch over the file the state holds, and is no entry. But a Delete that no option decides (no
+// WHEN on it) is a removal of its file, made in its turn as a null's is, where the edits come: *Deleted, those files, as
+// written. Returned, why a state is not sure ("" when it is):
+//   - a file one edit deletes so and another edits: the launch hides the file and then writes it, bytes no node lists;
+//   - a file the node lists as null and edits, when its first edit is not an Overwrite that no option decides: the
+//     engine's reader drops such a null (the edits are to write the file whole), so a launch shows the file below it;
+//   - a file the node gives and its own edit deletes (the file, or a folder above it): its record makes the file, and a
+//     launch does not show it.
+// The proof's own reading of the rule the builder has in src/build/resolve.cpp (EditsRefused). Files: a FILES object.
+std::string EditsNotSure(const nlohmann::ordered_json &Files, std::vector<std::string> *Deleted)
+{
+    struct Of { size_t Ops = 0; bool Deletes = false, WritesWhole = false; };
+    std::map<std::string, Of> Edited;
+    std::vector<std::string> Order;
+    std::set<std::string> Gone;
+    for (auto It = Files.begin(); It != Files.end(); ++It)
+    {
+        const size_t H = It.key().find('#');
+        if (H == std::string::npos) continue;
+        const std::string File = It.key().substr(0, H);
+        const auto &Op = It.value();
+        const std::string Mode = Op.is_object() ? Op.value("MODE", std::string()) : std::string();   // (a node file is read as it is: an edit that is no op is none)
+        const bool Sure = !Op.contains("WHEN");
+        Of &E = Edited[File];
+        if (!E.Ops++) { Order.push_back(File); E.WritesWhole = Sure && Mode == "Overwrite"; }
+        if (Sure && Mode == "Delete") E.Deletes = true;
+    }
+    for (const std::string &File : Order)
+    {
+        const Of &E = Edited[File];
+        if (E.Deletes && E.Ops > 1) return File + " is deleted by one edit and edited by another: a launch writes bytes there that no node lists";
+        if (Files.contains(File) && Files[File].is_null() && !E.WritesWhole)
+            return File + " is listed as null and edited, and its first edit does not write it whole (an Overwrite no option decides): a launch shows the file below it";
+        if (E.Deletes) { Gone.insert(File); if (Deleted) Deleted->push_back(File); }
+    }
+    for (auto It = Files.begin(); It != Files.end() && !Gone.empty(); ++It)
+    {
+        if (It.value().is_null() || It.key().find('#') != std::string::npos) continue;
+        for (size_t Cut = It.key().find('/'); ; Cut = It.key().find('/', Cut + 1))
+        {
+            if (Gone.count(Cut == std::string::npos ? It.key() : It.key().substr(0, Cut))) return It.key() + " is given by the node and deleted by its own edit: its record would make a file no launch shows";
+            if (Cut == std::string::npos) break;
+        }
+    }
+    return std::string();
+}
 }
 
 // A node as its file says it: what it takes, what it lists (each at its address, in address order: entry i of its delta
@@ -78,6 +146,9 @@ struct Prover::NodeFiles
     std::vector<F> Listed;
     std::map<std::string, uint64_t> At;                                       // a listed address: its number
     std::vector<std::pair<std::string, nlohmann::ordered_json>> Own;          // its FILES, in its order
+    std::string Away;                                                         // the one node it takes, whole, when that node is not in the folder
+    std::vector<std::string> Deleted;                                         // the files its edits remove in their turn (EditsNotSure)
+    std::string NotSure;                                                      // why its edits leave its state unsure ("": they do not)
     bool OnlyFiles = false;                                                   // nothing but LABEL, TAKE and FILES
 };
 
@@ -143,7 +214,7 @@ std::shared_ptr<Prover::NodeFiles> Prover::filesOf(const std::string &Delta, std
     // (a node of another package taken whole: nothing of it is in this folder, so this node's delta is over nothing and
     // no map of this folder stands for its state, as for a node that takes several. Wipeout XL, Silent Hill 3)
     for (auto &[Tc, Whole] : N->Takes)
-        if (Whole && !NodeHere(D.parent_path().string(), Tc)) Whole = false;
+        if (Whole && !NodeHere(D.parent_path().string(), Tc)) { Whole = false; if (N->Takes.size() == 1) N->Away = Tc; }
     // (its own files at their keys, a file under its i-th WHEN branch at "%WHEN<i>%/<key>": Node10::FileAddress)
     auto Add = [&](const nlohmann::ordered_json &F, int Sub) {
         if (!F.is_object()) return;
@@ -155,7 +226,11 @@ std::shared_ptr<Prover::NodeFiles> Prover::filesOf(const std::string &Delta, std
     if (J.contains("WHEN") && J["WHEN"].is_object()) { int W = 0; for (auto It = J["WHEN"].begin(); It != J["WHEN"].end(); ++It, ++W) if (It.value().is_object() && It.value().contains("FILES")) Add(It.value()["FILES"], W); }
     std::sort(N->Listed.begin(), N->Listed.end(), [](const NodeFiles::F &A, const NodeFiles::F &B) { return A.Path < B.Path; });
     for (size_t I = 0; I < N->Listed.size(); ++I) N->At.emplace(N->Listed[I].Path, I);
-    if (J.contains("FILES") && J["FILES"].is_object()) for (auto It = J["FILES"].begin(); It != J["FILES"].end(); ++It) N->Own.emplace_back(It.key(), It.value());
+    if (J.contains("FILES") && J["FILES"].is_object())
+    {
+        for (auto It = J["FILES"].begin(); It != J["FILES"].end(); ++It) N->Own.emplace_back(It.key(), It.value());
+        N->NotSure = EditsNotSure(J["FILES"], &N->Deleted);
+    }
     N->OnlyFiles = true;
     for (auto It = J.begin(); It != J.end(); ++It) if (It.key() != "LABEL" && It.key() != "TAKE" && It.key() != "FILES") N->OnlyFiles = false;
     Nodes[Delta] = N;
@@ -165,20 +240,24 @@ std::shared_ptr<Prover::NodeFiles> Prover::filesOf(const std::string &Delta, std
 }
 
 // The state of a node that takes other than one node whole, as a launch composes it, from the folder's node files alone.
-// The nodes it reaches are read as the engine's reader lowers them and folded by the engine; then each list of files
-// is laid where the launch mounts it, without what the mount hides, over the lists before it (a later layer of a mount
-// covers an earlier one), and each removal takes its path and what is under it, in the fold's order. Paths are as a
-// mount serves them. Null with WhyNot for what a launch decides, or what cannot be said with certainty.
+// The nodes it reaches are read as the engine's reader lowers them and folded by the engine; then, in the fold's order,
+// each list of files is laid where the launch mounts it, over the lists before it (a later layer of a mount covers an
+// earlier one), and each removal takes its path and what is under it, in its turn: of what the lists before it gave, so
+// what its own node or a later one gives there is there. Paths are as a mount serves them.
 //
-// A REMOVAL IS CERTAIN ONLY WHERE EVERY WAY A LAUNCH MAKES IT GIVES THE SAME FILES. A launch does not make it in its
-// turn: where a map stands for a chain (Composer::MapLayers: a chain of single nodes holding files only, reached one
-// way), the chain's removals stay inside the map and never reach a file another node gave; where the chain is laid node
-// by node, each removal is made after the whole mount (FileEdits::ProcessFileEdits, NodeLower::LowerPlan) and takes the
-// path whoever gave it, a node laid later too. Which of the two a launch does depends on the storage on the machine
-// and on what else the launch composes. So a composition is worked out only when no removal of it meets a file given
-// (a) by any node after it, or (b) before it by a node outside the removing node's own chain (the nodes it reaches).
-// Then the removed path is gone in every case. Otherwise it is said, and nothing is guessed.
-std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, std::string &WhyNot, std::shared_ptr<const PathSet> *Removed)
+// A removal is the fold's to say, by where it stands in the sequence; it is counted there, once, and asked of nothing
+// else: it takes the path by its name as written, as down a chain. What a TAKE leaves out is the fold's to say too (its
+// view), and there the mount is held to it: the lowering's hidden places of a list (ListPlaces) must hide exactly the
+// files the view leaves out, and a file they hide or not by the case of its letters alone is not a state to be sure of.
+// Null with WhyNot for what a launch decides, or where the fold and the mount do not agree.
+//
+// Nothing but the node files is read: no record, no delta (a node of the composition whose delta is gone is composed
+// all the same). It is the engine's whole fold, of every node reached: no node's state is taken from elsewhere to
+// stand for a part of it.
+// Held while it works: the lowered layers of every node reached and the fold's plan (an entry for each list and each
+// removal: what the engine's fold itself needs); one op for each list (ListPlaces); one node file at a time; and the
+// state as it stands. Nothing that grows with lists times removals.
+std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, std::string &WhyNot)
 {
     using OJ = nlohmann::ordered_json;
     auto No = [&](const std::string &Why) { WhyNot = Why; return nullptr; };
@@ -226,34 +305,23 @@ std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, s
     if (!P.Error.empty()) return No("the engine does not compose it: " + P.Error);
     for (const auto &[What, Who] : P.Events)
         if (What == "cycle" || What == "missing") return No(What == "cycle" ? "its TAKEs go round in a ring through " + Who : "it takes " + Who + ", which is no node of its folder");
-    std::map<size_t, OJ> Mounts;                                              // what the launch mounts of each list, by its place in the fold
-    for (auto &[K, Op] : NodeLower::ContentOps(P)) Mounts.emplace(K, std::move(Op));
+    auto Removes = [](const Fold::Item &It) { return It.Kind == "EDIT" && It.Ops.is_array() && std::any_of(It.Ops.begin(), It.Ops.end(), [](const OJ &O) { return O.is_object() && O.value("MODE", std::string()) == "Delete" && !O.contains("WHEN"); }); };
+    auto Folded = [](std::string X) { for (char &C : X) if (C >= 'A' && C <= 'Z') C = static_cast<char>(C - 'A' + 'a'); return X; };
+    // (a path, or a folder above it, in a set: how a hidden place covers what is under it)
+    auto Covers = [](const std::set<std::string> &Set, const std::string &Path) {
+        for (size_t Cut = Path.find('/'); ; Cut = Path.find('/', Cut + 1))
+        {
+            if (Set.count(Cut == std::string::npos ? Path : Path.substr(0, Cut))) return true;
+            if (Cut == std::string::npos) return false;
+        }
+    };
+    const std::map<size_t, OJ> Mounts = ListPlaces(P);                        // what the launch mounts of each list, by its place in the fold
     ++Composed;
     auto S = std::make_shared<StateMap>();
     std::string Cur;                                                          // the node whose file is held
     OJ J;
     std::vector<std::string> Roots;
     std::set<std::string> Nulls;                                              // the paths it lists as null, as its lowered layers name them
-    // (for the rule above: who gave each path, ever; what was removed, and by whom; the nodes each node reaches)
-    std::map<std::string, std::vector<const Taken *>> Gave;
-    std::map<std::string, const Taken *> RemovedBy;
-    std::map<std::string, std::set<std::string>> ReachMemo;
-    auto Reaches = [&](const std::string &From) -> const std::set<std::string> & {
-        auto M = ReachMemo.find(From);
-        if (M != ReachMemo.end()) return M->second;
-        std::set<std::string> &R = ReachMemo[From];
-        std::vector<std::string> Go{ From };
-        while (!Go.empty())
-        {
-            const std::string C = Go.back();
-            Go.pop_back();
-            if (!R.insert(C).second) continue;
-            if (const auto X = Ns.find(C); X != Ns.end())
-                for (const OJ &L : X->second.Lowered["LAYERS"]) if (Fold::TypeOf(L) == "NODE") Go.push_back(L["NODE"].get<std::string>());
-        }
-        return R;
-    };
-    const std::string NotCertain = ": what a launch shows there depends on whether a map stands for a chain or its nodes are laid one by one (a removal is made after the mount, or stays inside the map)";
     for (size_t K = 0; K < P.Seq.size(); ++K)
     {
         const Fold::Item &It = P.Seq[K];
@@ -268,37 +336,20 @@ std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, s
             Roots = Node10::Roots(J, -1);
             Nulls.clear();
             if (J.contains("FILES") && J["FILES"].is_object())
+            {
+                if (const std::string Why = EditsNotSure(J["FILES"], nullptr); !Why.empty()) return No(T.Name + ": " + Why);
                 for (auto F = J["FILES"].begin(); F != J["FILES"].end(); ++F)
                     if (F.value().is_null() && F.key().find('#') == std::string::npos) { std::string U; if (Node10::Unescape(F.key(), U)) Nulls.insert(U); }
+            }
         }
         if (It.Kind == "EDIT")
         {
-            // a removal: the EDIT a null lowers to, or an edit of a file its node lists as null, which a launch writes
-            // whole (bytes no node lists, so no file of the state, as down a chain). Any other edit changes a file
-            // the state holds at launch, and is no entry
+            // a removal (the Delete a null lowers to, or one written as an edit: the launch makes both in their turn);
+            // or an edit of a file its node lists as null, which a launch writes whole (bytes no node lists, so no file
+            // of the state, as down a chain). Any other edit changes a file the state holds at launch, and is no entry
             const std::string Written = T.Lowered["LAYERS"][static_cast<size_t>(It.At)].value("TARGET", std::string());
-            if (!(Written.rfind("FILES/", 0) == 0 && Nulls.count(Written.substr(6))))
-            {   // (an edit of a file the node does not list as null. One whose op is Delete removes its file at launch
-                // all the same, and no node says the file is gone: not a state to be sure of)
-                for (const OJ &Op : It.Ops)
-                    if (Op.is_object() && Op.value("MODE", std::string()) == "Delete")
-                        return No(T.Name + " removes " + It.Target + " by an edit (a key with '#' whose op is Delete), not by listing it as null");
-                continue;
-            }
+            if (!Removes(It) && !(Written.rfind("FILES/", 0) == 0 && Nulls.count(Written.substr(6)))) continue;
             if (It.Target.find("%%") != std::string::npos) return No(T.Name + " removes a path with a percent sign in it (" + It.Target + ")");
-            if (It.From != N.Cid)
-            {   // (b) a file given before it by a node outside its own chain (the node being composed reaches every node)
-                const std::set<std::string> &Mine = Reaches(It.From);
-                auto Outside = [&](const std::map<std::string, std::vector<const Taken *>>::const_iterator &G) -> const Taken * {
-                    for (const Taken *By : G->second) if (!Mine.count(By->Lowered["GEN10"].value("CID", std::string()))) return By;
-                    return nullptr; };
-                // (the path itself, then what is under it: "a/…" does not follow "a" at once, "a-x" and "a.txt" lie between)
-                auto G = Gave.find(It.Target);
-                const Taken *By = G == Gave.end() ? nullptr : Outside(G);
-                for (G = Gave.lower_bound(It.Target + "/"); !By && G != Gave.end() && G->first.compare(0, It.Target.size() + 1, It.Target + "/") == 0; ++G) By = Outside(G);
-                if (By) return No(T.Name + " removes " + It.Target + ", which " + By->Name + ", a node that is not of its chain, gives before it" + NotCertain);
-            }
-            RemovedBy.emplace(It.Target, &T);
             S->erase(It.Target);
             for (auto X = S->lower_bound(It.Target + "/"); X != S->end() && X->first.compare(0, It.Target.size() + 1, It.Target + "/") == 0;) X = S->erase(X);
             continue;
@@ -309,10 +360,16 @@ std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, s
         if (M->second.contains("SUBMOUNTS") || M->second.value("BYTES_ONLY", false)) return No(T.Name + " is mounted in part only");
         if (!It.Except.empty()) return No(T.Name + " is taken again over a node that changed it (it leaves " + It.Except.front() + " to what is below)");
         const std::string At = M->second.value("TARGET", std::string());
-        std::vector<std::string> Hide;
-        if (M->second.contains("HIDE") && M->second["HIDE"].is_array()) for (const auto &H : M->second["HIDE"]) if (H.is_string()) Hide.push_back(H.get<std::string>());
-        if (At.find("%%") != std::string::npos || std::any_of(Hide.begin(), Hide.end(), [](const std::string &H) { return H.find("%%") != std::string::npos; }))
-            return No(T.Name + " is mounted at, or hides, a path with a percent sign in it");
+        std::set<std::string> Hide, HideFolded;                                // the places its TAKE leaves out, as written and with their letters folded
+        if (M->second.contains("HIDE") && M->second["HIDE"].is_array())
+            for (const auto &H : M->second["HIDE"])
+            {
+                std::string X = H.is_string() ? H.get<std::string>() : std::string();
+                while (!X.empty() && X.back() == '/') X.pop_back();
+                if (X.find("%%") != std::string::npos) return No(T.Name + " hides a path with a percent sign in it (" + X + ")");
+                Hide.insert(X); HideFolded.insert(Folded(X));
+            }
+        if (At.find("%%") != std::string::npos) return No(T.Name + " is mounted at a path with a percent sign in it (" + At + ")");
         const int64_t Part = It.Files.value("PART", int64_t(0));
         if (It.Files.value("SUB", int64_t(-1)) != -1 || Part < 0 || static_cast<size_t>(Part) >= Roots.size()) return No("the fold names a list " + T.Name + " does not have");
         for (auto F = J["FILES"].begin(); F != J["FILES"].end(); ++F)
@@ -321,25 +378,16 @@ std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, s
             std::string Root, Rel;
             if (!Node10::ServedPath(F.key(), Root, Rel) || Root != Roots[static_cast<size_t>(Part)]) continue;   // (another list's)
             const std::string Path = At.empty() ? Rel : At + "/" + Rel;
-            const bool Hidden = std::any_of(Hide.begin(), Hide.end(), [&](const std::string &H) { return Path == H || Path.compare(0, H.size() + 1, H + "/") == 0; });
-            if (!It.View.is_null())
-            {   // (the fold's own word on the address: it leaves out in any case of the letters, the mount hides by the name as written)
-                std::string U;
-                Node10::Unescape(F.key(), U);
-                if (Fold::ThroughView(It.View, "FILES/" + U).has_value() == Hidden)
-                    return No(T.Name + ": " + Path + " is left out (false) for the fold and not for the mount, or the reverse (another case of its letters)");
-            }
-            if (Hidden) continue;
-            if (!RemovedBy.empty())
-            {   // (a) a path given after a removal of it, or of a folder it is in
-                for (size_t Cut = Path.find('/'); ; Cut = Path.find('/', Cut + 1))
-                {
-                    const auto Rm = RemovedBy.find(Cut == std::string::npos ? Path : Path.substr(0, Cut));
-                    if (Rm != RemovedBy.end()) return No(T.Name + " gives " + Path + " after " + Rm->second->Name + " removes " + Rm->first + NotCertain);
-                    if (Cut == std::string::npos) break;
-                }
-            }
-            { auto &By = Gave[Path]; if (By.empty() || By.back() != &T) By.push_back(&T); }
+            // the mount's word, by the name as written; the fold's: left out by its TAKE (in any case of the letters,
+            // the fold's own rule)
+            const bool Hidden = Covers(Hide, Path);
+            bool LeftOut = false;
+            if (!It.View.is_null()) { std::string U; Node10::Unescape(F.key(), U); LeftOut = !Fold::ThroughView(It.View, "FILES/" + U).has_value(); }
+            if (Hidden != Covers(HideFolded, Folded(Path)))
+                return No(T.Name + ": " + Path + " is hidden or not by the case of its letters alone: the mount's word on it is not sure");
+            if (Hidden != LeftOut)
+                return No(T.Name + ": the mount " + (Hidden ? "hides " : "shows ") + Path + ", and by the fold it is " + (LeftOut ? "left out" : "there"));
+            if (LeftOut) continue;
             const OJ &V = F.value();
             Row R;
             if (V.is_array() && V.size() >= 2 && V[0].is_number_integer() && V[1].is_string()) { R.Kind = 0; R.Size = V[0].get<uint64_t>(); R.Cid = V[1].get<std::string>(); }
@@ -348,11 +396,6 @@ std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, s
             else return No(T.Name + ": " + F.key() + " is neither a file, a folder nor a link");
             (*S)[Path] = std::move(R);
         }
-    }
-    {   // (what it removed: a node of the chain over it must not give one of these again, stateOf)
-        auto Gone = std::make_shared<PathSet>();
-        for (const auto &[Path, By] : RemovedBy) Gone->insert(Path);
-        *Removed = Gone;
     }
     return S;
 }
@@ -367,15 +410,13 @@ std::shared_ptr<const Prover::StateMap> Prover::stateOf(const std::string &Delta
     struct Step { std::string Delta; std::shared_ptr<NodeFiles> N; };
     std::vector<Step> Chain;
     std::shared_ptr<const StateMap> Base;
-    std::shared_ptr<const PathSet> Gone;                                      // (over a composition: the paths removed so far)
     bool Served = false;
     Plain = true;
     auto Keep = [&](const std::string &D, const std::shared_ptr<const StateMap> &S) {
         PlainOf[D] = Plain; ServedOf[D] = Served;
-        if (Served) GoneOf[D] = Gone;
         States[D] = S;
         StateOrder.push_back(D);
-        while (StateOrder.size() > kStatesKeep) { States.erase(StateOrder.front()); PlainOf.erase(StateOrder.front()); ServedOf.erase(StateOrder.front()); GoneOf.erase(StateOrder.front()); StateOrder.erase(StateOrder.begin()); }
+        while (StateOrder.size() > kStatesKeep) { States.erase(StateOrder.front()); PlainOf.erase(StateOrder.front()); ServedOf.erase(StateOrder.front()); StateOrder.erase(StateOrder.begin()); }
     };
     for (std::string At = Delta;;)
     {
@@ -384,7 +425,6 @@ std::shared_ptr<const Prover::StateMap> Prover::stateOf(const std::string &Delta
         if (const auto It = States.find(At); It != States.end())
         {   // (known, with whether its chain is plain: nothing below it is read again)
             Plain = PlainOf[At]; Served = ServedOf[At];
-            if (Served) Gone = GoneOf[At];
             if (Chain.empty()) return It->second;
             Base = It->second;
             break;
@@ -392,7 +432,7 @@ std::shared_ptr<const Prover::StateMap> Prover::stateOf(const std::string &Delta
         if (!N->Takes.empty() && (N->Takes.size() != 1 || !N->Takes[0].second))
         {   // it takes other than one node whole: composed as a launch composes it. No record stands for that state
             std::string Why;
-            const auto Cs = composedOf(*N, Why, &Gone);
+            const auto Cs = composedOf(*N, Why);
             if (!Cs) { if (WhyNot) *WhyNot = Why; return nullptr; }
             Plain = false; Served = true;
             Keep(At, Cs);
@@ -419,44 +459,40 @@ std::shared_ptr<const Prover::StateMap> Prover::stateOf(const std::string &Delta
     {
         auto S = std::make_shared<StateMap>(*Cur);
         const NodeFiles &N = *Chain[K].N;
-        if (Served)
-        {   // a chain over a composition is laid node by node by every launch (no record of it says plain, so no map
-            // stands for it), and each of its removals is made after the whole mount: a path one of its nodes gives
-            // at or under a path removed below it, or by itself, would be lost at launch, whatever the records
-            // hold (composedOf, the rule above). Said, not held.
-            auto Now = std::make_shared<PathSet>(Gone ? *Gone : PathSet());
-            for (const auto &[Address, V] : N.Own)
-                if (V.is_null() && Address.find('#') == std::string::npos) { std::string Key; if (MountPath(Address, Key)) Now->insert(Key); }
-            Gone = Now;
-            if (!Gone->empty())
-                for (const auto &[Address, V] : N.Own)
-                {
-                    std::string Key;
-                    if (V.is_null() || Address.find('#') != std::string::npos || !MountPath(Address, Key)) continue;
-                    for (size_t Cut = Key.find('/'); ; Cut = Key.find('/', Cut + 1))
-                    {
-                        const std::string Upto = Cut == std::string::npos ? Key : Key.substr(0, Cut);
-                        if (Gone->count(Upto))
-                        {
-                            if (WhyNot) *WhyNot = fs::path(N.File).filename().string() + " gives " + Key + ", and it or a node below it removes " + Upto + ": its chain is over a node that takes other than one node whole, "
-                                                  "so a launch lays it node by node and makes that removal after its mount, losing the file";
-                            return nullptr;
-                        }
-                        if (Cut == std::string::npos) break;
-                    }
-                }
+        auto Gone = [&](const std::string &Key) {                  // the path, and everything under it
+            S->erase(Key);
+            for (auto It = S->lower_bound(Key + "/"); It != S->end() && It->first.compare(0, Key.size() + 1, Key + "/") == 0;) It = S->erase(It);
+        };
+        // (what a launch decides of its edits is no state to be sure of: EditsNotSure)
+        if (!N.NotSure.empty()) { if (WhyNot) *WhyNot = fs::path(N.File).filename().string() + ": " + N.NotSure; return nullptr; }
+        auto KeyOf = [&](const std::string &Address, std::string &Key) {
+            Key = Address;
+            if (!Served || MountPath(Address, Key)) return true;
+            Err = Chain[K].Delta + ": " + Address + " is no address";
+            return false;
+        };
+        // In the order a launch makes them, whatever the order they are written in (Node10's lowering): what the node
+        // removes of its parent's (its nulls, and the files its edits delete: a file it gives inside a folder it lists
+        // as null stays), then what it gives.
+        for (const auto &[Written, V] : N.Own)
+        {
+            std::string Key;
+            if (!V.is_null() || Written.find('#') != std::string::npos) continue;
+            if (!KeyOf(Written, Key)) return nullptr;
+            Gone(Key);
+        }
+        for (const std::string &Address : N.Deleted)
+        {
+            std::string Key;
+            if (!KeyOf(Address, Key)) return nullptr;
+            Gone(Key);
         }
         for (const auto &[Address, V] : N.Own)
         {
-            if (Address.find('#') != std::string::npos) continue;   // (an edit, applied at launch: no entry of the state)
-            std::string Key = Address;
-            if (Served && !MountPath(Address, Key)) { Err = Chain[K].Delta + ": " + Address + " is no address"; return nullptr; }
-            if (V.is_null())
-            {   // gone: the path, and everything under it
-                S->erase(Key);
-                for (auto It = S->lower_bound(Key + "/"); It != S->end() && It->first.compare(0, Key.size() + 1, Key + "/") == 0;) It = S->erase(It);
-                continue;
-            }
+            // (a key with a '#' is an edit, applied at launch: no entry of the state)
+            if (V.is_null() || Address.find('#') != std::string::npos) continue;
+            std::string Key;
+            if (!KeyOf(Address, Key)) return nullptr;
             Row R;
             if (V.is_array() && V.size() >= 2 && V[0].is_number_integer() && V[1].is_string())
             {
@@ -479,10 +515,7 @@ std::shared_ptr<const Prover::StateMap> Prover::stateOf(const std::string &Delta
 bool Prover::State(const std::string &NodeFile, std::map<std::string, Seen> *Out, std::string &WhyNot)
 {
     if (Rd) { Rd->keepTables(KeepTables); Rd->letGo(); } // (between states, as between nodes: a prover kept for a run of diffs holds a bounded set of deltas and records)
-    const fs::path NP(NodeFile);
-    std::string Stem = NP.stem().string();
-    while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
-    const std::string Delta = (NP.parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz")).string();
+    const std::string Delta = DeltaBeside(NodeFile);
     std::string Err;
     bool Plain = false;
     WhyNot.clear();
@@ -509,9 +542,7 @@ bool Prover::Node(const std::string &NodeFile, Result *Out, std::string &Err)
     struct Wide_ { bool Was = vgthreads::WideReads().exchange(true); ~Wide_() { vgthreads::WideReads().store(Was); } } Wide__;
     if (Rd) { Rd->keepTables(KeepTables); Rd->letGo(); } // (between nodes: the reader keeps a bounded set of deltas and records)
     const fs::path NP(NodeFile);
-    std::string Stem = NP.stem().string();
-    while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
-    const std::string Delta = (NP.parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz")).string();
+    const std::string Delta = DeltaBeside(NodeFile);
     const auto Me = filesOf(Delta, Err);
     if (!Me) return false;
     Result R;
@@ -557,20 +588,22 @@ bool Prover::Node(const std::string &NodeFile, Result *Out, std::string &Err)
     // every other entry its record makes (a container's content, its members, what lies between them), by the CID its line names
     for (const delta3::Entry &E : Rec->entries)
         if (E.kind == 0 && !E.listed) Jobs.push_back({ E.path, E.cid, E.size, false });
-    // the node's state, worked out again from the node files; the map's listing must be exactly it
+    // the node's state, worked out again from the node files; the map's listing must be exactly it.
+    // A node that takes other than one node whole: its state is a composition, a fold of every node it reaches, and no
+    // record stands for it. Nothing here would be held to it, so it is not made (the ends of a long chain would each
+    // fold the chain for a word in the result): it is made where a state is needed, for a node over it and for State.
+    // A node over such a one: its record stands for its whole state when it was written with it, which is when it
+    // names its roots, or holds no file at all; one that lists a few files of its own over that parent is written as
+    // its parent is, its own files, and is no claim.
+    const bool Several = !Me->Takes.empty() && (Me->Takes.size() != 1 || !Me->Takes[0].second);
     bool Plain = false;
     std::string WhyNot;
-    const auto St = stateOf(Delta, Err, Plain, &WhyNot);
+    const auto St = Several ? nullptr : stateOf(Delta, Err, Plain, &WhyNot);
     if (!Err.empty()) return false;
-    if (!St) R.NotProven = WhyNot.empty() ? std::string("its state is not worked out") : WhyNot;
-    // (a node that takes other than one node whole: its state is a composition, and no record stands for it. A node
-    // over such a one: its record stands for its whole state when it was written with it, which is when it names its
-    // roots, or holds no file at all; one that lists a few files of its own over that parent is written as its parent
-    // is, its own files, and is no claim)
-    const bool Several = !Me->Takes.empty() && (Me->Takes.size() != 1 || !Me->Takes[0].second);
+    if (!St && !Several) R.NotProven = WhyNot.empty() ? std::string("its state is not worked out") : WhyNot;
     const bool Served = St && ServedOf[Delta];
     if (Rec->plain && (!St || Served)) { Err = Delta + ": its record says its chain is plain, but its node's state is not its files over one node"; return false; }
-    bool Hold = St && !Several;
+    bool Hold = St != nullptr;
     if (Hold && Served && Rec->roots.empty() && std::any_of(St->begin(), St->end(), [](const auto &X) { return X.second.Kind == 0; })) Hold = false;
     if (Hold && !Served)
     {
@@ -693,8 +726,9 @@ bool Prover::Node(const std::string &NodeFile, Result *Out, std::string &Err)
     }
     R.StateHeld = Hold;
     if (Hold) Held.insert(Delta);
-    else if (St) R.NotHeld = Several ? "it takes other than one node whole: no record stands for its state, each node it takes is proven with its own delta"
-                                      : "its record holds its own files and names no roots: its state is its parent's composition and these files, which no record of its own stands for";
+    else if (Several) R.NotHeld = Me->Away.empty() ? "it takes other than one node whole: no record stands for its state, each node it takes is proven with its own delta"
+                                                   : "it takes " + Me->Away + ", which is no node of its folder: no record here stands for its state";
+    else if (St) R.NotHeld = "its record holds its own files and names no roots: its state is its parent's composition and these files, which no record of its own stands for";
     // (kept for the nodes over it: the last few maps)
     Whole.insert(Delta);
     Flats[Delta] = Fm;

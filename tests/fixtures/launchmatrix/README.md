@@ -46,6 +46,7 @@ One bundle (generation 6: one node per file, parents are `NODE` layers), these v
 | `lm_run_chained` | `lm_run`'s resolution through the two-hop chain, at runtime (the exec-time environment order). |
 | `lm_inherits` | A variant containing `lm_run` with content and **no entry**: runs `lm_run`'s entry (folded), and — `lm_run` being in its resolution — is offered and pre-ticked `lm_run`'s grafts too. |
 | `lm_blocked` | A variant containing a part whose `INTO` its composition does not hold: the launch is **refused**, with the reason (no golden; the harness expects the refusal). |
+| `lm_removals` | The runtime case for removals (an `EDIT` of one `Delete`: how gen 10 writes `"path": null`): each made in its turn, by the mount, so a file given again by a later node, or by the removing node inside a folder it removes, stays. Its own probe reports the files. |
 | `lm_run@lm_graft_entry` | `lm_run` run through `--entrypoint lm_graft_entry`: a ticked graft that carries an entry (a mod loader) runs over the variant's mount + grafts. |
 
 Covered, by type:

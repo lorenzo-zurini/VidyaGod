@@ -90,6 +90,20 @@ else echo "  the user's home: read-only"; fi
 echo "=== done"
 """
 
+# The removals' probe (lm_removals): what each removal case shows, a file at a time, then the cases' whole tree.
+RM_PROBE = r"""#!/bin/sh
+set -u
+echo "=== argv"
+i=0; for a in "$@"; do echo "  [$i] $a"; i=$((i+1)); done
+echo "=== removals, each made in its turn"
+for f in rm1/a.txt rm1/b.txt rm1/x.txt rm2/keep.txt rm2/Data/old.txt rm2/Data/new.txt rm3/tool.txt rm3/gone.txt rm4/saves/old.sav rm4/saves/slot1.sav; do
+  echo "  $f: $(cat "$f" 2>/dev/null || echo ABSENT)"
+done
+echo "=== their tree"
+find rm1 rm2 rm3 rm4 2>/dev/null | LC_ALL=C sort | sed 's/^/  /'
+echo "=== done"
+"""
+
 # ---------------------------------------------------------------------------------------------------------
 # content
 # ---------------------------------------------------------------------------------------------------------
@@ -198,6 +212,21 @@ def make_content(B):
     store_zip(f"{B}/lang_v2.zip", {"Localization/english.pak": speech + "english build 2\n"})
     # The synthetic "game" and the synthetic runner binary. probe.sh is mounted at its own sub-target.
     write(f"{B}/probe.sh", PROBE, 0o755)
+    # Removals (a file a version no longer has: gen 10's "path": null, an EDIT of one Delete before the node's own
+    # files), each made in its turn: the files of a later node, or of the removing node itself, at that path stay.
+    write(f"{B}/rm1a/x.txt", "x, as first shipped\n")
+    write(f"{B}/rm1a/a.txt", "A\n")
+    write(f"{B}/rm1b/b.txt", "B\n")
+    write(f"{B}/rm1v2/x.txt", "x, back again\n")
+    write(f"{B}/rm2base/Data/old.txt", "old\n")
+    write(f"{B}/rm2base/keep.txt", "kept\n")
+    write(f"{B}/rm2next/Data/new.txt", "new\n")
+    write(f"{B}/rm3tool/gone.txt", "the tool's, in its first version\n")
+    write(f"{B}/rm3tool/tool.txt", "the tool\n")
+    write(f"{B}/rm3own/gone.txt", "the parent's own\n")
+    write(f"{B}/rm4base/saves/old.sav", "the package's old save\n")
+    write(f"{B}/rm4base/saves/slot1.sav", "the package's slot\n")
+    write(f"{B}/rmprobe.sh", RM_PROBE, 0o755)
     #Drops its own flag then runs the content through an interpreter, so the chain does not depend on the
     #mount preserving an executable bit either.
     write(f"{B}/fakerunner.sh", '#!/bin/sh\n[ "$1" = "--run" ] && shift\nexec /bin/sh "$@"\n', 0o755)
@@ -457,6 +486,32 @@ def nodes(B):
     # resolution plus its own dir — and is NOT offered lm_run's parts: a part goes INTO lm_run exactly (the hard
     # link), and an end containing lm_run is another end.
     add("lm_inherits", [node("lm_run"), {"DIR": "inheritdir", "TARGET": F(G)}], VARIANT="lm_inherits")
+    # (8) REMOVALS, laid node by node, each made in its turn (the mount hides the path in what lies beneath the
+    # removal; a later node's files, and the removing node's own, stay). How gen 10 writes a "path": null.
+    # Case 1: removed in one version (over a node that takes two), given again in the next: x.txt is the next's.
+    add("lm_rm1_a", [{"DIR": "rm1a", "TARGET": F(G + "/rm1")}])
+    add("lm_rm1_b", [{"DIR": "rm1b", "TARGET": F(G + "/rm1")}])
+    add("lm_rm1_both", [node("lm_rm1_a"), node("lm_rm1_b")])
+    add("lm_rm1_v1", [node("lm_rm1_both"), {"EDIT": [{"MODE": "Delete"}], "TARGET": F(G + "/rm1/x.txt")}])
+    add("lm_rm1_v2", [node("lm_rm1_v1"), {"DIR": "rm1v2", "TARGET": F(G + "/rm1")}])
+    # Case 2: a node that removes a folder and gives a file inside it: the new file stays, the old one goes.
+    add("lm_rm2_base", [{"DIR": "rm2base", "TARGET": F(G + "/rm2")}])
+    add("lm_rm2_next", [node("lm_rm2_base"), {"EDIT": [{"MODE": "Delete"}], "TARGET": F(G + "/rm2/Data")},
+                        {"DIR": "rm2next", "TARGET": F(G + "/rm2")}])
+    # Case 3: a parent's own file, then a chain taken after it whose second node removes that path: laid in its turn,
+    # the removal is above the parent's own file too, so neither shows.
+    add("lm_rm3_tool1", [{"DIR": "rm3tool", "TARGET": F(G + "/rm3")}])
+    add("lm_rm3_tool2", [node("lm_rm3_tool1"), {"EDIT": [{"MODE": "Delete"}], "TARGET": F(G + "/rm3/gone.txt")}])
+    add("lm_rm3_parent", [{"DIR": "rm3own", "TARGET": F(G + "/rm3")}, node("lm_rm3_tool2")])
+    # Case 4: a removal inside a kept folder: made by the mount in the package's layers, so the launch neither refuses it nor
+    # is marked failed, and the kept folder (the user's, above) is not touched.
+    add("lm_rm4_base", [{"DIR": "rm4base", "TARGET": F(G + "/rm4")}])
+    add("lm_rm4_next", [node("lm_rm4_base"), {"EDIT": [{"MODE": "Delete"}], "TARGET": F(G + "/rm4/saves/old.sav")}])
+    add("lm_removals", [node("lm_rm1_v2"), node("lm_rm2_next"), node("lm_rm3_parent"), node("lm_rm4_next"),
+                        {"KEEP": {F(G + "/rm4/saves/"): {"NAME": "RmSaves"}}},
+                        {"FILE": "rmprobe.sh", "TARGET": F(G + "/bin")},
+                        play("linux64", G + "/bin/rmprobe.sh", ["--removals"], WORKDIR=G), tile()],
+        VARIANT="lm_removals")
 
     # ---- parts: a node whose list begins with INTO (what it goes into) -------------------------------------
     # Offered to the end it goes INTO (or with a part it goes into applied), applied above the variant (parts

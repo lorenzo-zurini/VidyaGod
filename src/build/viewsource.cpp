@@ -49,7 +49,8 @@ std::unique_ptr<ViewSource> ViewSource::Open(const json &Ops, json Facts, std::s
     V->F = std::move(Facts);
     V->Scratch = std::move(Scratch);
     V->Label = std::move(Name);
-    json Layers = json::array();
+    json Layers = json::array(), Removals = json::array();
+    size_t PlanStart = 0;
     for (const auto &Op : Ops)
     {
         const std::string Type = Op.value("TYPE", std::string());
@@ -58,9 +59,14 @@ std::unique_ptr<ViewSource> ViewSource::Open(const json &Ops, json Facts, std::s
         // places it, by the same function
         const std::string Target = ManifestModel::NormalizeTargetPath(Op.value("TARGET", std::string()));   // (none: the view's root)
         const json L = ManifestModel::MakeVfsSpecLayer(Op, ManifestModel::ResolveLayerSource(Op, fs::path()), Target);
-        if (!L.is_null()) Layers.push_back(L);
+        if (L.is_null()) continue;
+        // (what the plan removes rides on its content ops, each removal once: into the spec's one list, as a launch
+        // makes it, or a file a node of the chain removed would be back in the view. Their paths as written, as the
+        // targets are)
+        ManifestModel::SpecRemovals(Op, Layers.size(), PlanStart, Removals);
+        Layers.push_back(L);
     }
-    const json Spec = { { "mountpoint", "/vg-builder-view" }, { "readonly", true }, { "writelayer", nullptr }, { "layers", Layers } };
+    const json Spec = { { "mountpoint", "/vg-builder-view" }, { "readonly", true }, { "writelayer", nullptr }, { "layers", Layers }, { "removals", Removals } };
     ::Spec Sp;
     std::string Err;
     if (!ParseSpecText(Spec.dump(), Sp, Err)) { if (Error) *Error = V->Label + ": the view's spec: " + Err; return nullptr; }

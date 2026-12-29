@@ -14,8 +14,8 @@
 // A node's resolved state (spec 29, section 5): its files after TAKE and its own FILES, as a state tree.
 //
 // Resolving is a pure function of the node's bytes and of the nodes it takes, so it is done once and kept in the store
-// under the node's CID ("nodestate:<cid>"); a chain of builds resolves in time proportional to what each build
-// changed, never by composing the chain again.
+// under the node's CID (NodeStateKey); a chain of builds resolves in time proportional to what each build changed,
+// never by composing the chain again.
 //
 // What the builder writes, one node taken whole and then the node's FILES, is resolved by that rule alone: the
 // parent's state, then the FILES over it (later wins, null removes). Any other TAKE is composed by the engine's own
@@ -25,13 +25,18 @@
 // its order. Resolved so: several nodes taken whole, the node's own state where its "." puts it, a node taken into a
 // place, an address left out (false). Refused, not guessed: a condition (WHEN) or a part (INTO), which a launch
 // decides; an address of a node taken on its own; a node taken at several places.
+// A composition that is resolved is the engine's whole fold of every node it reaches, laid in the fold's order. A state
+// nothing asks for is never made: a commit of a node that takes several resolves nothing, and its composition is
+// folded only when a node is built on it or its state is asked for.
 //
-// REMOVALS are laid in their turn here, as the format means them and as a chain's map has them: a path one node
-// removes and a later one gives again is there. A launch does not make them in their turn (it makes them after its
-// whole mount, or keeps them inside a chain's map), so where a removal meets a file another node gives, what a launch
-// shows may not be this state. NodeState does not look for that. Over a composition the proof does (D3::Prover says
-// such a state is not worked out, and why), and DiffFromParent, where a state is used to write a node, asks the proof
-// and refuses. Down a chain of single nodes nothing looks: see DiffFromParent.
+// REMOVALS are laid in their turn, here as at launch: a null takes what the nodes before it gave at its path, and what
+// its own node or a later one gives there is there. (A launch hides the path in every layer beneath the removal; a map
+// that stands for a chain carries the chain's removals to what lies before it. NodeLower::ContentOps, Fold's MapLayers.)
+// An edit whose op is Delete (a key with a '#') is such a removal too, made where the edits come, after its node's own
+// files; one an option decides (a WHEN on the op) is an edit as any other, no entry of a state. What the node keeps for
+// the user (KEEP) changes none of it: the user's copy lies above the package's layers.
+// Refused, since a launch would show other files than any state says: a file one edit deletes and another edits; a
+// file listed as null and edited whose first edit does not write it whole (an Overwrite no option decides).
 // ---------------------------------------------------------------------------
 
 namespace Build
@@ -40,13 +45,17 @@ namespace Build
 namespace D3 { class Prover; }
 
 // The state of the node in the file NodePath (its package folder holds the nodes it takes). False (with *Error) when
-// it cannot be resolved yet. *Laid (when asked): the node, or a node down its chain of single whole TAKEs, takes other
-// than one node whole, so that its state is a composition laid down here in the fold's order, with each removal in its
-// turn: a launch may show other files where one of its removals meets a file another node gives (see REMOVALS above).
-bool NodeState(Table &Store, const std::string &NodePath, StateRoot *Out, std::string *Error = nullptr, bool *Laid = nullptr);
+// it cannot be resolved yet.
+bool NodeState(Table &Store, const std::string &NodePath, StateRoot *Out, std::string *Error = nullptr);
+
+// The store's key for a node's state, by the node's CID. Named anew whenever what a state means changes ("nodestate2:"
+// since an edit's Delete became a removal, 29 December 2026), so that what an older builder left in a store is never
+// taken for a state of this one.
+Key NodeStateKey(const std::string &NodeCid);
 
 // The state Base with Edits applied in path order: each (path, value) of a gen 10 FILES object, value null removing
-// the path. Streams Base; holds nothing but Edits.
+// the path, and the files its edits delete removed after them. Streams Base; holds nothing but Edits. With *Error for
+// a value that is no entry, and for edits the builder does not resolve (above).
 StateRoot ApplyFiles(Table &Store, const StateRoot *Base, const nlohmann::ordered_json &Files, std::string *Error = nullptr);
 
 // The FILES object that takes Parent to Child: every path added or changed with its value, every path removed as null.
@@ -59,15 +68,9 @@ nlohmann::ordered_json FilesDiff(const Table &Store, const StateRoot &Parent, co
 //   - a parent whose state the builder does not resolve (NodeState's refusal: the node and the shape);
 //   - a parent whose chain comes to a node that takes other than one node whole, when the proof (D3::Prover::State,
 //     which shares no code with the builder) does not work its state out, or works out another than the builder's:
-//     the proof of the node written could not hold its state, or would fail after hours of build;
-//   - over such a parent, a listing that gives a path which a node below it removes, or which it would remove itself
-//     (a file in a folder it removes): every launch lays that chain node by node and makes each removal after its
-//     whole mount, so the file would be lost at launch though the state, the records and the proof have it.
-// NOT refused: the same listing over a chain of single nodes. It is written as the format means it (a removal in its
-// turn), and is right at launch where a map stands for the chain (the chain holds files only and the launch reaches it
-// one way, its storage on the machine). Where a launch lays such a chain node by node (a node of it holds a line that is
-// no file, the launch reaches into it twice, or its map cannot be opened), the file is lost today: a fault of the engine, written up in ENGINE_REMOVAL_ORDER.md and to
-// be fixed there, not hidden here.
+//     the proof of the node written could not hold its state, or would fail after hours of build.
+// A listing that gives a path which a node below removed, or a file in a folder the node itself removes, is written as
+// any other: the removal is made in its turn, and the file is there, in the state, in the records and at launch.
 // Kept: a prover the caller keeps for its run (one thread's: never the proof thread's own), so that a chain of nodes
 // written one after the other over a composition works each parent out from the one before; null: one made here.
 bool DiffFromParent(Table &Store, const std::string &ParentFile, const nlohmann::ordered_json &Files, std::string *ParentCid,
@@ -90,15 +93,9 @@ struct RepackNode { std::string Stem, Cid; std::set<std::string> Takes; nlohmann
 //     as the node files alone say: a node its composition reaches is not in the package's folder, or holds a
 //     condition (WHEN), is a part (INTO), takes an address of a node on its own, or a node at several places (the
 //     refusals NodeState makes for a shape, by the same rule). What only the written parent can say, the proof's
-//     verdict on its state and a removed path given again, is DiffFromParent's, when the parent is there.
+//     verdict on its state, is DiffFromParent's, when the parent is there.
 bool RepackParents(const std::vector<RepackNode> &Nodes, const std::map<std::string, std::string> &Links, bool DiffNodes,
                    std::vector<std::string> *Parent, std::string *Error = nullptr);
-
-// What a commit knows of the paths a node and its chain remove, kept in the store as the node is made (a node of a
-// chain of single nodes: the removals kept for the node it takes, and its own nulls), so that DiffFromParent asks them
-// of the store and reads no node file again. A node it does not apply to, or whose parent's are not kept, is left to
-// be worked out from the node files when asked.
-void NoteRemovals(Table &Store, const std::string &NodeCid, const nlohmann::ordered_json &Node);
 
 // A FILES value (gen 10, 25.1) as a state entry, and back.
 bool EntryOfValue(const std::string &Path, const nlohmann::ordered_json &V, StateEntry *E);

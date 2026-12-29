@@ -2,6 +2,7 @@
 
 #include "cid.h"
 #include "delta3.h"
+#include "resolve.h"
 #include "store.h"
 
 #include <algorithm>
@@ -481,7 +482,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             for (const Entry &X : E)                                               // recipe: its CID, for the next view
                 if (!X.Recipe.empty()) Store->Put(KeyOf(KindAnswer, "recipe:" + X.Recipe), X.H.Cid);
             Store->Put(KeyOf(KindNode, "node:" + R.NodeCid), fs::absolute(R.Node).string());
-            if (!R.State.empty()) Store->Put(KeyOf(KindNode, "nodestate:" + R.NodeCid), R.State);
+            if (!R.State.empty()) Store->Put(NodeStateKey(R.NodeCid), R.State);
             if (!Store->Flush(Error)) { Undo(); return false; }
         }
         if (!WriteFileAtomic(R.Node, Node.Bytes, Error)) { Undo(); return false; }

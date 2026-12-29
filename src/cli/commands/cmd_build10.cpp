@@ -742,7 +742,7 @@ VG_COMMANDS
           Flag("leaves", "count its leaf chunks") },
         { "build10 state './pkg/Game 1.1.json'", "build10 state './pkg/Game 1.1.json' --diff './pkg/Game 1.0.json'",
           "build10 state x.json --under 'data/' --limit 20" },
-        { "Build::NodeState", "Build::StateReader::Get", "Build::StateReader::ForEach", "Build::StateReader::ForEachFrom",
+        { "Build::NodeState", "Build::NodeStateKey", "Build::StateReader::Get", "Build::StateReader::ForEach", "Build::StateReader::ForEachFrom",
           "Build::StateReader::Count", "Build::StateReader::Ok", "Build::StateReader::Leaves", "Build::Diff", "Build::ValueOfEntry",
           "Build::ParseStateId", "Build::StateEntry::operator==" }, Command::Needs::Config, false,
         [](Command::Context &, const json &A) {
@@ -750,17 +750,12 @@ VG_COMMANDS
             auto T = Build::Table::Open(StoreDir(), &Err);
             if (!T) throw std::runtime_error(Err);
             Build::StateRoot Root;
-            bool Laid = false;
-            if (!Build::NodeState(*T, Command::Str(A, "node"), &Root, &Err, &Laid)) throw std::runtime_error(Err);
+            if (!Build::NodeState(*T, Command::Str(A, "node"), &Root, &Err)) throw std::runtime_error(Err);
             Build::StateRoot Back;
             const bool RoundTrips = Build::ParseStateId(Build::StateId(Root), &Back) && Back == Root;
             Build::StateReader R(*T, Root);
             if (!R.Ok()) throw std::runtime_error("the state's root chunk is not in the store");
             json Out = { {"state", Build::StateId(Root)}, {"entries", R.Count()}, {"id_round_trips", RoundTrips} };
-            // (a composition, or a chain over one: laid down in the fold's order, each removal in its turn. A launch does
-            // not make a removal in its turn, so it may show other files where a removal meets a file another node gives)
-            if (Laid) Out["composed"] = "the node, or a node down its chain, takes other than one node whole: this is the engine's fold laid down in order, each removal in its turn. "
-                                        "A launch may show other files where one of its removals meets a file another node gives (build10 delta prove says whether that is so)";
             const long Limit = A.value("limit", 200);
             if (A.contains("get"))
             {
@@ -872,7 +867,7 @@ VG_COMMANDS
           Flag("stop-at-gap", "stop after the first node in which a container was refused or made again with kept bytes (a plugin gap): the result names the node, nothing after it is built, and the folder is not a whole package"), },
         { "build10 repack ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/repack/[777]\\ Quake" },
         { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
-          "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "Build::D3::Prover::State", "Build::DiffFromParent", "Build::NoteRemovals", "Build::IsPlain", "Build::RepackParents", "delta3::Compress", "delta3::Seekable",
+          "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "Build::D3::Prover::State", "Build::DiffFromParent", "Build::RepackParents", "Build::IsPlain", "delta3::Compress", "delta3::Seekable",
           "Node10::ServedPath",
           "Build::Source::BytesOfCid", "Build::Source::KnownDecode", "Build::StoredSource::BytesOfCid", "Build::StoredSource::KnownDecode", "Build::StoredSource::WriteInto",
           "CidCache::Lookup::Open", "CidCache::Lookup::Of", "CidCache::RecipeInputs", "cidstore::Store::coded",

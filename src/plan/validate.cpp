@@ -863,12 +863,16 @@ void Nodes(const NodeIndex &Idx, std::vector<std::string> &Errors, std::vector<s
                     for (const auto &O : I.Ops)
                     {
                         const std::string Addr = NodeLower::EditAddress(O, I.Target);
-                        //A Delete never reaches the user's state: the launch refuses one that would.
+                        //A removal made in its turn (a Delete no option decides: a node's null) is the mount's: the
+                        //package's own file is gone from its layers and the user's kept copy, above them, stays. A
+                        //Delete an option decides is an edit after the mount: one that reaches the user's state is
+                        //refused by the launch (NodeLower::LowerPlan marks it KEPT), and is said here.
                         if (O.value("MODE", std::string()) == "Delete")
                         {
+                            if (!O.contains("WHEN")) continue;
                             if (const std::string K = NodeLower::KeptUnder(P.Keep, Addr); !K.empty())
-                                Once(Res.Errors, Tag + ": the Delete of '" + I.Target + "' (from '" + I.From + "') reaches '" + K
-                                     + "', which the user keeps — a package never deletes the user's state");
+                                Once(Res.Errors, Tag + ": the Delete of '" + I.Target + "' (from '" + I.From + "') that an option decides reaches '" + K
+                                     + "', which the user keeps — a package never deletes the user's state, and the launch refuses it");
                             continue;
                         }
                         if (!NodeLower::UserOwned(P.Keep, Addr)) continue;

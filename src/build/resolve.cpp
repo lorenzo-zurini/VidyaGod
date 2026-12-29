@@ -44,6 +44,58 @@ json ValueOfEntry(const StateEntry &E)
 
 namespace {
 
+// An edit's op that removes its file in its turn: a Delete no option decides (NodeLower's MadeInTurn).
+bool RemovesInTurn(const json &Op) { return Op.is_object() && Op.value("MODE", std::string()) == "Delete" && !Op.contains("WHEN"); }
+
+// What a node's edits (the keys of its FILES with a '#': each an op on the file named before the '#') make of its
+// state. An edit is made at launch over the file the state holds: it names no bytes of its own, and is no entry. But
+// one that RemovesInTurn is a removal of its file, made in its turn as a null's is (*Deleted: those files, as written).
+// Returned, why the builder does not say the state ("" when it does):
+//   - a file one edit removes so and another edits: a launch hides the file and then writes it, bytes no node lists;
+//   - a file the node lists as null and edits, when its first edit is not an Overwrite that no option decides: such a
+//     null is not lowered to a removal (Node10: its edits are to write the file whole), so a launch would show the
+//     file below it, edited or not, where the state has none;
+//   - a file the node gives and its own edit removes (the file, or a folder above it): the node's record makes the
+//     file, and a launch does not show it.
+// The proof has the same rule in its own code (d3proof.cpp, EditsNotSure): what one refuses, the other does.
+// Files: a FILES object (a listing is not always a checked node's: an edit that is no op is none).
+std::string EditsRefused(const json &Files, std::vector<std::string> *Deleted)
+{
+    struct Of { size_t Ops = 0; bool Removes = false, WritesWhole = false; };
+    std::map<std::string, Of> Edited;
+    std::vector<std::string> Order;                           // (as written: the first refusal, and *Deleted, hang on no map's order)
+    std::set<std::string> Gone;
+    for (auto It = Files.begin(); It != Files.end(); ++It)
+    {
+        const size_t H = It.key().find('#');
+        if (H == std::string::npos) continue;
+        const json &Op = It.value();
+        Of &E = Edited[It.key().substr(0, H)];
+        if (!E.Ops++) { Order.push_back(It.key().substr(0, H)); E.WritesWhole = Op.is_object() && Op.value("MODE", std::string()) == "Overwrite" && !Op.contains("WHEN"); }
+        if (RemovesInTurn(Op)) E.Removes = true;
+    }
+    for (const std::string &File : Order)
+    {
+        const Of &E = Edited[File];
+        if (E.Removes && E.Ops > 1) return File + " is deleted by one edit and edited by another, so a launch writes bytes there that no node lists: not resolved by the builder";
+        if (Files.contains(File) && Files[File].is_null() && !E.WritesWhole)
+            return File + " is listed as null and edited, and its first edit does not write it whole (an Overwrite no option decides), so a launch shows the file below it: not resolved by the builder";
+        if (E.Removes) { Gone.insert(File); if (Deleted) Deleted->push_back(File); }
+    }
+    if (!Gone.empty())
+        for (auto It = Files.begin(); It != Files.end(); ++It)
+        {
+            const std::string &Path = It.key();
+            if (It.value().is_null() || Path.find('#') != std::string::npos) continue;
+            for (size_t Cut = Path.find('/'); ; Cut = Path.find('/', Cut + 1))
+            {
+                if (Gone.count(Cut == std::string::npos ? Path : Path.substr(0, Cut))) return Path + " is given by the node and deleted by its own edit, so its record would make a file no launch shows: not resolved by the builder";
+                if (Cut == std::string::npos) break;
+            }
+        }
+    return std::string();
+}
+
 // The state Base with edits applied: each a path and its FILES value, null removing the path. Given in the order they
 // are made: a path given twice is what it was given last (and a null among them still removes what the base holds
 // under it). Streams Base; holds nothing but the edits.
@@ -93,33 +145,22 @@ StateRoot ApplyEdits(Table &Store, const StateRoot *Base, std::vector<std::pair<
     return Out.Finish();
 }
 
-// The paths a composition removes, kept as a state of their own (each a folder entry): Base's, and More. Nothing in
-// it can fail: a path is only ever added.
-StateRoot WithRemoved(Table &Store, const StateRoot *Base, std::vector<std::string> More)
-{
-    std::sort(More.begin(), More.end());
-    More.erase(std::unique(More.begin(), More.end()), More.end());
-    StateBuilder Out(Store);
-    size_t I = 0;
-    auto Add = [&](const std::string &Path) { StateEntry E; E.Path = Path; E.K = StateEntry::Folder; Out.Add(E); };
-    if (Base)
-        StateReader(Store, *Base).ForEach([&](const StateEntry &E) {
-            for (; I < More.size() && More[I] < E.Path; ++I) Add(More[I]);
-            if (I < More.size() && More[I] == E.Path) ++I;
-            Add(E.Path);
-            return true; });
-    for (; I < More.size(); ++I) Add(More[I]);
-    return Out.Finish();
-}
-
 } // namespace
 
 StateRoot ApplyFiles(Table &Store, const StateRoot *Base, const json &Files, std::string *Error)
 {
     std::vector<std::pair<std::string, const json *>> Ed;
-    // (a key with a '#' is an edit, its value the op: the engine applies it at launch over the file the state holds. It
-    // names no bytes of its own, so the state, and the storage made from it, leave it out)
-    if (Files.is_object()) for (auto It = Files.begin(); It != Files.end(); ++It) if (It.key().find('#') == std::string::npos) Ed.emplace_back(It.key(), &It.value());
+    static const json Null;
+    // (a key with a '#' is an edit: no entry, but for the files its edits remove in their turn, removed as a null
+    // removes: EditsRefused)
+    std::vector<std::string> Gone;
+    if (Files.is_object())
+    {
+        if (const std::string Why = EditsRefused(Files, &Gone); !Why.empty()) { if (Error) *Error = Why; return StateRoot{}; }
+        for (auto It = Files.begin(); It != Files.end(); ++It)
+            if (It.key().find('#') == std::string::npos) Ed.emplace_back(It.key(), &It.value());
+    }
+    for (const std::string &File : Gone) Ed.emplace_back(File, &Null);
     return ApplyEdits(Store, Base, Ed, Error);
 }
 
@@ -160,17 +201,6 @@ std::string NodeFileOf(Table &Store, const std::string &Folder, const std::strin
 }
 
 bool Resolve(Table &Store, const std::string &Path, StateRoot *Out, std::string *Error, int Depth);
-bool Removals(Table &Store, const std::string &Path, StateRoot *Gone, bool *Laid, std::string *Error, int Depth);
-
-// The paths a node's own FILES remove (its nulls; a key with a '#' is an edit).
-std::vector<std::string> NullsOf(const json &Node)
-{
-    std::vector<std::string> Out;
-    if (Node.contains("FILES") && Node["FILES"].is_object())
-        for (auto F = Node["FILES"].begin(); F != Node["FILES"].end(); ++F)
-            if (F.value().is_null() && F.key().find('#') == std::string::npos) Out.push_back(F.key());
-    return Out;
-}
 
 // What a chain of builds is made of, resolved by the chain's own rule: no TAKE, or one node taken whole, then the FILES.
 bool IsChain(const json &J)
@@ -254,10 +284,9 @@ bool SameItem(const Fold::Item &A, const Fold::Item &B)
 // reaches are read as the engine reads them (NodeGraph::ReadNodeBytes: Node10::Lower's layers), folded by the engine
 // (Fold::Resolve: Composer::Compose and Combine, the history rule), and what the fold gives, each node's lists of files
 // and removals in the order and at the places they apply, is laid down in that order: a list's files over what is
-// there (a later layer of a mount covers an earlier one), a removal taking its path and what is under it.
-// *Gone: every path a node of the composition removes, as a state of its own (each a folder entry): what DiffFromParent
-// asks before it lets a node give one of them again.
-bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::string Mine, StateRoot *Out, StateRoot *Gone, std::string *Error, int Depth)
+// there (a later layer of a mount covers an earlier one), a removal taking its path and what is under it, in its turn,
+// as a launch makes it (the mount hides the path in every layer beneath the removal: NodeLower::ContentOps).
+bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::string Mine, StateRoot *Out, std::string *Error, int Depth)
 {
     auto Fail = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
     const std::string Folder = fs::path(Path).parent_path().string();
@@ -289,8 +318,9 @@ bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::
         if (const std::string Why = ShapeRefused(N.Lowered["LAYERS"], &Todo); !Why.empty()) return Fail(File + ": " + Why);
     }
 
-    // ---- folded. (No folder is given with a node: the fold then never stands a chain's map in for the chain, Composer::
-    // MapLayers, and every node's own lists come out. A map is the same chain, stored.)
+    // ---- folded, whole: every node it reaches, by the engine. (No folder is given with a node: the fold then never
+    // stands a chain's map in for the chain, Composer::MapLayers, and every node's own lists come out. A map is the
+    // same chain, stored.)
     Fold::Library Lib;
     for (const auto &[C, N] : Nodes) Lib.Nodes.emplace(C, Fold::Library::Entry{ &N.Lowered, std::string() });
     const Fold::Plan P = Fold::Resolve(Lib, Me);
@@ -298,14 +328,15 @@ bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::
     for (const auto &[What, Who] : P.Events)
         if (What == "cycle" || What == "missing") return Fail(Path + ": " + (What == "cycle" ? "its TAKEs go round in a ring through " : "a node it takes is not in its folder: ") + Who);
 
-    // ---- where to start. A node taken first, whole and where it is, whose own composition is still what this one
-    // begins with (nothing taken after it brought one of its nodes again): its state is kept, or made once and kept,
-    // and only what follows it is laid over it.
-    StateRoot State{}, GoneBelow{};
-    bool Have = false, Over = false;                          // (Over: it starts from the first node's kept state)
+    // ---- where to start laying it down. A node taken first, whole and where it is, whose own fold is, item for item,
+    // what this fold begins with (the two are compared: nothing taken after it changed one of its layers): its state is
+    // kept, or made once and kept, and only what follows it in the fold is laid over it. Nothing is kept from the fold
+    // on that account: what a later TAKE lays again of a node the first one reached, at whatever place, is in the
+    // fold after it, and is laid.
+    StateRoot State{};
+    bool Have = false;
     size_t From = 0;
     static const json Null;                                   // (a removal's value among the edits)
-    std::vector<std::string> GoneHere;                        // (what is removed as it is laid down)
     if (const auto &Ls = Nodes[Me].Lowered["LAYERS"]; !Ls.empty() && Fold::TypeOf(Ls[0]) == "NODE" && !Ls[0].contains("TARGET") && !Ls[0].contains("LEAVE"))
     {
         const std::string First = Ls[0]["NODE"].get<std::string>();
@@ -314,9 +345,8 @@ bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::
         for (size_t K = 0; Same && K < Pf.Seq.size(); ++K) Same = SameItem(Pf.Seq[K], P.Seq[K]);
         if (Same)
         {
-            bool Laid = false;
-            if (!Resolve(Store, Nodes[First].Path, &State, Error, Depth + 1) || !Removals(Store, Nodes[First].Path, &GoneBelow, &Laid, Error, Depth + 1)) return false;
-            Have = Over = true;
+            if (!Resolve(Store, Nodes[First].Path, &State, Error, Depth + 1)) return false;
+            Have = true;
             From = Pf.Seq.size();
         }
     }
@@ -325,14 +355,14 @@ bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::
     std::string Cur;                                          // the node whose file is held
     json J;
     std::vector<std::string> Roots;                           // its lists' folders, by number (Node10::Roots)
-    std::map<std::string, std::string> Nulls;                 // the paths it removes, as its lowered layers name them -> its keys
+    std::map<std::string, std::string> Keys;                  // the paths its FILES name, as its lowered layers name them -> as it writes them
+    std::set<std::string> Nulls;                              // those it lists as null
     std::vector<std::pair<std::string, const json *>> Ed;
-    bool Put = false;
     std::string AErr;
     auto Lay = [&] {
         if (Ed.empty()) return true;
         State = ApplyEdits(Store, Have ? &State : nullptr, Ed, &AErr);
-        Have = true; Put = false;
+        Have = true;
         Ed.clear();
         return AErr.empty();
     };
@@ -348,33 +378,36 @@ bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::
             J = json::parse(ReadAll(Nd->second.Path), nullptr, false);
             if (!J.is_object()) return Fail(Nd->second.Path + ": no longer reads");
             Roots = Node10::Roots(J, -1);
-            Nulls.clear();
+            Keys.clear(); Nulls.clear();
             if (J.contains("FILES") && J["FILES"].is_object())
+            {
+                if (const std::string Why = EditsRefused(J["FILES"], nullptr); !Why.empty()) return Fail(Nd->second.Path + ": " + Why);
                 for (auto F = J["FILES"].begin(); F != J["FILES"].end(); ++F)
-                    if (F.value().is_null() && F.key().find('#') == std::string::npos) { std::string U; if (Node10::Unescape(F.key(), U)) Nulls[U] = F.key(); }
+                {   // (a key with a '#': the file it edits)
+                    const std::string File = F.key().substr(0, F.key().find('#'));
+                    std::string U;
+                    if (!Node10::Unescape(File, U)) continue;
+                    Keys[U] = File;
+                    if (F.value().is_null()) Nulls.insert(U);
+                }
+            }
         }
         const json &Layer = Nd->second.Lowered["LAYERS"][static_cast<size_t>(It.At)];
         std::string Under;
         if (It.Kind == "EDIT")
         {
-            // (a removal is the EDIT a null lowers to; an edit of a file the node lists as null writes it whole at
-            // launch, bytes no state holds, so the path goes as it does in ApplyFiles. Any other edit is applied at
-            // launch over the file the state holds, and is no entry)
+            // (a removal: the Delete a null lowers to, or one written as an edit, which a launch makes in its turn all
+            // the same; or an edit of a file the node lists as null, which a launch writes whole: bytes no state
+            // holds, so the path goes as it does in ApplyFiles. Any other edit is applied at launch over the file
+            // the state holds, and is no entry. A node's removals take nothing the node gives itself, EditsRefused,
+            // so they are laid with its files, the files of the nodes before it being what they take)
             const std::string At = Layer.value("TARGET", std::string());
             const std::string Own = At.rfind("FILES/", 0) == 0 ? At.substr(6) : std::string();
-            const auto Nl = Nulls.find(Own);
-            if (Nl == Nulls.end())
-            {   // (an edit: no entry of the state. But one whose op is Delete removes its file at launch, and the node
-                // does not say the file is gone: the state down a chain keeps such a file, a launch does not)
-                for (const auto &Op : It.Ops)
-                    if (Op.is_object() && Op.value("MODE", std::string()) == "Delete")
-                        return Fail(Nd->second.Path + ": it removes " + Own + " by an edit (a key with '#' whose op is Delete), not by listing it as null: not resolved by the builder");
-                continue;
-            }
+            const auto Ky = Keys.find(Own);
+            const bool Removal = std::any_of(It.Ops.begin(), It.Ops.end(), RemovesInTurn);
+            if (Ky == Keys.end() || !(Removal || Nulls.count(Own))) continue;
             if (!PlaceOf(Own, It.Target, &Under)) return Fail(Path + ": the fold places " + Own + " of " + It.From + " at " + It.Target);
-            if (Put && !Lay()) return Fail(Path + ": " + AErr);                // (a removal after files: of what is there by then)
-            Ed.emplace_back(Under.empty() ? Nl->second : Under + "/" + Nl->second, &Null);
-            GoneHere.push_back(Ed.back().first);
+            Ed.emplace_back(Under.empty() ? Ky->second : Under + "/" + Ky->second, &Null);
             continue;
         }
         if (It.Kind != "CIDS") return Fail(Path + ": the fold gives a " + It.Kind + " layer of " + It.From + ", which is no gen 10 node's list of files");
@@ -405,12 +438,10 @@ bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::
                 if (*Seen != "FILES/" + (Under.empty() ? U : Under + "/" + U)) return Fail(Path + ": the fold places " + U + " of " + It.From + " under " + Under + ", its view at " + *Seen);
             }
             Ed.emplace_back(Under.empty() ? F.key() : Under + "/" + F.key(), &F.value());
-            Put = true;
         }
     }
     if (!Lay()) return Fail(Path + ": " + AErr);
     *Out = Have ? State : StateBuilder(Store).Finish();       // (nothing in it: the empty state)
-    *Gone = WithRemoved(Store, Over ? &GoneBelow : nullptr, std::move(GoneHere));
     return true;
 }
 
@@ -420,7 +451,7 @@ bool Resolve(Table &Store, const std::string &Path, StateRoot *Out, std::string 
     std::string Bytes = ReadAll(Path);
     const std::string Me = CidOfBytes(Bytes);
     std::string Known;
-    if (Store.Get(KeyOf(KindNode, "nodestate:" + Me), &Known) && ParseStateId(Known, Out)) return true;
+    if (Store.Get(NodeStateKey(Me), &Known) && ParseStateId(Known, Out)) return true;
     bool Chain = false;
     {
         const json J = json::parse(Bytes, nullptr, false);
@@ -444,85 +475,41 @@ bool Resolve(Table &Store, const std::string &Path, StateRoot *Out, std::string 
         }
     }
     // (any other TAKE: composed by the engine's fold, from the node's bytes as the engine's reader takes them)
-    if (!Chain)
-    {
-        StateRoot Gone{};
-        if (!Compose(Store, Path, Me, std::move(Bytes), Out, &Gone, Error, Depth)) return false;
-        Store.Put(KeyOf(KindNode, "noderemoved:" + Me), StateId(Gone) + "\t1");
-    }
-    Store.Put(KeyOf(KindNode, "nodestate:" + Me), StateId(*Out));
+    if (!Chain && !Compose(Store, Path, Me, std::move(Bytes), Out, Error, Depth)) return false;
+    Store.Put(NodeStateKey(Me), StateId(*Out));
     Store.Put(KeyOf(KindNode, "node:" + Me), fs::absolute(Path).string());
     return true;
 }
 
-// What is kept of a node's removals ("noderemoved:<cid>": the state's id, a tab, whether it is laid node by node).
-bool KeptRemovals(const Table &Store, const std::string &Cid, StateRoot *Gone, bool *Laid)
-{
-    std::string Known;
-    if (!Store.Get(KeyOf(KindNode, "noderemoved:" + Cid), &Known) || Known.size() < 3 || Known[Known.size() - 2] != '\t' || !ParseStateId(Known.substr(0, Known.size() - 2), Gone)) return false;
-    *Laid = Known.back() == '1';
-    return true;
-}
-
-// Every path the nodes of a node's composition remove (*Gone: a state of folder entries, kept under the node's CID as
-// its state is), and whether a launch lays the node's chain node by node whatever its storage: it, or a node down its
-// chain of single whole TAKEs, takes otherwise (*Laid). No map ever stands for such a chain (a record says plain only
-// over one node, down to the first), so each of those removals reaches a launch as a removal of its own.
-bool Removals(Table &Store, const std::string &Path, StateRoot *Gone, bool *Laid, std::string *Error, int Depth)
+// Whether a node's state is a composition: it, or a node down its chain of single whole TAKEs, takes other than one
+// node whole. Kept under the node's CID ("nodelaid:<cid>").
+bool OverComposition(Table &Store, const std::string &Path, bool *Is, std::string *Error, int Depth)
 {
     if (Depth > 4096) { if (Error) *Error = "a TAKE chain deeper than 4096 (or a ring)"; return false; }
-    std::string Bytes = ReadAll(Path);
+    const std::string Bytes = ReadAll(Path);
     const std::string Me = CidOfBytes(Bytes);
-    if (KeptRemovals(Store, Me, Gone, Laid)) return true;
+    std::string Known;
+    if (Store.Get(KeyOf(KindNode, "nodelaid:" + Me), &Known)) { *Is = Known == "1"; return true; }
     const json J = json::parse(Bytes, nullptr, false);
     if (!Node10::Is(J) || !Node10::Check(J).empty()) { if (Error) *Error = Path + ": not a well-formed gen 10 node"; return false; }
-    if (!IsChain(J))
-    {   // (composed: its state and its removals are worked out together, and kept together)
-        StateRoot State{};
-        if (!Compose(Store, Path, Me, std::move(Bytes), &State, Gone, Error, Depth)) return false;
-        *Laid = true;
-        Store.Put(KeyOf(KindNode, "nodestate:" + Me), StateId(State));
-        Store.Put(KeyOf(KindNode, "node:" + Me), fs::absolute(Path).string());
-    }
-    else
+    *Is = !IsChain(J);
+    if (!*Is && J.contains("TAKE"))
     {
-        StateRoot Below{};
-        bool HaveBelow = false;
-        *Laid = false;
-        if (J.contains("TAKE"))
-        {
-            const std::string Parent = NodeFileOf(Store, fs::path(Path).parent_path().string(), J["TAKE"].begin().key());
-            if (Parent.empty()) { if (Error) *Error = Path + ": the node it takes (" + J["TAKE"].begin().key() + ") is not in its folder"; return false; }
-            if (!Removals(Store, Parent, &Below, Laid, Error, Depth + 1)) return false;
-            HaveBelow = true;
-        }
-        *Gone = WithRemoved(Store, HaveBelow ? &Below : nullptr, NullsOf(J));
+        const std::string Parent = NodeFileOf(Store, fs::path(Path).parent_path().string(), J["TAKE"].begin().key());
+        if (Parent.empty()) { if (Error) *Error = Path + ": the node it takes (" + J["TAKE"].begin().key() + ") is not in its folder"; return false; }
+        if (!OverComposition(Store, Parent, Is, Error, Depth + 1)) return false;
     }
-    Store.Put(KeyOf(KindNode, "noderemoved:" + Me), StateId(*Gone) + (*Laid ? "\t1" : "\t0"));
+    Store.Put(KeyOf(KindNode, "nodelaid:" + Me), *Is ? "1" : "0");
     return true;
 }
 
 } // namespace
 
-bool NodeState(Table &Store, const std::string &NodePath, StateRoot *Out, std::string *Error, bool *Laid)
-{
-    if (!Resolve(Store, NodePath, Out, Error, 0)) return false;
-    StateRoot Gone{};
-    return !Laid || Removals(Store, NodePath, &Gone, Laid, Error, 0);
-}
+Key NodeStateKey(const std::string &NodeCid) { return KeyOf(KindNode, "nodestate2:" + NodeCid); }
 
-void NoteRemovals(Table &Store, const std::string &NodeCid, const json &Node)
+bool NodeState(Table &Store, const std::string &NodePath, StateRoot *Out, std::string *Error)
 {
-    if (!Node.is_object() || !IsChain(Node)) return;          // (a node composed by the fold: with its state, when that is asked)
-    StateRoot Below{};
-    bool Laid = false, Have = false;
-    if (Node.contains("TAKE"))
-    {   // (nothing kept for the node it takes: worked out from the node files when asked)
-        if (!KeptRemovals(Store, Node["TAKE"].begin().key(), &Below, &Laid)) return;
-        Have = true;
-    }
-    const StateRoot Gone = WithRemoved(Store, Have ? &Below : nullptr, NullsOf(Node));
-    Store.Put(KeyOf(KindNode, "noderemoved:" + NodeCid), StateId(Gone) + (Laid ? "\t1" : "\t0"));
+    return Resolve(Store, NodePath, Out, Error, 0);
 }
 
 bool DiffFromParent(Table &Store, const std::string &ParentFile, const json &Files, std::string *ParentCid, json *Diff, std::string *Error, D3::Prover *Kept)
@@ -545,10 +532,9 @@ bool DiffFromParent(Table &Store, const std::string &ParentFile, const StateRoot
     // proof before anything is written: the parent with this diff is exactly the listing
     const StateRoot Again = ApplyFiles(Store, &PS, D, &Err);
     if (!Err.empty() || !(Again == Mine)) return Fail(ParentFile + ": the diff from it does not give the files back");
-    StateRoot Gone{};
-    bool Laid = false;
-    if (!Removals(Store, ParentFile, &Gone, &Laid, &Err, 0)) return Fail(Err);
-    if (Laid)
+    bool Over = false;
+    if (!OverComposition(Store, ParentFile, &Over, &Err, 0)) return Fail(Err);
+    if (Over)
     {
         // Over a composition the builder's state of the parent is the engine's fold, laid down by the builder. The
         // node written from it is proven against the same fold laid down by the proof (d3proof.h), which shares none
@@ -575,29 +561,6 @@ bool DiffFromParent(Table &Store, const std::string &ParentFile, const StateRoot
             return true; });
         if (Differs.empty() && Same != Seen.size()) Differs = "the proof's has " + std::to_string(Seen.size()) + " paths, the builder's " + std::to_string(Same);
         if (!Differs.empty()) return Fail(ParentFile + ": the builder's state of it is not the proof's (" + Differs + ")");
-        // A launch lays such a chain node by node, and applies every removal after its whole mount (FileEdits::
-        // ProcessFileEdits: a Delete runs only in the pass after the mount; NodeLower::LowerPlan): a path a node below
-        // removes and this node gives again would be removed from under this node too. The state, the records and the
-        // proof all have the file; the launch would not. Not written until the engine applies a removal in its turn.
-        // (the same of a file the node gives inside a folder it removes itself, as when an empty folder gets its first file)
-        const StateReader G(Store, Gone);
-        std::set<std::string> Own;
-        for (auto It = D.begin(); It != D.end(); ++It) if (It.value().is_null()) Own.insert(It.key());
-        for (auto It = D.begin(); It != D.end(); ++It)
-        {
-            if (It.value().is_null()) continue;
-            const std::string &K = It.key();
-            StateEntry E;
-            for (size_t At = K.find('/'); ; At = K.find('/', At + 1))
-            {
-                const std::string Upto = At == std::string::npos ? K : K.substr(0, At);
-                const bool Itself = Own.count(Upto) != 0;
-                if (Itself || G.Get(Upto, &E))
-                    return Fail(ParentFile + ": the node gives " + K + ", which " + (Itself ? "it removes itself" : "a node below it removes") + " (" + Upto + "), and its chain comes to a node that takes other than one node whole: a launch lays "
-                                "such a chain node by node and applies removals after its mount, so the file would be lost. Not written as a diff");
-                if (At == std::string::npos) break;
-            }
-        }
     }
     *ParentCid = CidOfBytes(PB);
     // (in convert10's order, as a commit writes it: by address, case folded)

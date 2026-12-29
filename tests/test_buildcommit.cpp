@@ -3558,11 +3558,29 @@ using FileSet = std::map<std::string, std::string>;         // a folder's files:
 
 std::string CidOfText(const std::string &X) { return Build::HashBytes(reinterpret_cast<const unsigned char *>(X.data()), X.size(), 1).Cid; }
 
+// A file's path as a node writes its address (a '#' and a '%' in a name escaped), and an address as a mount serves it.
+std::string AddressOf(const std::string &Path)
+{
+    std::string Out;
+    for (char C : Path) Out += C == '%' ? std::string("%25") : C == '#' ? std::string("%23") : std::string(1, C);
+    return Out;
+}
+std::string ServedOf(const std::string &Address)
+{
+    std::string Root, Rel;
+    Node10::ServedPath(Address, Root, Rel);
+    return Root.empty() ? Rel : Root + "/" + Rel;
+}
+
 // What a launch shows of a node, each file by its address with its bytes: the folder's nodes read by the engine's
 // reader (NodeGraph::ReadTreeJsonBounded), folded (Fold::Resolve), lowered to the launch's ops (NodeLower::LowerPlan),
-// the content ops mounted in-process by the file system (Build::ViewSource), and the removals made in what the mount
-// shows, after it, as a launch makes them (FileEdits::ProcessFileEdits: a removal of what is not there fails).
-bool LaunchShows(const std::string &Pkg, const std::string &NodeFile, const std::string &Scratch, FileSet *Out)
+// the content ops mounted in-process by the file system (Build::ViewSource), every file of the one mount read, and any
+// removal the plan still holds as an edit made in what the mount shows, after it (FileEdits::ProcessFileEdits; a
+// removal made in its turn is the mount's own, and leaves no edit). Laid: every chain laid node by node, no map
+// standing for one (Fold::MapProbe unset, as tests/test_removalorder.cpp launches): the two must show the same files.
+// *Maps: how many maps stand for chains in the plan. A removal the launch would refuse (one an option decides that
+// reaches what is kept for the user) is no launch.
+bool LaunchShows(const std::string &Pkg, const std::string &NodeFile, const std::string &Scratch, FileSet *Out, bool Laid = false, size_t *Maps = nullptr)
 {
     auto No = [](const std::string &Why) { std::fprintf(stderr, "    launch: %s\n", Why.c_str()); return false; };
     std::map<std::string, OJ> Ls;
@@ -3576,41 +3594,33 @@ bool LaunchShows(const std::string &Pkg, const std::string &NodeFile, const std:
     }
     Fold::Library Lib;
     for (const auto &[C, L] : Ls) Lib.Nodes[C] = { &L, Pkg };
+    const Fold::MapProbeFn Probe = Fold::MapProbe();
+    if (Laid) Fold::MapProbe() = nullptr;
     const Fold::Plan P = Fold::Resolve(Lib, Cid::OfFile(NodeFile));
+    Fold::MapProbe() = Probe;
     if (!P.Error.empty()) return No(P.Error);
     for (const auto &[What, Who] : P.Events) if (What == "missing" || What == "cycle") return No(What + " " + Who);
+    const size_t Mapped = static_cast<size_t>(std::count_if(P.Seq.begin(), P.Seq.end(), [](const Fold::Item &I) { return I.Kind == "MAP"; }));
+    if (Laid && Mapped) return No("a map stands for a chain that was to be laid");
+    if (Maps) *Maps = Mapped;
     const OJ Ops = NodeLower::LowerPlan(P);
     std::string Err;
     Out->clear();
-    // Mounted twice, and no mount is asked for every file it has: the first gives all but the last, the second the
-    // last alone. A fault of the file system, not of what is tested here: a file of a gen 10 delta is opened on its
-    // first read by a closure that holds the mount's reader (VidyaGodFS overlay.cpp, the Lazily calls of CidsIndex and
-    // MapIndex), and the closure is let go once it has opened (treelayer.cpp, OnFirstRead::get: `open = nullptr`), so
-    // when the last file of a mount has been opened nothing holds the reader any more, and the file just opened reads
-    // through it (delta3 Flat::source: r->newsOf) after it is freed. One run in five of these tests stopped there.
-    size_t Files = 0;
-    for (int Pass = 0; Pass < 2; ++Pass)
+    auto V = Build::ViewSource::Open(Ops, OJ::object(), Scratch, "launch", &Err);
+    if (!V) return No(Err);
+    std::vector<Build::SourceEntry> Es;
+    if (!V->List(&Es, &Err)) return No(Err);
+    for (const Build::SourceEntry &E : Es)
     {
-        auto V = Build::ViewSource::Open(Ops, OJ::object(), Scratch + (Pass ? "-last" : ""), "launch", &Err);
-        if (!V) return No(Err);
-        std::vector<Build::SourceEntry> Es;
-        if (!V->List(&Es, &Err)) return No(Err);
-        std::vector<const Build::SourceEntry *> Fs;
-        for (const Build::SourceEntry &E : Es) if (E.K == Build::StateEntry::File) Fs.push_back(&E);
-        if (!Pass) Files = Fs.size();
-        if (Fs.size() != Files) return No("the mount lists other files the second time");
-        // (a mount of one file has no other way: it is asked for it)
-        for (size_t K = Pass ? Files - 1 : 0; K < (Pass || Files < 2 ? Files : Files - 1); ++K)
-        {
-            const auto B = V->Bytes(*Fs[K], &Err);
-            if (!B) return No(Fs[K]->Path + ": " + Err);
-            (*Out)[Fs[K]->Path] = std::string(reinterpret_cast<const char *>(B->P), static_cast<size_t>(B->N));
-        }
-        if (Files < 2) break;
+        if (E.K != Build::StateEntry::File) continue;
+        const auto B = V->Bytes(E, &Err);
+        if (!B) return No(E.Path + ": " + Err);
+        (*Out)[E.Path] = std::string(reinterpret_cast<const char *>(B->P), static_cast<size_t>(B->N));
     }
     for (const auto &Op : Ops)
     {
         if (Op.value("TYPE", std::string()) != "FileEdit" || Op.value("MODE", std::string()) != "Delete") continue;
+        if (Op.contains("KEPT")) return No("the launch refuses the removal of " + Op.value("FILE", std::string()) + ", which reaches what is kept for the user");
         const std::string F = Build::AddressOfViewPath(Op.value("FILE", std::string()));
         size_t Gone = Out->erase(F);
         for (auto It = Out->lower_bound(F + "/"); It != Out->end() && It->first.compare(0, F.size() + 1, F + "/") == 0; ++Gone) It = Out->erase(It);
@@ -3620,36 +3630,42 @@ bool LaunchShows(const std::string &Pkg, const std::string &NodeFile, const std:
 }
 
 // The builder's state of a node is what a launch shows of it: the same files, each of the same size and CID. And so is
-// the state the proof works out for it (Build::D3::Prover::State), by its own code.
-bool StateIsWhatALaunchShows(Build::Table &Store, const std::string &Pkg, const std::string &NodeFile, const std::string &Scratch)
+// the state the proof works out for it (Build::D3::Prover::State), by its own code. Against the launch both ways: a map
+// standing for each chain that has one, and every chain laid node by node. MapsStand: a map does stand for a chain in
+// the first (so the two are two launches, not one made twice); false where the fold lays every chain itself, which is
+// then held to as well. Each file by its bytes' CID.
+bool StateIsWhatALaunchShows(Build::Table &Store, const std::string &Pkg, const std::string &NodeFile, const std::string &Scratch, bool MapsStand = true)
 {
-    FileSet Shown;
-    if (!LaunchShows(Pkg, NodeFile, Scratch, &Shown)) return false;
+    using Sizes = std::map<std::string, std::pair<uint64_t, std::string>>;
+    auto Differ = [](const char *Whose, const char *How, Sizes &Have, Sizes &Want) {
+        if (Have == Want) return false;
+        for (const auto &[P, V] : Want) if (!Have.count(P) || Have[P] != V) std::fprintf(stderr, "    %s: %s is %s, a launch (%s) shows %s\n", Whose, P.c_str(), Have.count(P) ? Have[P].second.c_str() : "not there", How, V.second.c_str());
+        for (const auto &[P, V] : Have) if (!Want.count(P)) std::fprintf(stderr, "    %s: it has %s, a launch (%s) does not show it\n", Whose, P.c_str(), How);
+        return true; };
+    Sizes Built, Proven;
     {
+        Build::StateRoot Rt;
+        std::string Err;
+        if (!Build::NodeState(Store, NodeFile, &Rt, &Err)) { std::fprintf(stderr, "    state: %s\n", Err.c_str()); return false; }
+        Build::StateReader(Store, Rt).ForEach([&](const Build::StateEntry &E) { if (E.K == Build::StateEntry::File) Built[Build::AddressOfViewPath(ServedOf(E.Path))] = { E.Size, E.Cid }; return true; });
         Build::D3::Prover P;
         std::map<std::string, Build::D3::Prover::Seen> Seen;
         std::string Why;
         if (!P.State(NodeFile, &Seen, Why)) { std::fprintf(stderr, "    proof state: %s\n", Why.c_str()); return false; }
-        std::map<std::string, std::pair<uint64_t, std::string>> Proof, Launch;
-        for (const auto &[Path, S] : Seen) if (S.Kind == 0) Proof[Build::AddressOfViewPath(Path)] = { S.Size, S.Cid };
-        for (const auto &[Path, B] : Shown) Launch[Path] = { B.size(), CidOfText(B) };
-        if (Proof != Launch)
-        {
-            for (const auto &[Path, V] : Launch) if (!Proof.count(Path) || Proof[Path] != V) std::fprintf(stderr, "    proof state: %s is %s, a launch shows %s\n", Path.c_str(), Proof.count(Path) ? Proof[Path].second.c_str() : "not there", V.second.c_str());
-            for (const auto &[Path, V] : Proof) if (!Launch.count(Path)) std::fprintf(stderr, "    proof state: it has %s, a launch does not show it\n", Path.c_str());
-            return false;
-        }
+        for (const auto &[Path, S] : Seen) if (S.Kind == 0) Proven[Build::AddressOfViewPath(Path)] = { S.Size, S.Cid };
     }
-    Build::StateRoot Rt;
-    std::string Err;
-    if (!Build::NodeState(Store, NodeFile, &Rt, &Err)) { std::fprintf(stderr, "    state: %s\n", Err.c_str()); return false; }
-    std::map<std::string, std::pair<uint64_t, std::string>> Have, Want;
-    Build::StateReader(Store, Rt).ForEach([&](const Build::StateEntry &E) { if (E.K == Build::StateEntry::File) Have[Build::AddressOfViewPath(E.Path)] = { E.Size, E.Cid }; return true; });
-    for (const auto &[P, B] : Shown) Want[P] = { B.size(), CidOfText(B) };
-    if (Have == Want) return true;
-    for (const auto &[P, V] : Want) if (!Have.count(P) || Have[P] != V) std::fprintf(stderr, "    state: %s is %s, a launch shows %s\n", P.c_str(), Have.count(P) ? Have[P].second.c_str() : "not there", V.second.c_str());
-    for (const auto &[P, V] : Have) if (!Want.count(P)) std::fprintf(stderr, "    state: it has %s, a launch does not show it\n", P.c_str());
-    return false;
+    for (int Laid = 0; Laid < 2; ++Laid)
+    {
+        FileSet Shown;
+        size_t Maps = 0;
+        if (!LaunchShows(Pkg, NodeFile, Scratch + (Laid ? "-laid" : ""), &Shown, Laid != 0, &Maps)) return false;
+        if (!Laid && (Maps != 0) != MapsStand) { std::fprintf(stderr, "    launch: %zu maps stand for chains of %s\n", Maps, NodeFile.c_str()); return false; }
+        Sizes Launch;
+        for (const auto &[Path, B] : Shown) Launch[Path] = { B.size(), CidOfText(B) };
+        const char *How = Laid ? "every chain laid" : "maps where they stand";
+        if (Differ("state", How, Built, Launch) | Differ("proof state", How, Proven, Launch)) return false;
+    }
+    return true;
 }
 
 // A launch of a node shows the folder it was built from: every file with its bytes, and no other.
@@ -3771,7 +3787,7 @@ TEST(a_child_is_built_over_a_parent_that_takes_two_nodes_whose_files_meet_at_a_p
     CHECK_EQ(K.CidAt(P.Node, "kept.txt"), CidOfText("only A has this"));
     {   // kept as any node's state is: under its CID, with where its file is
         std::string Sid, Where;
-        CHECK(K.Store->Get(Build::KeyOf(Build::KindNode, "nodestate:" + P.NodeCid), &Sid) && Sid.rfind("state:", 0) == 0);
+        CHECK(K.Store->Get(Build::NodeStateKey(P.NodeCid), &Sid) && Sid.rfind("state:", 0) == 0);
         CHECK(K.Store->Get(Build::KeyOf(Build::KindNode, "node:" + P.NodeCid), &Where) && fs::path(Where).filename() == "Both.json");
     }
     // the child: one path as its parent has it (B's), the other as the node taken first had it, one file gone, one new
@@ -3860,7 +3876,8 @@ TEST(a_parent_that_takes_two_nodes_carrying_one_node_composes_it_once)
         OJ Take;
         if (Way) { Take[M.NodeCid] = true; Take[A.NodeCid] = true; } else { Take[A.NodeCid] = true; Take[M.NodeCid] = true; }
         const Build::CommitResult P = K.Given(Way ? "Mod then patch" : "Patch then mod", Take);
-        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P.Node, K.Scratch()));
+        // (no map stands here: the two chains share their base, so neither is one node's own, and the fold lays them)
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P.Node, K.Scratch(), false));
         CHECK_EQ(K.CidAt(P.Node, "z1.txt"), CidOfText("one, as the patch has it"));
         CHECK(K.CidAt(P.Node, "z2.txt").empty());
         CHECK_EQ(K.CidAt(P.Node, "z3.txt"), CidOfText("three, as the mod has it"));
@@ -3869,7 +3886,7 @@ TEST(a_parent_that_takes_two_nodes_carrying_one_node_composes_it_once)
     const Build::CommitResult A2 = K.Folder("Tweak", { { "z1.txt", "one, as the tweak has it" }, { "z2.txt", "Base's two" }, { "z3.txt", "Base's three" }, { "t.txt", "the tweak's own" } }, Z.Node);
     OJ Again; Again[A2.NodeCid] = true; Again[Z.NodeCid] = true;
     const Build::CommitResult P2 = K.Given("Tweak then base again", Again);
-    CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P2.Node, K.Scratch()));
+    CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P2.Node, K.Scratch(), false));
     CHECK_EQ(K.CidAt(P2.Node, "z1.txt"), CidOfText("Base's one"));
     CHECK_EQ(K.CidAt(P2.Node, "t.txt"), CidOfText("the tweak's own"));
 }
@@ -3908,6 +3925,15 @@ TEST(a_parent_that_takes_what_no_state_can_say_is_refused_by_name)
     { OJ T; T[A.NodeCid] = true; T[B.NodeCid] = "FILES/a%23b"; CHECK(Has(K.Refusal("escape", Node(T)), "a place with an escaped character")); }
     { OJ T; T[A.NodeCid] = true; T[Absent] = true; CHECK(Has(K.Refusal("absent", Node(T)), "(" + Absent + ") is not in its folder")); }
     { OJ T; T[A.NodeCid] = true; T[A.NodeCid + "/FILES/A.TXT"] = false; T[B.NodeCid] = true; CHECK(Has(K.Refusal("case", Node(T)), "only in another case of its letters")); }
+    {   // (the proof says the same of that one, from the places the mount hides of the list)
+        OJ T; T[A.NodeCid] = true; T[A.NodeCid + "/FILES/A.TXT"] = false; T[B.NodeCid] = true;
+        Put(K.Dir + "/case.json", Node(T).dump());
+        Build::D3::Prover Pv;
+        std::map<std::string, Build::D3::Prover::Seen> Seen;
+        std::string Why;
+        CHECK(!Pv.State(K.Dir + "/case.json", &Seen, Why) && Has(Why, "a.txt is hidden or not by the case of its letters alone"));
+        fs::remove(K.Dir + "/case.json");
+    }
     {   // held by a node it takes: refused all the same, and named by that node's file
         OJ T; T[A.NodeCid] = true; T[B.NodeCid] = { { "WHEN", "%opt%==1" } };
         Put(K.Dir + "/Inner.json", Node(T).dump());
@@ -3931,7 +3957,7 @@ std::string WrittenAsADiff(TakePkg &K, const std::string &Label, const FileSet &
     Whole["LABEL"] = Label;
     const std::string Old = K.R + "/old" + std::to_string(K.Seq++);
     int I = 0;
-    for (const auto &[P, B] : Files) { Whole["FILES"][P] = OJ::array({ B.size(), CidOfText(B) }); Put(Old + "/file" + std::to_string(I++), B); }
+    for (const auto &[P, B] : Files) { Whole["FILES"][AddressOf(P)] = OJ::array({ B.size(), CidOfText(B) }); Put(Old + "/file" + std::to_string(I++), B); }
     std::string PCid, Err;
     OJ D;
     if (!Build::DiffFromParent(*K.Store, Parent, Whole["FILES"], &PCid, &D, &Err, Kept)) return Err;
@@ -4020,8 +4046,8 @@ TEST(a_node_written_as_a_diff_from_a_parent_that_takes_two_is_proven_to_be_its_w
     CHECK(LaunchShowsTheFolder(K.Dir, C2.Node, Next, K.Scratch()));
 }
 
-// A node is written as a diff only over a parent whose state the builder and the proof both work out, and never where
-// a launch would lose a file it gives: each refusal names the parent and why, and nothing is written.
+// A node is written as a diff only over a parent whose state the builder and the proof both work out: each refusal
+// names the parent and why, and nothing is written.
 TEST(a_node_is_not_written_as_a_diff_from_a_parent_the_proof_cannot_hold)
 {
     TakePkg K("takediffrefuse");
@@ -4046,85 +4072,92 @@ TEST(a_node_is_not_written_as_a_diff_from_a_parent_the_proof_cannot_hold)
         const std::string Err = WrittenAsADiff(K, "Over a percent", { { "a.txt", "A" }, { "z.txt", "Z" } }, P.Node, &C);
         CHECK(Has(Err, "Percent.json") && Has(Err, "the proof does not work out its state") && Has(Err, "percent sign") && !fs::exists(K.Dir + "/Over a percent.json"));
     }
-    // a path removed in one version and given again in the next, over a parent that takes two: the launch lays that
-    // chain node by node and removes after its mount, so the second version is not written (the first is)
-    OJ T; T[A.NodeCid] = true; T[B.NodeCid] = true;
-    const Build::CommitResult P = K.Given("Both", T);
-    Build::CommitResult V1;
-    CHECK(WrittenAsADiff(K, "V1", { { "a.txt", "A" }, { "b.txt", "B" } }, P.Node, &V1).empty());
-    CHECK(ProvesItsWholeState(V1.Node));
-    {
-        const std::string Err = WrittenAsADiff(K, "V2", { { "a.txt", "A" }, { "b.txt", "B" }, { "x.txt", "x, back again" } }, V1.Node, &C);
-        CHECK(Has(Err, "V1.json") && Has(Err, "the node gives x.txt, which a node below it removes (x.txt)") && Has(Err, "applies removals after its mount") && !fs::exists(K.Dir + "/V2.json"));
-        {   // such a node written by other hands: its files are proven, and its proof says its state is not, and why
-            OJ T2; T2[V1.NodeCid] = true;
-            const Build::CommitResult ByHand = K.Given("V2 by hand", T2, { { "x.txt", "x, back again" } }, V1.Node);
-            bool Whole = true;
-            std::string Not;
-            CHECK(Proves(ByHand.Node, &Whole, &Not) && !Whole && Has(Not, "V2 by hand.json gives x.txt, and it or a node below it removes x.txt") && Has(Not, "after its mount"));
+}
+
+// A removal is made in its turn, by the builder, by the proof and by a launch alike: a path one node removes and a later
+// one gives again is there, a file a node gives inside a folder it removes is there, and a removal a taken chain makes
+// takes what a node laid before the chain gave. Each node is written as a diff, proven with its whole state held, and
+// launched in process both ways (a map for each chain that has one, and every chain laid): the builder's state, the
+// proof's state and the mount show the same files. Teeth: the builder not making a removal it lays down (the file
+// stays in its state); the proof making a removal out of its turn, or not at all; a removal counted twice, by the fold
+// and by the mount's hidden places.
+TEST(a_path_removed_and_given_again_is_written_proven_and_shown_by_a_launch)
+{
+    TakePkg K("takeagain");
+    const Build::CommitResult A = K.Folder("A", { { "a.txt", "A" }, { "x.txt", "x, as first shipped" } });
+    const Build::CommitResult B = K.Folder("B", { { "b.txt", "B" } });
+    auto Written = [&](const std::string &Label, const FileSet &Listing, const std::string &Parent) {
+        Build::CommitResult C;
+        const std::string Err = WrittenAsADiff(K, Label, Listing, Parent, &C);
+        if (!Err.empty()) std::fprintf(stderr, "    %s: %s\n", Label.c_str(), Err.c_str());
+        CHECK(Err.empty());
+        if (Err.empty())
+        {
+            CHECK(ProvesItsWholeState(C.Node) && ProofStateIs(C.Node, Listing));
+            CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, C.Node, K.Scratch()));
+            CHECK(LaunchShowsTheFolder(K.Dir, C.Node, Listing, K.Scratch()));
         }
-        // a file given inside a folder a node below removed is the same case
+        return C; };
+    {   // removed in one version, given again in the next, over a parent that takes two
+        OJ T; T[A.NodeCid] = true; T[B.NodeCid] = true;
+        const Build::CommitResult P = K.Given("Both", T);
+        const Build::CommitResult V1 = Written("V1", { { "a.txt", "A" }, { "b.txt", "B" } }, P.Node);
+        const Build::CommitResult V2 = Written("V2", { { "a.txt", "A" }, { "b.txt", "B" }, { "x.txt", "x, back again" } }, V1.Node);
+        const OJ N1 = OJ::parse(Read(V1.Node), nullptr, false), N2 = OJ::parse(Read(V2.Node), nullptr, false);
+        CHECK(N1.is_object() && N1["FILES"].size() == 1 && N1["FILES"]["x.txt"].is_null());
+        CHECK(N2.is_object() && N2["FILES"].size() == 1 && N2["FILES"]["x.txt"].is_array());
+        CHECK_EQ(K.CidAt(V2.Node, "x.txt"), CidOfText("x, back again"));
+    }
+    {   // a file given inside a folder a node below removed, file by file
         const Build::CommitResult F = K.Folder("Folders", { { "dir/in.txt", "in a folder" }, { "f.txt", "F" } });
-        OJ Tf; Tf[A.NodeCid] = true; Tf[F.NodeCid] = true;
-        const Build::CommitResult Pf = K.Given("With a folder", Tf);
-        Build::CommitResult W1;
-        CHECK(WrittenAsADiff(K, "W1", { { "a.txt", "A" }, { "x.txt", "x, as first shipped" }, { "f.txt", "F" } }, Pf.Node, &W1).empty());
-        const OJ W1n = OJ::parse(Read(W1.Node), nullptr, false);
-        CHECK(W1n.is_object() && W1n["FILES"].contains("dir/in.txt") && W1n["FILES"]["dir/in.txt"].is_null());
-        const std::string Err2 = WrittenAsADiff(K, "W2", { { "a.txt", "A" }, { "x.txt", "x, as first shipped" }, { "f.txt", "F" }, { "dir/in.txt", "back in the folder" } }, W1.Node, &C);
-        CHECK(Has(Err2, "which a node below it removes (dir/in.txt)"));
-        // and a file given inside a folder the node itself removes: the parent holds the folder empty, the node its first file
+        OJ T; T[A.NodeCid] = true; T[F.NodeCid] = true;
+        const Build::CommitResult P = K.Given("With a folder", T);
+        const Build::CommitResult W1 = Written("W1", { { "a.txt", "A" }, { "x.txt", "x, as first shipped" }, { "f.txt", "F" } }, P.Node);
+        Written("W2", { { "a.txt", "A" }, { "x.txt", "x, as first shipped" }, { "f.txt", "F" }, { "dir/in.txt", "back in the folder" } }, W1.Node);
+    }
+    {   // a file given inside a folder the node itself removes: the parent holds the folder empty, the node its first file
         fs::create_directories(K.R + "/emptysrc/saves");
         Put(K.R + "/emptysrc/e.txt", "E");
         Build::CommitResult Em; std::string EmErr;
         CHECK(Build::CommitFolder(K.R + "/emptysrc", K.Dir, "Empty folder", K.Store.get(), &Em, &EmErr));
-        OJ Te; Te[A.NodeCid] = true; Te[Em.NodeCid] = true;
-        const Build::CommitResult Pe = K.Given("With an empty folder", Te);
-        const std::string Err3 = WrittenAsADiff(K, "First save", { { "a.txt", "A" }, { "x.txt", "x, as first shipped" }, { "e.txt", "E" }, { "saves/one.sav", "a save" } }, Pe.Node, &C);
-        CHECK(Has(Err3, "the node gives saves/one.sav, which it removes itself (saves)"));
+        OJ T; T[A.NodeCid] = true; T[Em.NodeCid] = true;
+        const Build::CommitResult P = K.Given("With an empty folder", T);
+        const Build::CommitResult S = Written("First save", { { "a.txt", "A" }, { "x.txt", "x, as first shipped" }, { "e.txt", "E" }, { "saves/one.sav", "a save" } }, P.Node);
+        const OJ N = OJ::parse(Read(S.Node), nullptr, false);
+        CHECK(N.is_object() && N["FILES"].contains("saves") && N["FILES"]["saves"].is_null() && N["FILES"].contains("saves/one.sav"));
     }
-    {   // a removal made inside the parent's own composition counts the same, whether the chain that makes it is
-        // taken first (its removals are kept with its state) or after another node (they are laid down with it)
+    {   // a removal made inside the parent's own composition, by a chain it takes first or after another node: the
+        // parent's state has no such file, and a node over it gives the path again
         const Build::CommitResult Q1 = K.Folder("Q1", { { "q.txt", "Q" }, { "y.txt", "y, as first shipped" } });
         const Build::CommitResult Q2 = K.Folder("Q2", { { "q.txt", "Q" } }, Q1.Node);
         for (int First = 0; First < 2; ++First)
         {
-            OJ Tq;
-            if (First) { Tq[Q2.NodeCid] = true; Tq[B.NodeCid] = true; } else { Tq[B.NodeCid] = true; Tq[Q2.NodeCid] = true; }
-            const Build::CommitResult Pq = K.Given(First ? "Chain first" : "Chain last", Tq);
-            const std::string ErrQ = WrittenAsADiff(K, First ? "Over chain first" : "Over chain last", { { "b.txt", "B" }, { "q.txt", "Q" }, { "y.txt", "y, back again" } }, Pq.Node, &C);
-            CHECK(Has(ErrQ, "the node gives y.txt, which a node below it removes (y.txt)"));
-            Build::CommitResult Fine;
-            CHECK(WrittenAsADiff(K, First ? "Fine over chain first" : "Fine over chain last", { { "b.txt", "B" }, { "q.txt", "Q, changed" } }, Pq.Node, &Fine).empty() && ProvesItsWholeState(Fine.Node));
+            OJ T;
+            if (First) { T[Q2.NodeCid] = true; T[B.NodeCid] = true; } else { T[B.NodeCid] = true; T[Q2.NodeCid] = true; }
+            const Build::CommitResult P = K.Given(First ? "Chain first" : "Chain last", T);
+            CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P.Node, K.Scratch()) && K.CidAt(P.Node, "y.txt").empty());
+            Written(First ? "Over chain first" : "Over chain last", { { "b.txt", "B" }, { "q.txt", "Q" }, { "y.txt", "y, back again" } }, P.Node);
         }
     }
-    {   // a path two nodes of a chain remove (the second removes what is gone already) is one removal, and the
-        // removals that come after it in path order are still kept: whether the chain is taken first (its removals are
-        // kept with it) or laid down after another node
-        const Build::CommitResult R1 = K.Folder("R1", { { "r.txt", "R" }, { "m.txt", "m, first" }, { "w.txt", "w, first" } });
-        const Build::CommitResult R2 = K.Folder("R2", { { "r.txt", "R" } }, R1.Node);
-        OJ Again; Again["LABEL"] = "R3"; Again["TAKE"][R2.NodeCid] = true; Again["FILES"]["m.txt"] = nullptr;
-        const Build::CommitResult R3 = GivenAsWritten(K, Again, {}, R2.Node);
-        for (int First = 0; First < 2; ++First)
-        {
-            OJ Tr;
-            if (First) { Tr[R3.NodeCid] = true; Tr[B.NodeCid] = true; } else { Tr[B.NodeCid] = true; Tr[R3.NodeCid] = true; }
-            const Build::CommitResult Pr = K.Given(First ? "Twice first" : "Twice last", Tr);
-            const std::string ErrR = WrittenAsADiff(K, First ? "Over twice first" : "Over twice last", { { "b.txt", "B" }, { "r.txt", "R" }, { "w.txt", "w, again" } }, Pr.Node, &C);
-            CHECK(Has(ErrR, "the node gives w.txt, which a node below it removes (w.txt)"));
-            const std::string ErrS = WrittenAsADiff(K, First ? "Beside twice first" : "Beside twice last", { { "b.txt", "B" }, { "r.txt", "R" }, { "v.txt", "beside" } }, Pr.Node, &C);
-            CHECK(ErrS.empty());
-        }
+    {   // a parent's own file, then a chain whose second node removes that path: the removal takes the parent's file,
+        // with a map standing for the chain as with the chain laid. And the other way round: a node taken after the
+        // chain gives the path, and it is there
+        const Build::CommitResult D1 = K.Folder("Tool 1", { { "gone.txt", "the tool's, in its first version" }, { "tool.txt", "the tool" } });
+        const Build::CommitResult D2 = K.Folder("Tool 2", { { "tool.txt", "the tool" } }, D1.Node);
+        OJ T; T["."] = true; T[D2.NodeCid] = true;
+        const Build::CommitResult P = K.Given("Parent", T, { { "gone.txt", "the parent's own" }, { "own.txt", "the parent's own, kept" } });
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P.Node, K.Scratch()));
+        CHECK(K.CidAt(P.Node, "gone.txt").empty() && K.CidAt(P.Node, "own.txt") == CidOfText("the parent's own, kept"));
+        Written("Over the parent", { { "own.txt", "the parent's own, kept" }, { "tool.txt", "the tool" }, { "new.txt", "new" } }, P.Node);
+        const Build::CommitResult G = K.Folder("Giver", { { "gone.txt", "given again" } });
+        OJ T2; T2[D2.NodeCid] = true; T2[G.NodeCid] = true;
+        const Build::CommitResult P2 = K.Given("Given again", T2);
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P2.Node, K.Scratch()));
+        CHECK_EQ(K.CidAt(P2.Node, "gone.txt"), CidOfText("given again"));
     }
-    // the same two versions down a chain of single nodes are written, as the format means them (a removal in its turn).
-    // Proven here, not launched. A launch shows the file where a map stands for the chain (files only, reached one way,
-    // its storage on the machine); where a launch lays such a chain node by node (a node of it holds a line that is no
-    // file, the launch reaches into it twice, or its map cannot be opened) the file is lost today: the engine's fault
-    // (ENGINE_REMOVAL_ORDER.md, with the engine session, 28 December 2026), not refused here
-    Build::CommitResult S1, S2;
-    CHECK(WrittenAsADiff(K, "S1", { { "a.txt", "A" } }, A.Node, &S1).empty());
-    CHECK(WrittenAsADiff(K, "S2", { { "a.txt", "A" }, { "x.txt", "x, back again" } }, S1.Node, &S2).empty());
-    CHECK(ProvesItsWholeState(S2.Node));
+    // and down a chain of single nodes, with no node that takes two
+    const Build::CommitResult S1 = Written("S1", { { "a.txt", "A" } }, A.Node);
+    Written("S2", { { "a.txt", "A" }, { "x.txt", "x, back again" } }, S1.Node);
 }
 
 // A node given as it is, with a file of its own, over a parent that takes two: its record holds its own files, as its
@@ -4152,79 +4185,160 @@ TEST(a_node_given_whole_over_a_parent_that_takes_two_holds_its_own_files_only)
     }
 }
 
-// A state the proof cannot work out is said, with why, and never passed in silence: the node's own files are proven,
-// its whole state is not. A condition, an address of a node taken on its own, a node of another folder.
+// A state the proof cannot work out is said, with why, and never passed in silence. It is worked out only where it is
+// needed: a node that takes other than one node whole (or one node of another folder) is proven by its own files, and
+// its proof says no record stands for its state, without composing it; the composition is attempted for a node over it
+// and for the state asked outright, and what cannot be composed is said there: a condition, an address of a node taken
+// on its own, a node of another folder. Teeth: the composed node's own proof composing it (it then says why its state
+// is not worked out, where nothing asked); a node of another folder taken alone said to take several.
 TEST(the_proof_says_which_whole_state_it_could_not_work_out_and_why)
 {
     TakePkg K("takenotproven");
     const Build::CommitResult A = K.Folder("A", { { "a.txt", "A" } });
     const Build::CommitResult B = K.Folder("B", { { "b.txt", "B" } });
-    auto Says = [&](const Build::CommitResult &N, const std::string &What) {
+    const std::string Several = "it takes other than one node whole: no record stands for its state";
+    int Seq = 0;
+    // the node's own proof (which composes nothing, and says what Held); then why a node over it is not proven, and
+    // why its state, asked outright, is not worked out
+    auto Says = [&](const Build::CommitResult &N, const std::string &Held, const std::string &What) {
+        Build::D3::Prover Pv;
+        Build::D3::Prover::Result Res;
+        std::string Err, Why;
+        bool Ok = Pv.Node(N.Node, &Res, Err) && !Res.StateHeld && Res.NotProven.empty() && Res.NotHeld.find(Held) != std::string::npos && Pv.Composed == 0;
+        if (!Ok) std::fprintf(stderr, "    its own proof: %s / not proven \"%s\" / not held \"%s\" / composed %llu\n", Err.c_str(), Res.NotProven.c_str(), Res.NotHeld.c_str(), static_cast<unsigned long long>(Pv.Composed));
+        OJ Over; Over["LABEL"] = "Over " + std::to_string(++Seq); Over["TAKE"][N.NodeCid] = true; Over["FILES"]["over.txt"] = OJ::array({ 4, CidOfText("over") });
+        const Build::CommitResult O = GivenAsWritten(K, Over, { { "over.txt", "over" } }, N.Node);
         bool Whole = true;
-        std::string Not;
-        const bool Ok = Proves(N.Node, &Whole, &Not);
-        if (Not.find(What) == std::string::npos) std::fprintf(stderr, "    not proven: \"%s\" does not say \"%s\"\n", Not.c_str(), What.c_str());
-        return Ok && !Whole && Not.find(What) != std::string::npos; };
-    { OJ T; T[A.NodeCid] = true; T[B.NodeCid] = { { "WHEN", "%opt%==1" } }; CHECK(Says(K.Given("When", T, { { "w.txt", "W" } }), "under a condition (WHEN)")); }
-    { OJ T; T[A.NodeCid] = true; T[B.NodeCid + "/FILES/b.txt"] = "FILES/c.txt"; CHECK(Says(K.Given("Address", T), "takes an address of " + B.NodeCid + " on its own")); }
-    { OJ T; T[A.NodeCid] = true; T[CidOfText("a node of another folder")] = true; CHECK(Says(K.Given("Elsewhere", T), "which is no node of its folder")); }
-    { OJ T; T[CidOfText("a node of another folder")] = true; CHECK(Says(K.Given("Only elsewhere", T, { { "o.txt", "O" } }), "which is no node of its folder")); }
-    // a node whose state is worked out and that no record stands for says that instead: one that takes two. A root says neither
-    { OJ T; T[A.NodeCid] = true; T[B.NodeCid] = true; bool Whole = true; std::string Not, NotHeld; CHECK(Proves(K.Given("Both", T).Node, &Whole, &Not, &NotHeld) && !Whole && Not.empty() && NotHeld.find("it takes other than one node whole") != std::string::npos); }
+        std::string Not, NotHeld;
+        const bool Proven = Proves(O.Node, &Whole, &Not, &NotHeld);
+        std::map<std::string, Build::D3::Prover::Seen> Seen;
+        const bool Stated = Pv.State(N.Node, &Seen, Why);
+        if (!Proven || Whole || Not.find(What) == std::string::npos || !NotHeld.empty() || Stated || Why.find(What) == std::string::npos)
+        { std::fprintf(stderr, "    over it: not proven \"%s\" / not held \"%s\"; its state: \"%s\"; neither says \"%s\"\n", Not.c_str(), NotHeld.c_str(), Why.c_str(), What.c_str()); Ok = false; }
+        return Ok; };
+    { OJ T; T[A.NodeCid] = true; T[B.NodeCid] = { { "WHEN", "%opt%==1" } }; CHECK(Says(K.Given("When", T, { { "w.txt", "W" } }), Several, "under a condition (WHEN)")); }
+    { OJ T; T[A.NodeCid] = true; T[B.NodeCid + "/FILES/b.txt"] = "FILES/c.txt"; CHECK(Says(K.Given("Address", T), Several, "takes an address of " + B.NodeCid + " on its own")); }
+    { OJ T; T[A.NodeCid] = true; T[CidOfText("a node of another folder")] = true; CHECK(Says(K.Given("Elsewhere", T), Several, "which is no node of its folder")); }
+    { OJ T; T[CidOfText("a node of another folder")] = true;
+      CHECK(Says(K.Given("Only elsewhere", T, { { "o.txt", "O" } }), "it takes " + CidOfText("a node of another folder") + ", which is no node of its folder: no record here stands for its state", "which is no node of its folder")); }
+    // a node that takes two and can be composed says the same of itself; a root says neither
+    { OJ T; T[A.NodeCid] = true; T[B.NodeCid] = true; bool Whole = true; std::string Not, NotHeld; CHECK(Proves(K.Given("Both", T).Node, &Whole, &Not, &NotHeld) && !Whole && Not.empty() && NotHeld.find(Several) != std::string::npos); }
     { bool Whole = false; std::string Not, NotHeld; CHECK(Proves(A.Node, &Whole, &Not, &NotHeld) && Whole && Not.empty() && NotHeld.empty()); }
-    // (and a state not worked out is never also said to be held by no record)
-    { OJ T; T[A.NodeCid] = true; T[B.NodeCid] = { { "WHEN", "%opt%==2" } }; bool Whole = true; std::string Not, NotHeld; CHECK(Proves(K.Given("When 2", T).Node, &Whole, &Not, &NotHeld) && !Not.empty() && NotHeld.empty()); }
 }
 
-// A removal that a launch could make two ways. The parent holds a file of its own and then takes a chain whose second
-// node removes that path: laid node by node, the removal takes the parent's file; with a map standing for the chain (it
-// is a chain of files, reached one way), the removal stays inside the map and the parent's file shows. The proof does
-// not work that state out and says why, and no node is written as a diff from such a parent, by a repack or by a
-// commit of a folder over it. (ENGINE_REMOVAL_ORDER.)
-TEST(a_parent_that_takes_a_chain_removing_one_of_its_own_files_has_no_certain_state)
+// The proof folds no composition nobody needs, and neither does a commit. A package of a chain and an end over it that
+// takes the chain's top and another node: every node proven by one prover, nothing was composed (the end's files are
+// proven, and its proof says no record stands for its state); the commit of the end resolved no state. A node written
+// as a diff over the end needs the end's state: the proof composes it, once, and holds the node's whole state. Two
+// names a mount serves otherwise than their addresses are written go down the chain and through the composition.
+// Teeth: the proof of a node composing it eagerly.
+TEST(a_composition_is_folded_only_where_its_state_is_needed)
 {
-    TakePkg K("takecovered");
-    const Build::CommitResult D1 = K.Folder("Tool 1", { { "gone.txt", "the tool's, in its first version" }, { "tool.txt", "the tool" } });
-    const Build::CommitResult D2 = K.Folder("Tool 2", { { "tool.txt", "the tool" } }, D1.Node);
-    OJ Take; Take["."] = true; Take[D2.NodeCid] = true;
-    const Build::CommitResult P = K.Given("Parent", Take, { { "gone.txt", "the parent's own" }, { "own.txt", "the parent's own, kept" } });
-    auto Says = [](const std::string &Err, const std::string &What) { if (Err.find(What) == std::string::npos) std::fprintf(stderr, "    \"%s\" does not say \"%s\"\n", Err.c_str(), What.c_str()); return Err.find(What) != std::string::npos; };
+    TakePkg K("takelazy");
+    const Build::CommitResult C1 = K.Folder("1.0", { { "game.exe", "version one" }, { "data/a.bin", "a" }, { "data/old.bin", "old" }, { "we#ird.txt", "a hash in its name" }, { "100%.sav", "a percent in its name" } });
+    const Build::CommitResult C2 = K.Folder("1.1", { { "game.exe", "version two" }, { "data/a.bin", "a" }, { "data/b.bin", "b" }, { "we#ird.txt", "a hash in its name" }, { "100%.sav", "a percent in its name" } }, C1.Node);
+    const Build::CommitResult C3 = K.Folder("1.2", { { "game.exe", "version 003" }, { "data/b.bin", "b" }, { "we#ird.txt", "a hash in its name" }, { "100%.sav", "a percent in its name" } }, C2.Node);
+    const Build::CommitResult Other = K.Folder("Tool", { { "tool/t.exe", "a tool" } });
+    OJ T; T[C3.NodeCid] = true; T[Other.NodeCid] = true;
+    const Build::CommitResult End = K.Given("End", T, { { "end.cfg", "the end's own" } });
+    std::string Kept;
+    CHECK(!K.Store->Get(Build::NodeStateKey(End.NodeCid), &Kept));           // (the commit of the end resolved nothing)
+    Build::D3::Prover Pv;
+    for (const Build::CommitResult *N : { &C1, &C2, &C3, &Other, &End })
     {
-        Build::D3::Prover Pv;
-        std::map<std::string, Build::D3::Prover::Seen> Seen;
-        std::string Why;
-        CHECK(!Pv.State(P.Node, &Seen, Why) && Says(Why, "Tool 2.json removes gone.txt, which Parent.json, a node that is not of its chain, gives before it"));
-        bool Whole = true;
-        std::string Not;
-        CHECK(Proves(P.Node, &Whole, &Not) && !Whole && Says(Not, "depends on whether a map stands for a chain"));
+        Build::D3::Prover::Result Res;
+        std::string Err;
+        CHECK(Pv.Node(N->Node, &Res, Err));
+        CHECK(Res.NotProven.empty() && Res.StateHeld == (N != &End) && (N != &End || Res.NotHeld.find("it takes other than one node whole") != std::string::npos));
     }
-    {   // (what the two ways are: the builder lays the nodes one by one; the launch of this storage has a map for the chain)
-        FileSet Shown;
-        CHECK(K.CidAt(P.Node, "gone.txt").empty());
-        CHECK(LaunchShows(K.Dir, P.Node, K.Scratch(), &Shown) && Shown.count("gone.txt") && Shown["gone.txt"] == "the parent's own");
-    }
-    Build::CommitResult C;
-    const std::string Err = WrittenAsADiff(K, "Version", { { "own.txt", "the parent's own, kept" }, { "tool.txt", "the tool" } }, P.Node, &C);
-    CHECK(Says(Err, "Parent.json") && Says(Err, "the proof does not work out its state") && !fs::exists(K.Dir + "/Version.json"));
-    // the other way round: a node gives a path after a node laid before it removed it
-    const Build::CommitResult G = K.Folder("Giver", { { "gone.txt", "given again" } });
-    OJ Take2; Take2[D2.NodeCid] = true; Take2[G.NodeCid] = true;
-    const Build::CommitResult P2 = K.Given("Given again", Take2);
-    {
-        Build::D3::Prover Pv;
-        std::map<std::string, Build::D3::Prover::Seen> Seen;
-        std::string Why;
-        CHECK(!Pv.State(P2.Node, &Seen, Why) && Says(Why, "Giver.json gives gone.txt after Tool 2.json removes gone.txt"));
-    }
-    // nor is a folder committed over the first parent: what it changes of the parent could not be said
-    Build::CommitOptions O; O.Parent = P.Node;
-    Build::CommitResult Child;
-    std::string CErr;
-    CHECK(!Build::CommitFolder(K.Lay({ { "own.txt", "the parent's own, kept" }, { "tool.txt", "the tool" }, { "new.txt", "the child's" } }), K.Dir, "Child", K.Store.get(), &Child, &CErr, O));
-    CHECK(Says(CErr, "the parent: ") && Says(CErr, "the proof does not work out its state") && !fs::exists(K.Dir + "/Child.json"));
+    CHECK_EQ(Pv.Composed, uint64_t(0));
+    const FileSet Listing = { { "game.exe", "version 004" }, { "data/b.bin", "b" }, { "tool/t.exe", "a tool" }, { "end.cfg", "the end's own" }, { "we#ird.txt", "a hash in its name" }, { "100%.sav", "a percent in its name" } };
+    Build::CommitResult V;
+    CHECK(WrittenAsADiff(K, "Over the end", Listing, End.Node, &V).empty());
+    Build::D3::Prover::Result Res;
+    std::string Err;
+    CHECK(Pv.Node(V.Node, &Res, Err) && Res.StateHeld);
+    CHECK_EQ(Pv.Composed, uint64_t(1));
+    CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, End.Node, K.Scratch()));
+    CHECK(LaunchShowsTheFolder(K.Dir, V.Node, Listing, K.Scratch()));
+    // and a node that takes that one and another: a composition over a node that is itself over a composition
+    const Build::CommitResult Add = K.Folder("Addon", { { "addon.txt", "an addon" } });
+    OJ T2; T2[V.NodeCid] = true; T2[Add.NodeCid] = true;
+    const Build::CommitResult End2 = K.Given("End over the diff", T2);
+    CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, End2.Node, K.Scratch()));
+    CHECK_EQ(K.CidAt(End2.Node, "100%25.sav"), CidOfText("a percent in its name"));
 }
 
-// ---- What a node's record claims, and what a repack refuses before it builds.
+// A node the first TAKE reaches only at another place, or only in part, and that a later TAKE carries whole and where
+// it is, is laid again by that later TAKE: the fold names a node's place by the node, the view it is seen through and
+// the place it is under, so the two are two places. And the other way round: a node the first TAKE carries whole, that
+// a later TAKE brings into a place, itself or by a node that carries it. The builder's state, the proof's and what a
+// launch shows (a map for each chain that has one, and every chain laid; by contents) are the same files: a
+// composition is the engine's whole fold, laid in its order. And a composition whose first node's delta is gone is
+// composed by the proof all the same: it reads node files alone.
+// Teeth (found by the review of 29 December, with a rule that kept the first node's state and gave the fold nothing of
+// what it reached): the base not laid again, so that the files at the root, or the folder left out, are missing from
+// the builder's state and from the proof's alike.
+TEST(a_node_the_first_take_reaches_at_another_place_is_laid_again_by_a_later_take)
+{
+    TakePkg K("takeagainplace");
+    const Build::CommitResult Base = K.Folder("Base", { { "base.txt", "the base" }, { "shared.txt", "shared, the base's" }, { "intro/a.avi", "an intro" } });
+    OJ Tm; Tm[Base.NodeCid] = true;
+    const Build::CommitResult Mod = K.Given("Mod", Tm, { { "mod.txt", "the mod" } }, Base.Node);
+    {   // a wrapper that takes the base into a folder, then the mod: the base is at the root too
+        OJ Tw; Tw["."] = true; Tw[Base.NodeCid] = "FILES/old";
+        const Build::CommitResult Wrap = K.Given("Wrap", Tw, { { "wrap.txt", "the wrap" } });
+        OJ T; T[Wrap.NodeCid] = true; T[Mod.NodeCid] = true;
+        const Build::CommitResult P = K.Given("Wrapped then modded", T);
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P.Node, K.Scratch(), false));
+        CHECK_EQ(K.CidAt(P.Node, "base.txt"), CidOfText("the base"));
+        CHECK_EQ(K.CidAt(P.Node, "old/base.txt"), CidOfText("the base"));
+        CHECK_EQ(K.CidAt(P.Node, "mod.txt"), CidOfText("the mod"));
+    }
+    {   // a node that takes the base but for its intro, then the mod: the mod carries the base whole, intro and all
+        OJ Tf; Tf[Base.NodeCid] = true; Tf[Base.NodeCid + "/FILES/intro"] = false;
+        const Build::CommitResult First = K.Given("No intro", Tf, { { "first.txt", "the first" } });
+        OJ T; T[First.NodeCid] = true; T[Mod.NodeCid] = true;
+        const Build::CommitResult P = K.Given("No intro then modded", T);
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P.Node, K.Scratch(), false));
+        CHECK_EQ(K.CidAt(P.Node, "intro/a.avi"), CidOfText("an intro"));
+        CHECK_EQ(K.CidAt(P.Node, "first.txt"), CidOfText("the first"));
+    }
+    const Build::CommitResult Top = K.Folder("Top", { { "base.txt", "the base" }, { "shared.txt", "shared, the top's." }, { "top.txt", "the top" } }, Base.Node);
+    {   // the top of the base's chain, then the mod whole: the base is carried once, and the top's file stands
+        OJ T; T[Top.NodeCid] = true; T[Mod.NodeCid] = true;
+        const Build::CommitResult P = K.Given("Modded", T);
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P.Node, K.Scratch(), false));
+        CHECK_EQ(K.CidAt(P.Node, "shared.txt"), CidOfText("shared, the top's."));
+        CHECK(K.CidAt(P.Node, "intro/a.avi").empty());
+    }
+    {   // the mod taken into a place: its base is laid again there
+        OJ T; T[Top.NodeCid] = true; T[Mod.NodeCid] = "FILES/mods";
+        const Build::CommitResult P = K.Given("Mod in a place", T);
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P.Node, K.Scratch(), false));
+        CHECK_EQ(K.CidAt(P.Node, "mods/shared.txt"), CidOfText("shared, the base's"));
+        CHECK_EQ(K.CidAt(P.Node, "shared.txt"), CidOfText("shared, the top's."));
+    }
+    {   // a node taken into a place that carries the mod, which carries the base: laid again there, all the way down
+        OJ Tc; Tc[Mod.NodeCid] = true;
+        const Build::CommitResult Carrier = K.Given("Carrier", Tc, { { "carried.txt", "carried" } }, Mod.Node);
+        OJ T; T[Top.NodeCid] = true; T[Carrier.NodeCid] = "FILES/deep";
+        const Build::CommitResult P = K.Given("Carried in a place", T);
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, P.Node, K.Scratch(), false));
+        CHECK_EQ(K.CidAt(P.Node, "deep/shared.txt"), CidOfText("shared, the base's"));
+    }
+    {   // the first node's delta gone: the proof composes from the node files all the same
+        OJ T; T[Top.NodeCid] = true; T[Mod.NodeCid] = true;
+        OJ P; P["LABEL"] = "Over a top without its delta"; P["TAKE"] = T;
+        Put(K.Dir + "/Recordless.json", P.dump());
+        fs::remove(Top.Unit);
+        Build::D3::Prover Pv;
+        std::map<std::string, Build::D3::Prover::Seen> Seen;
+        std::string Why;
+        CHECK(Pv.State(K.Dir + "/Recordless.json", &Seen, Why) && Seen.count("top.txt") && Seen.count("mod.txt"));
+    }
+}
+
 // A composed node holds a file of its own that a node it takes after itself covers with other bytes of the same size.
 // A node given as it is over it, with a file of its own and an EXEC: the composed node's anchor has that path, but not
 // with the state's bytes, so the node's record makes no claim of a whole state, and its proof passes (the state held
@@ -4326,51 +4440,271 @@ TEST(a_node_file_written_again_under_a_remembered_name_is_not_taken_for_the_node
     CHECK(K.CidAt(K.Dir + "/C.json", "o.txt").empty());
 }
 
-// NodeState says, when asked, that a state is a composition laid down in order (the node, or a node down its chain,
-// takes other than one node whole): what `build10 state` then says of it. Teeth: never said.
-TEST(a_state_says_when_it_is_a_composition_laid_down_in_order)
+// A diff asks the proof for its parent's state only over a composition: the parent, or a node down its chain of single
+// nodes, takes other than one node whole. Seen through a parent whose delta is gone, which the proof cannot read: over
+// a chain of single nodes the diff is made all the same, over a composition it is refused. And what was found out of a
+// node is kept: asked again with the node it takes gone from the folder, it still answers. Teeth: the proof asked
+// whatever the parent; a node over a composition taken for a chain of single nodes; nothing kept.
+TEST(a_diff_asks_the_proof_of_its_parent_only_over_a_composition)
 {
-    TakePkg K("takelaid");
+    TakePkg K("takeasks");
     const Build::CommitResult A = K.Folder("A", { { "a.txt", "A" } });
-    const Build::CommitResult A2 = K.Folder("A2", { { "a.txt", "A, changed" } }, A.Node);
     const Build::CommitResult B = K.Folder("B", { { "b.txt", "B" } });
-    OJ Take; Take[A2.NodeCid] = true; Take[B.NodeCid] = true;
-    const Build::CommitResult P = K.Given("Both", Take);
-    const Build::CommitResult C = K.Folder("Child", { { "a.txt", "A, changed" }, { "b.txt", "B" }, { "c.txt", "C" } }, P.Node);
-    auto Laid = [&](const std::string &Node) { Build::StateRoot Rt; bool L = false; std::string E; CHECK(Build::NodeState(*K.Store, Node, &Rt, &E, &L)); return L; };
-    CHECK(!Laid(A.Node) && !Laid(A2.Node));
-    CHECK(Laid(P.Node) && Laid(C.Node));
+    auto Diff = [&](const std::string &Parent, const FileSet &Files) {
+        OJ Listing = OJ::object(), D;
+        for (const auto &[P, Bytes] : Files) Listing[P] = OJ::array({ Bytes.size(), CidOfText(Bytes) });
+        std::string PCid, Err;
+        return Build::DiffFromParent(*K.Store, Parent, Listing, &PCid, &D, &Err) ? std::string() : Err; };
+    Build::CommitResult S1, V1;
+    CHECK(WrittenAsADiff(K, "S1", { { "a.txt", "A" }, { "s.txt", "S" } }, A.Node, &S1).empty());
+    OJ T; T[A.NodeCid] = true; T[B.NodeCid] = true;
+    const Build::CommitResult P = K.Given("Both", T);
+    CHECK(WrittenAsADiff(K, "V1", { { "a.txt", "A" }, { "b.txt", "B" }, { "v.txt", "V" } }, P.Node, &V1).empty());
+    fs::remove(S1.Unit); fs::remove(V1.Unit);
+    CHECK(Diff(S1.Node, { { "a.txt", "A" }, { "s.txt", "S, changed" } }).empty());
+    const std::string Err = Diff(V1.Node, { { "a.txt", "A" }, { "b.txt", "B" }, { "v.txt", "V, changed" } });
+    CHECK(Err.find("V1.json: the proof does not work out its state") != std::string::npos);
+    fs::remove(A.Node);
+    CHECK(Diff(S1.Node, { { "a.txt", "A" }, { "s.txt", "S, again" } }).empty());
 }
 
-// An edit whose op is Delete (a key with '#') removes its file at launch, and the node does not list the file as null:
-// in a composition neither the builder nor the proof takes it for a state, and both say why. An edit that is no
-// removal is no entry of the state, and leaves the file as it is. Teeth: either refusal taken out (the builder then
-// keeps the file, the proof removes it, and the two disagree).
-TEST(a_delete_written_as_an_edit_in_a_composition_is_no_state)
+// An edit whose op is Delete (a key with '#') is a removal of its file, made in its turn as a null's is: what the nodes
+// before it gave there is gone. In a composition and down a chain of single nodes alike, for the builder, the proof and
+// a launch. One an option decides (a WHEN on the op) is an edit as any other: the state keeps the file. An edit that is
+// no removal leaves the file as it is. Teeth: the builder or the proof taking such a Delete for an edit of no
+// consequence, in a composition or down a chain; an option's Delete made.
+TEST(a_delete_written_as_an_edit_is_a_removal_in_its_turn)
 {
     TakePkg K("takeeditdelete");
     const Build::CommitResult A = K.Folder("A", { { "a.txt", "A" }, { "cfg.ini", "k=0" } });
     const Build::CommitResult B = K.Folder("B", { { "b.txt", "B" } });
-    auto Node = [&](const char *Label, const OJ &Op) { OJ N; N["LABEL"] = Label; N["TAKE"][A.NodeCid] = true; N["TAKE"][B.NodeCid] = true; N["FILES"]["cfg.ini#TEXT"] = Op; return N; };
-    const OJ Delete = Node("Deleting", { { "MODE", "Delete" } }), Edit = Node("Editing", { { "MODE", "Overwrite" }, { "VALUE", "k=1" } });
-    CHECK(Node10::Check(Delete).empty() && Node10::Check(Edit).empty());
-    const Build::CommitResult D = GivenAsWritten(K, Delete, {}, std::string()), E = GivenAsWritten(K, Edit, {}, std::string());
-    {
-        Build::StateRoot Rt;
-        std::string Err;
-        CHECK(!Build::NodeState(*K.Store, D.Node, &Rt, &Err) && Err.find("Deleting.json: it removes cfg.ini by an edit (a key with '#' whose op is Delete)") != std::string::npos);
-        bool Whole = true;
-        std::string Not;
-        CHECK(Proves(D.Node, &Whole, &Not) && !Whole && Not.find("Deleting.json removes cfg.ini by an edit (a key with '#' whose op is Delete)") != std::string::npos);
-    }
-    CHECK_EQ(K.CidAt(E.Node, "cfg.ini"), CidOfText("k=0"));
-    { bool Whole = true; std::string Not, NotHeld; CHECK(Proves(E.Node, &Whole, &Not, &NotHeld) && Not.empty() && !NotHeld.empty()); }
-    {
+    auto Has = [&](const Build::CommitResult &N, const std::string &Path) {   // the builder's state and the proof's: both, or neither
         Build::D3::Prover Pv;
         std::map<std::string, Build::D3::Prover::Seen> Seen;
         std::string Why;
-        CHECK(Pv.State(E.Node, &Seen, Why) && Seen.count("cfg.ini") && Seen["cfg.ini"].Cid == CidOfText("k=0"));
+        CHECK(Pv.State(N.Node, &Seen, Why));
+        CHECK_EQ(!K.CidAt(N.Node, Path).empty(), Seen.count(Path) != 0);
+        return Seen.count(Path) != 0; };
+    auto Composed = [&](const char *Label, const OJ &Op) { OJ N; N["LABEL"] = Label; N["TAKE"][A.NodeCid] = true; N["TAKE"][B.NodeCid] = true; N["FILES"]["cfg.ini#TEXT"] = Op; return N; };
+    {   // in a composition: the file a node below gave is gone, and the node's own files are there
+        OJ N = Composed("Deleting", { { "MODE", "Delete" } });
+        N["FILES"]["stays.txt"] = OJ::array({ 5, CidOfText("stays") });
+        const Build::CommitResult D = GivenAsWritten(K, N, { { "stays.txt", "stays" } }, std::string());
+        CHECK(!Has(D, "cfg.ini") && Has(D, "a.txt") && Has(D, "stays.txt"));
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, D.Node, K.Scratch()));
     }
+    {   // one an option decides, and an edit that is no removal: the file stays in the state
+        const Build::CommitResult W = GivenAsWritten(K, Composed("Deleting by option", { { "MODE", "Delete" }, { "WHEN", "%clean%==1" } }), {}, std::string());
+        const Build::CommitResult E = GivenAsWritten(K, Composed("Editing", { { "MODE", "Overwrite" }, { "VALUE", "k=1" } }), {}, std::string());
+        CHECK(Has(W, "cfg.ini") && Has(E, "cfg.ini"));
+        CHECK_EQ(K.CidAt(E.Node, "cfg.ini"), CidOfText("k=0"));
+    }
+    {   // down a chain of single nodes: the same, and the node's record follows (its proof holds its whole state)
+        OJ N; N["LABEL"] = "Chain deleting"; N["TAKE"][A.NodeCid] = true; N["FILES"]["cfg.ini#TEXT"] = { { "MODE", "Delete" } }; N["FILES"]["own.txt"] = OJ::array({ 3, CidOfText("own") });
+        const Build::CommitResult D = GivenAsWritten(K, N, { { "own.txt", "own" } }, A.Node);
+        CHECK(!Has(D, "cfg.ini") && Has(D, "a.txt") && Has(D, "own.txt"));
+        CHECK(ProvesItsWholeState(D.Node));
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, D.Node, K.Scratch()));
+        OJ W; W["LABEL"] = "Chain deleting by option"; W["TAKE"][A.NodeCid] = true; W["FILES"]["cfg.ini#TEXT"] = { { "MODE", "Delete" }, { "WHEN", "%clean%==1" } };
+        const Build::CommitResult Wd = GivenAsWritten(K, W, {}, A.Node);
+        CHECK(Has(Wd, "cfg.ini") && ProvesItsWholeState(Wd.Node));
+    }
+}
+
+// What a node keeps for the user (KEEP) changes nothing of a removal: a null under a kept folder is a removal in its
+// turn like any other (the user's kept copy lies above the package's layers), so the state has no such file. In a
+// composition that keeps the folder, and down a chain of single nodes with the KEEP on the end above the node that
+// removes; for the builder and for the proof, the chain's records hold their whole states, and a launch of each, which
+// refuses nothing, shows the package's file gone (a map standing for each chain, and every chain laid).
+TEST(a_removal_under_what_is_kept_for_the_user_is_a_removal_in_its_turn)
+{
+    TakePkg K("takekeep");
+    const Build::CommitResult A = K.Folder("A", { { "a.txt", "A" }, { "saves/old.sav", "a save" } });
+    const Build::CommitResult B = K.Folder("B", { { "b.txt", "B" } });
+    auto Files = [&](const Build::CommitResult &N) {            // the builder's state and the proof's: the same paths
+        std::set<std::string> Built, Proven;
+        Build::StateRoot Rt;
+        std::string Err, Why;
+        CHECK(Build::NodeState(*K.Store, N.Node, &Rt, &Err));
+        Build::StateReader(*K.Store, Rt).ForEach([&](const Build::StateEntry &E) { Built.insert(E.Path); return true; });
+        Build::D3::Prover Pv;
+        std::map<std::string, Build::D3::Prover::Seen> Seen;
+        CHECK(Pv.State(N.Node, &Seen, Why));
+        for (const auto &[Path, S] : Seen) Proven.insert(Path);
+        CHECK(Built == Proven);
+        return Built; };
+    {   // a composition that keeps the folder and removes a file in it
+        OJ N; N["LABEL"] = "Keeping"; N["TAKE"][A.NodeCid] = true; N["TAKE"][B.NodeCid] = true; N["FILES"]["saves/old.sav"] = nullptr; N["KEEP"]["FILES/saves/"] = { { "NAME", "saves" } };
+        CHECK(Node10::Check(N).empty());
+        const Build::CommitResult Kc = GivenAsWritten(K, N, {}, std::string());
+        CHECK(Files(Kc) == std::set<std::string>({ "a.txt", "b.txt" }));
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, Kc.Node, K.Scratch()));
+    }
+    {   // a chain: the node that removes, and over it the end that keeps the folder
+        OJ R; R["LABEL"] = "Removing"; R["TAKE"][A.NodeCid] = true; R["FILES"]["saves/old.sav"] = nullptr;
+        const Build::CommitResult Rm = GivenAsWritten(K, R, {}, A.Node);
+        OJ E; E["LABEL"] = "End"; E["TAKE"][Rm.NodeCid] = true; E["FILES"]["end.txt"] = OJ::array({ 3u, CidOfText("end") }); E["KEEP"]["FILES/saves/"] = { { "NAME", "saves" } };
+        CHECK(Node10::Check(E).empty());
+        const Build::CommitResult End = GivenAsWritten(K, E, { { "end.txt", "end" } }, Rm.Node);
+        CHECK(Files(Rm) == std::set<std::string>({ "a.txt" }));
+        CHECK(Files(End) == std::set<std::string>({ "a.txt", "end.txt" }));
+        CHECK(ProvesItsWholeState(Rm.Node) && ProvesItsWholeState(End.Node));
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, Rm.Node, K.Scratch()));
+        CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, End.Node, K.Scratch()));
+    }
+}
+
+// Edits that would make a launch show other files than any state says are no state, for the builder and for the proof
+// alike, each by its own code and each saying which file and why: a file one edit deletes and another edits (the launch
+// hides it and then writes it: bytes no node lists); a file listed as null and edited whose first edit does not write
+// it whole (the engine's reader drops such a null, so the file below it would show: a Delete an option decides, a
+// keyed write, an Overwrite an option decides, an Overwrite that is not the first); a file the node gives and its own
+// edit deletes, itself or by a folder above it (its record would make a file no launch shows). In a composition and in
+// a node that takes nothing or one node (a commit of such a node is refused). What is a state: a file listed as null
+// that its first edit overwrites whole (the launch writes it; the state has no file there), a file with several edits
+// of which none deletes, a file beside a deleted folder whose name begins as the folder's. Teeth: any of the three
+// rules taken out of the builder or of the proof; the first edit not the one asked; an option's Overwrite taken for a
+// whole write; the edits of all files counted as one file's; a folder's name matched as a prefix of letters; a
+// null-listed file that its edits write left in a composition's state.
+TEST(edits_that_leave_what_a_launch_shows_unsure_are_no_state_for_the_builder_or_the_proof)
+{
+    TakePkg K("takeedits");
+    const Build::CommitResult A = K.Folder("A", { { "a.txt", "A" }, { "cfg.ini", "k=0" } });
+    const Build::CommitResult B = K.Folder("B", { { "b.txt", "B" } });
+    const OJ Delete = { { "MODE", "Delete" } }, Write = { { "MODE", "Overwrite" }, { "VALUE", "k=1" } }, Key = { { "MODE", "ConfigWrite" }, { "KEY", "k=" }, { "VALUE", "2" } };
+    const OJ DeleteByOption = { { "MODE", "Delete" }, { "WHEN", "%clean%==1" } }, WriteByOption = { { "MODE", "Overwrite" }, { "VALUE", "k=1" }, { "WHEN", "%clean%==1" } };
+    // the node: a composition of A and B, or a node that takes nothing, with these FILES
+    auto Node = [&](bool Composed, const std::vector<std::pair<std::string, OJ>> &Files) {
+        OJ N; N["LABEL"] = "Edited";
+        if (Composed) { N["TAKE"][A.NodeCid] = true; N["TAKE"][B.NodeCid] = true; }
+        for (const auto &[P, V] : Files) N["FILES"][P] = V;
+        return N; };
+    // what the builder and the proof each say of it ("": a state)
+    auto Says = [&](const OJ &N, std::string *Built, std::string *Proven, std::set<std::string> *Paths) {
+        const std::string File = K.Dir + "/Edited.json";
+        Put(File, N.dump());
+        Build::StateRoot Rt;
+        Built->clear(); Proven->clear(); Paths->clear();
+        std::set<std::string> Mine;
+        if (Build::NodeState(*K.Store, File, &Rt, Built)) Build::StateReader(*K.Store, Rt).ForEach([&](const Build::StateEntry &E) { Mine.insert(E.Path); return true; });
+        Build::D3::Prover Pv;
+        std::map<std::string, Build::D3::Prover::Seen> Seen;
+        if (Pv.State(File, &Seen, *Proven)) for (const auto &[Path, S] : Seen) Paths->insert(Path);
+        CHECK(Mine == *Paths);
+        fs::remove(File); };
+    auto Refused = [&](const std::vector<std::pair<std::string, OJ>> &Files, const std::string &Why) {
+        bool Ok = true;
+        for (int Composed = 0; Composed < 2; ++Composed)
+        {
+            std::string Built, Proven;
+            std::set<std::string> Paths;
+            Says(Node(Composed != 0, Files), &Built, &Proven, &Paths);
+            if (Built.find("Edited.json: " + Why) == std::string::npos || Built.find("not resolved by the builder") == std::string::npos || Proven.find("Edited.json: " + Why) == std::string::npos)
+            { std::fprintf(stderr, "    %s: the builder says \"%s\", the proof \"%s\"\n", Composed ? "composed" : "alone", Built.c_str(), Proven.c_str()); Ok = false; }
+        }
+        return Ok; };
+    auto State = [&](bool Composed, const std::vector<std::pair<std::string, OJ>> &Files) {
+        std::string Built, Proven;
+        std::set<std::string> Paths;
+        Says(Node(Composed, Files), &Built, &Proven, &Paths);
+        if (!Built.empty() || !Proven.empty()) std::fprintf(stderr, "    %s: the builder says \"%s\", the proof \"%s\"\n", Composed ? "composed" : "alone", Built.c_str(), Proven.c_str());
+        CHECK(Built.empty() && Proven.empty());
+        return Paths; };
+    const OJ Own = OJ::array({ 3, CidOfText("own") });
+    CHECK(Refused({ { "cfg.ini#A", Delete }, { "cfg.ini#B", Write } }, "cfg.ini is deleted by one edit and edited by another"));
+    CHECK(Refused({ { "cfg.ini#A", Write }, { "own.txt", Own }, { "cfg.ini#B", Delete } }, "cfg.ini is deleted by one edit and edited by another"));
+    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A", DeleteByOption } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
+    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A", Key } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
+    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A", WriteByOption } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
+    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A", Key }, { "cfg.ini#B", Write } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
+    CHECK(Refused({ { "own.txt", Own }, { "own.txt#A", Delete } }, "own.txt is given by the node and deleted by its own edit"));
+    CHECK(Refused({ { "dir#A", Delete }, { "stays.txt", Own }, { "dir/sub/in.txt", Own } }, "dir/sub/in.txt is given by the node and deleted by its own edit"));
+    // a file listed as null that its first edit writes whole: the launch writes it, the state has no file there
+    CHECK(State(true, { { "cfg.ini", nullptr }, { "cfg.ini#A", Write }, { "cfg.ini#B", Key } }) == std::set<std::string>({ "a.txt", "b.txt" }));
+    CHECK(State(false, { { "own.txt", Own }, { "cfg.ini", nullptr }, { "cfg.ini#A", Write }, { "cfg.ini#B", Key } }) == std::set<std::string>({ "own.txt" }));
+    // each file's edits are its own: one deleted, another written and keyed, a third deleted by option and keyed
+    CHECK(State(true, { { "a.txt#A", Delete }, { "cfg.ini#A", Write }, { "cfg.ini#B", Key }, { "b.txt#A", DeleteByOption }, { "b.txt#B", Key } }) == std::set<std::string>({ "b.txt", "cfg.ini" }));
+    CHECK(State(false, { { "own.txt", Own }, { "own.txt#A", Write }, { "own.txt#B", Key }, { "dir#A", Delete }, { "dir2/in.txt", Own }, { "dir.txt", Own } }) == std::set<std::string>({ "dir.txt", "dir2/in.txt", "own.txt" }));
+    {   // an edit that is no op at all (a number): no well-formed node for the builder; the proof, which reads a node
+        // file as it is, takes it for no edit
+        const std::string File = K.Dir + "/Odd.json";
+        Put(File, R"({"LABEL":"Odd","FILES":{"own.txt":[3,")" + CidOfText("own") + R"("],"own.txt#A":5}})");
+        Build::StateRoot Rt;
+        std::string Err, Why;
+        CHECK(!Build::NodeState(*K.Store, File, &Rt, &Err) && Err.find("not a well-formed gen 10 node") != std::string::npos);
+        Build::D3::Prover Pv;
+        std::map<std::string, Build::D3::Prover::Seen> Seen;
+        CHECK(Pv.State(File, &Seen, Why) && Seen.size() == 1 && Seen.count("own.txt"));
+        fs::remove(File);
+        // (and a listing that was never a node's, given to the builder as files: the same, no edit)
+        OJ Listing; Listing["own.txt"] = Own; Listing["own.txt#A"] = OJ::array({ 5, "five" });
+        Err.clear();
+        CHECK(Build::StateReader(*K.Store, Build::ApplyFiles(*K.Store, nullptr, Listing, &Err)).Count() == 1 && Err.empty());
+    }
+    {   // and a commit of a node over one node with such edits is refused, by the file and the reason
+        OJ N; N["LABEL"] = "Chain edited"; N["TAKE"][A.NodeCid] = true; N["FILES"]["cfg.ini#A"] = Delete; N["FILES"]["cfg.ini#B"] = Write;
+        std::string Err;
+        GivenAsWritten(K, N, {}, A.Node, &Err);
+        CHECK(Err.find("its file list: cfg.ini is deleted by one edit and edited by another") != std::string::npos && !fs::exists(K.Dir + "/Chain edited.json"));
+    }
+}
+
+// A state an older builder left in the store is not believed: what a state means has changed since (an edit's Delete is
+// a removal now), so states are kept under a new name. Teeth: states kept under the old name.
+TEST(what_an_older_builder_left_in_the_store_of_a_node_is_not_believed)
+{
+    TakePkg K("takeoldkeys");
+    const Build::CommitResult A = K.Folder("A", { { "a.txt", "A" }, { "cfg.ini", "k=0" } });
+    {   // a node whose edit deletes a file: the older builder's state of it, its parent's, lies under the old name
+        OJ N; N["LABEL"] = "Deleting"; N["TAKE"][A.NodeCid] = true; N["FILES"]["cfg.ini#TEXT"] = { { "MODE", "Delete" } };
+        Put(K.Dir + "/Deleting.json", N.dump());
+        std::string OfA;
+        CHECK(K.Store->Get(Build::NodeStateKey(A.NodeCid), &OfA));
+        K.Store->Put(Build::KeyOf(Build::KindNode, "nodestate:" + CidOfText(N.dump())), OfA);
+        CHECK(K.CidAt(K.Dir + "/Deleting.json", "cfg.ini").empty() && K.CidAt(K.Dir + "/Deleting.json", "a.txt") == CidOfText("A"));
+    }
+}
+
+// The builder's view of a node (Build::ViewSource: the file system, in process, over the plan's content ops) does not
+// show what the node's chain removes: the plan's removals go into the view's mount as a launch's do. With every chain
+// laid node by node and with a map standing for it; a file removed down the chain itself, and a file a node gives
+// before it takes a chain that removes that path. Teeth: the view's mount made without the plan's removals.
+TEST(a_view_of_a_node_does_not_show_what_its_chain_removes)
+{
+    TakePkg K("takeview");
+    const Build::CommitResult A = K.Folder("1.0", { { "keep.txt", "kept" }, { "gone.txt", "gone in the next" }, { "dir/a.txt", "a" }, { "dir/b.txt", "b" } });
+    const Build::CommitResult A2 = K.Folder("1.1", { { "keep.txt", "kept" }, { "new.txt", "new" } }, A.Node);
+    OJ T; T["."] = true; T[A2.NodeCid] = true;
+    const Build::CommitResult P = K.Given("Over", T, { { "gone.txt", "the node's own, before the chain" }, { "own.txt", "the node's own" } });
+    for (int Laid = 0; Laid < 2; ++Laid)
+    {
+        FileSet Chain, Over;
+        size_t Maps = 0;
+        CHECK(LaunchShows(K.Dir, A2.Node, K.Scratch(), &Chain, Laid != 0, &Maps));
+        CHECK((Maps != 0) == !Laid);
+        CHECK(Chain == FileSet({ { "keep.txt", "kept" }, { "new.txt", "new" } }));
+        CHECK(LaunchShows(K.Dir, P.Node, K.Scratch(), &Over, Laid != 0, &Maps));
+        CHECK((Maps != 0) == !Laid);
+        CHECK(Over == FileSet({ { "keep.txt", "kept" }, { "new.txt", "new" }, { "own.txt", "the node's own" } }));
+    }
+}
+
+// A node's removals come before what it gives, whatever the order its FILES are written in: a folder listed as null
+// after a file the node gives inside it takes what the parent had there, and the node's file stays. For the builder,
+// the proof (its record holds its whole state) and a launch. Teeth: the proof making the removals where they are written.
+TEST(a_null_written_after_a_file_under_it_still_comes_first)
+{
+    TakePkg K("takenullorder");
+    const Build::CommitResult A = K.Folder("A", { { "a.txt", "A" }, { "dir/old.txt", "the parent's" } });
+    OJ N; N["LABEL"] = "Hand written"; N["TAKE"][A.NodeCid] = true;
+    N["FILES"]["dir/a.txt"] = OJ::array({ 3, CidOfText("new") }); N["FILES"]["dir"] = nullptr;
+    const Build::CommitResult C = GivenAsWritten(K, N, { { "dir/a.txt", "new" } }, A.Node);
+    const FileSet Want = { { "a.txt", "A" }, { "dir/a.txt", "new" } };
+    CHECK_EQ(K.CidAt(C.Node, "dir/a.txt"), CidOfText("new"));
+    CHECK(K.CidAt(C.Node, "dir/old.txt").empty());
+    CHECK(ProofStateIs(C.Node, Want));
+    CHECK(ProvesItsWholeState(C.Node));
+    CHECK(LaunchShowsTheFolder(K.Dir, C.Node, Want, K.Scratch()));
 }
 
 // A repack's parent of each node, and what it refuses before it builds anything (Build::RepackParents, the rule
