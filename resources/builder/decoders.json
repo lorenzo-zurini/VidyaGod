@@ -17,11 +17,17 @@
   },
   {
    "enc": "NSIS",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "INNOEXE",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    4
+   ]
   },
   {
    "enc": "INNOSETUP",
@@ -29,7 +35,10 @@
   },
   {
    "enc": "INNO",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "ISSETUP",
@@ -49,7 +58,10 @@
   },
   {
    "enc": "WISE",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "VISE",
@@ -111,14 +123,14 @@
    "enc": "ZIP",
    "mode": "code",
    "versions": [
-    7
+    9
    ]
   },
   {
    "enc": "CAB",
    "mode": "code",
    "versions": [
-    9
+    10
    ]
   },
   {
@@ -195,11 +207,17 @@
   },
   {
    "enc": "OZLB",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "DK2WAD",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "DCX",
@@ -311,7 +329,10 @@
   },
   {
    "enc": "BIG",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    4
+   ]
   },
   {
    "enc": "EATPK",
@@ -327,7 +348,10 @@
   },
   {
    "enc": "REFPACK",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "SGA",
@@ -361,7 +385,7 @@
    "enc": "GZIP",
    "mode": "code",
    "versions": [
-    2
+    3
    ]
   },
   {
@@ -370,11 +394,17 @@
   },
   {
    "enc": "XZ",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    4
+   ]
   },
   {
    "enc": "LZIP",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "LZ4F",
@@ -382,11 +412,17 @@
   },
   {
    "enc": "RFA",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "FORGE",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "FORGEDB",
@@ -501,7 +537,10 @@
   },
   {
    "enc": "CCD",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "UNITYWEB",
@@ -597,7 +636,10 @@
   },
   {
    "enc": "SEVENZIP",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    6
+   ]
   },
   {
    "enc": "GCM",
@@ -640,7 +682,10 @@
   },
   {
    "enc": "VFS4A",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    4
+   ]
   },
   {
    "enc": "ISO9660",
@@ -708,7 +753,10 @@
   },
   {
    "enc": "RETROPAK",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "MP2AGSC",
@@ -748,7 +796,10 @@
   },
   {
    "enc": "DBPF",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "MOHAWK",
@@ -794,7 +845,7 @@
    "enc": "RAR",
    "mode": "code",
    "versions": [
-    8
+    9
    ]
   },
   {
@@ -1060,7 +1111,10 @@
   },
   {
    "enc": "ICODF",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "VAGWAD",
