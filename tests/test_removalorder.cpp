@@ -111,19 +111,21 @@ std::map<std::string, std::string> Launch(Pkg &K, const std::string &Root, const
     const Fold::Plan P = Fold::Resolve(Lib, Root);
     CHECK(P.Error.empty());
     const json Ops = NodeLower::LowerPlan(P);
-    json Layers = json::array();
+    json Layers = json::array(), Removals = json::array();
+    size_t PlanStart = 0;
     for (const auto &Op : Ops)
     {
         if (!ManifestModel::IsVfsLayer(Op.value("TYPE", std::string()))) continue;
         const json L = ManifestModel::MakeVfsSpecLayer(Op, ManifestModel::ResolveLayerSource(Op, fs::path()),
                                                        ManifestModel::NormalizeTargetPath(Op.value("TARGET", std::string())));
+        ManifestModel::SpecRemovals(Op, Layers.size(), PlanStart, Removals);   // the plan's removals, as the mount takes them
         if (!L.is_null()) Layers.push_back(L);
     }
     const fs::path Wl = K.D / "writelayer";
     fs::remove_all(Wl); fs::create_directories(Wl);
     for (const auto &[F, B] : Seed) { fs::create_directories((Wl / F).parent_path()); std::ofstream(Wl / F, std::ios::binary) << B; }
     if (Edits) *Edits = static_cast<int>(std::count_if(Ops.begin(), Ops.end(), [](const json &Op) { return Op.value("TYPE", std::string()) == "FileEdit"; }));
-    json Sj = { {"mountpoint", "/m"}, {"readonly", false}, {"writelayer", Wl.string()}, {"layers", Layers} };
+    json Sj = { {"mountpoint", "/m"}, {"readonly", false}, {"writelayer", Wl.string()}, {"layers", Layers}, {"removals", Removals} };
     CidCache::UseRecipes(Sj, K.Cache);
     Spec Sp; std::string Err; VfsState S;
     std::map<std::string, std::string> Out;
@@ -300,17 +302,19 @@ std::map<std::string, std::string> LaunchBuilt(Built &K, const std::string &Node
     Kinds->clear();
     for (const Fold::Item &I : P.Seq) Kinds->insert(I.Kind);
     const json Ops = NodeLower::LowerPlan(P);
-    json Layers = json::array();
+    json Layers = json::array(), Removals = json::array();
+    size_t PlanStart = 0;
     for (const auto &Op : Ops)
     {
         if (!ManifestModel::IsVfsLayer(Op.value("TYPE", std::string()))) continue;
         const json L = ManifestModel::MakeVfsSpecLayer(Op, ManifestModel::ResolveLayerSource(Op, fs::path()),
                                                        ManifestModel::NormalizeTargetPath(Op.value("TARGET", std::string())));
+        ManifestModel::SpecRemovals(Op, Layers.size(), PlanStart, Removals);   // the plan's removals, as the mount takes them
         if (!L.is_null()) Layers.push_back(L);
     }
     const fs::path Wl = K.R / ("writelayer" + std::to_string(K.Seq++));
     fs::create_directories(Wl);
-    const json Sj = { {"mountpoint", "/m"}, {"readonly", false}, {"writelayer", Wl.string()}, {"layers", Layers} };
+    const json Sj = { {"mountpoint", "/m"}, {"readonly", false}, {"writelayer", Wl.string()}, {"layers", Layers}, {"removals", Removals} };
     Spec Sp; std::string Err; VfsState S;
     std::map<std::string, std::string> Out;
     if (!ParseSpecText(Sj.dump(), Sp, Err) || !S.Init(Sp, Err)) { CHECK(false); std::fprintf(stderr, "the mount does not start: %s\n", Err.c_str()); return Out; }
@@ -408,8 +412,8 @@ TEST(removal_order_a_file_removed_in_one_version_and_given_again_in_a_later_one)
 // protonfixes/.git/COMMIT_EDITMSG and the rest inside it), under a runner node with its entry. A runner's build is its own
 // resolve, mounted on its own from its VFS layers alone (LaunchResolver's RunnerLink: IsRunnerBuildLayer; VfsMount's runner
 // build), and its edits were appended to the game's, aimed at the game's runtime. So a removal in a runner's chain was never
-// made in the runner's build at all. Made in its turn, it is the runner's layers' hidden places: the runner's own layers are
-// that chain's layers. The build shows the files the newer version gives inside the folder and not the older version's, and
+// made in the runner's build at all. Made in its turn, it is in the runner build's own removal list: the runner's own layers
+// are that chain's layers. The build shows the files the newer version gives inside the folder and not the older version's, and
 // no Delete is left to be aimed at the game. Teeth: keep the Delete as an edit (it is left in the runner's ops, and the build
 // still shows the old file); make no removal.
 TEST(removal_order_a_runners_removal_is_made_in_its_own_build)
@@ -429,15 +433,17 @@ TEST(removal_order_a_runners_removal_is_made_in_its_own_build)
     const Fold::Plan P = Fold::Resolve(Lib, Runner);
     CHECK(P.Error.empty());
     const json Ops = NodeLower::LowerPlan(P);
-    json Layers = json::array();
+    json Layers = json::array(), Removals = json::array();
+    size_t PlanStart = 0;
     for (const auto &Op : Ops)
     {
         CHECK(!(Op.value("TYPE", std::string()) == "FileEdit" && Op.value("MODE", std::string()) == "Delete"));   // nothing aimed at the game
         if (!ManifestModel::IsRunnerBuildLayer(Op)) continue;
+        ManifestModel::SpecRemovals(Op, Layers.size(), PlanStart, Removals);
         Layers.push_back(ManifestModel::MakeVfsSpecLayer(Op, ManifestModel::ResolveLayerSource(Op, fs::path()),
                                                          ManifestModel::NormalizeTargetPath(Op.value("TARGET", std::string()))));
     }
-    json Sj = { {"mountpoint", "/runner"}, {"readonly", true}, {"layers", Layers} };
+    json Sj = { {"mountpoint", "/runner"}, {"readonly", true}, {"layers", Layers}, {"removals", Removals} };
     CidCache::UseRecipes(Sj, K.Cache);
     Spec Sp; std::string Err; VfsState S;
     CHECK(ParseSpecText(Sj.dump(), Sp, Err) && S.Init(Sp, Err));

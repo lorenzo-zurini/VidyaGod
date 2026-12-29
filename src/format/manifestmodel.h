@@ -231,6 +231,12 @@ bool HasLiveToken(const std::string &S);
 // `Sub` is not a VFS layer. Centralizes the entry skeleton so mount builders never drift. A zip, a delta or a single
 // file carries its own CID ("cid") and a delta the CIDs of its bases ("bases"): the FS finds each file and decides what
 // it hides (VidyaGodFS treeplan.h). A base no TAKE shows is "bytesOnly".
+//The plan's removals into a mount spec's one list ("removals": [{path, from, to}], VidyaGodFS layerspec.h Removal), as its
+//layers are laid: Op, a content op just laid as spec layer Index. Its PLAN_START sets PlanStart (where its plan's layers
+//begin); each path of its REMOVES (NodeLower::ContentOps) is gone from the layers PlanStart..Index and no other. Place maps
+//a path the way the op's own places are mapped (none: as written).
+void SpecRemovals(const nlohmann::ordered_json &Op, size_t Index, size_t &PlanStart, nlohmann::ordered_json &Removals,
+                  const std::function<std::string(const std::string &)> &Place = {});
 nlohmann::ordered_json MakeVfsSpecLayer(const nlohmann::ordered_json &Sub, const std::string &Source,
                                         const std::string &Target);
 // A VFS layer's locators: its expected LOCAL path (PackagePath/PATH, SOURCE.PATH overriding) and its ipfs CID

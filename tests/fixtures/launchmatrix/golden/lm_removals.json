@@ -83,79 +83,55 @@
   ],
   "SubComponentsArray": [
     {
-      "HIDE": [
-        "/drive_c/90000000000001/rm1/x.txt",
-        "/drive_c/90000000000001/rm2/Data",
-        "/drive_c/90000000000001/rm3/gone.txt",
-        "/drive_c/90000000000001/rm4/saves/old.sav"
-      ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm1a",
+      "PLAN_START": true,
       "TARGET": "/drive_c/90000000000001/rm1",
       "TYPE": "VFSDirLayer"
     },
     {
-      "HIDE": [
-        "/drive_c/90000000000001/rm1/x.txt",
-        "/drive_c/90000000000001/rm2/Data",
-        "/drive_c/90000000000001/rm3/gone.txt",
-        "/drive_c/90000000000001/rm4/saves/old.sav"
-      ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm1b",
+      "REMOVES": [
+        "C:\\90000000000001/rm1/x.txt"
+      ],
       "TARGET": "/drive_c/90000000000001/rm1",
       "TYPE": "VFSDirLayer"
     },
     {
-      "HIDE": [
-        "/drive_c/90000000000001/rm2/Data",
-        "/drive_c/90000000000001/rm3/gone.txt",
-        "/drive_c/90000000000001/rm4/saves/old.sav"
-      ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm1v2",
       "TARGET": "/drive_c/90000000000001/rm1",
       "TYPE": "VFSDirLayer"
     },
     {
-      "HIDE": [
-        "/drive_c/90000000000001/rm2/Data",
-        "/drive_c/90000000000001/rm3/gone.txt",
-        "/drive_c/90000000000001/rm4/saves/old.sav"
-      ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm2base",
+      "REMOVES": [
+        "C:\\90000000000001/rm2/Data"
+      ],
       "TARGET": "/drive_c/90000000000001/rm2",
       "TYPE": "VFSDirLayer"
     },
     {
-      "HIDE": [
-        "/drive_c/90000000000001/rm3/gone.txt",
-        "/drive_c/90000000000001/rm4/saves/old.sav"
-      ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm2next",
       "TARGET": "/drive_c/90000000000001/rm2",
       "TYPE": "VFSDirLayer"
     },
     {
-      "HIDE": [
-        "/drive_c/90000000000001/rm3/gone.txt",
-        "/drive_c/90000000000001/rm4/saves/old.sav"
-      ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm3own",
       "TARGET": "/drive_c/90000000000001/rm3",
       "TYPE": "VFSDirLayer"
     },
     {
-      "HIDE": [
-        "/drive_c/90000000000001/rm3/gone.txt",
-        "/drive_c/90000000000001/rm4/saves/old.sav"
-      ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm3tool",
+      "REMOVES": [
+        "C:\\90000000000001/rm3/gone.txt"
+      ],
       "TARGET": "/drive_c/90000000000001/rm3",
       "TYPE": "VFSDirLayer"
     },
     {
-      "HIDE": [
-        "/drive_c/90000000000001/rm4/saves/old.sav"
-      ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm4base",
+      "REMOVES": [
+        "C:\\90000000000001/rm4/saves/old.sav"
+      ],
       "TARGET": "/drive_c/90000000000001/rm4",
       "TYPE": "VFSDirLayer"
     },

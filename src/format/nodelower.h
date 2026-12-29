@@ -46,17 +46,18 @@ nlohmann::ordered_json LowerEntry(const nlohmann::ordered_json &Entry, const std
 //RegEdit per key, DllOverride, CustomVar per declaration (fold order), and KEEP as DeclarePersist. A FileEdit/RegEdit
 //whose address lies inside a user-owned (KEEP) subtree but is taken back by a more specific KEEP false is marked
 //OVERRIDE: it is re-applied after the user's state is restored — the package owns it.
-//A removal (a Delete with no WHEN: gen 10's "path": null, a map's chain's removals) is made in its turn, by the mount: it
-//is no edit, but a hidden place (HIDE) of every content layer before it in P.Seq, kept address or not.
-//RemovalHides false: the layers' mount places alone — no removal is in the hides, nor in the edits — for a caller that
-//only places the lists and makes the removals itself (the builder's proof, which would otherwise build layers × removals
-//strings for a long chain laid node by node). A launch never asks that.
+//A removal (a Delete with no WHEN: gen 10's "path": null, a map's chain's removals) is made in its turn, by the mount, kept
+//address or not: it is no edit, but a path in the REMOVES of the content op laid last before it — gone from every content
+//layer of this plan up to and with that op, never from one laid after it — the plan's first content op marked PLAN_START.
+//Each removal is held once; the mount's spec makes them one list (ManifestModel::SpecRemovals; VidyaGodFS's Removal).
+//RemovalHides false: the layers' mount places alone — no removal in REMOVES, nor in the edits — for a caller that only
+//places the lists and makes the removals itself (the builder's proof). A launch never asks that.
 nlohmann::ordered_json LowerPlan(const Fold::Plan &P, bool RemovalHides = true);
 //LowerPlan's content ops alone, each with its item's place in P.Seq: an item mounts whole at its target, through the
 //submounts a TAKE leaves, or — no TAKE showing it, but a delta in this launch reading it — for its bytes only
 //(BYTES_ONLY), once per file. An item nothing shows and nothing reads has none. The launch's mount spec and the
-//validator's are built from these, so the two describe one tree. RemovalHides: as LowerPlan's (false: no removal's path is
-//in any HIDE; a LEAVE's leave-outs and a re-provided copy's places still are).
+//validator's are built from these, so the two describe one tree. Removals ride on them as REMOVES and PLAN_START (above).
+//RemovalHides: as LowerPlan's (false: no REMOVES; a LEAVE's leave-outs and a re-provided copy's places stay in HIDE).
 std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Plan &P, bool RemovalHides = true);
 
 //Is Address (a FILES/… or REG/… address, guest coordinates) owned by the user under this KEEP fold? The most

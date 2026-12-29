@@ -761,6 +761,22 @@ nlohmann::ordered_json Node10Listing(const std::string &File, const std::string 
     return L;
 }
 
+//A plan's removals into the spec's list (manifestmodel.h).
+void SpecRemovals(const nlohmann::ordered_json &Op, size_t Index, size_t &PlanStart, nlohmann::ordered_json &Removals,
+                  const std::function<std::string(const std::string &)> &Place)
+{
+    if (Op.value("PLAN_START", false)) PlanStart = Index;
+    if (!Removals.is_array()) Removals = nlohmann::ordered_json::array();
+    const auto It = Op.find("REMOVES");
+    if (It == Op.end() || !It->is_array()) return;
+    for (const auto &R : *It)
+    {
+        if (!R.is_string()) continue;
+        const std::string P = NormalizeTargetPath(Place ? Place(R.get<std::string>()) : R.get<std::string>());
+        if (!P.empty()) Removals.push_back({ {"path", P}, {"from", PlanStart}, {"to", Index + 1} });
+    }
+}
+
 //Build ONE vidyagodfs spec-layer object from a package VFS layer `Sub`, with caller-resolved `Source`/`Target`.
 //Returns a null json if `Sub` is not a VFS layer (caller skips). The source/target resolution stays at the call site
 //because it genuinely differs (package path vs per-link base prefix vs var-subst).

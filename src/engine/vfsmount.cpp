@@ -157,6 +157,11 @@ static void CheckPlan(const nlohmann::ordered_json &Spec, const char *Ctx)
                                     + M.get<std::string>() + "' still contains a %token% after substitution — "
                                       "those files will mount at that LITERAL path and be invisible.");
     }
+    if (Spec.contains("removals") && Spec["removals"].is_array())
+        for (const auto &R : Spec["removals"])
+            if (R.is_object() && ManifestModel::HasLiveToken(ReadStr(R, "path")))
+                LogErr(Ctx, "A removal '" + ReadStr(R, "path") + "' still contains a %token% after substitution — the layers "
+                            "beneath it will show what the package no longer has.");
     ::Spec S;
     std::string Err;
     nlohmann::ordered_json Read = Spec;
@@ -283,9 +288,14 @@ nlohmann::ordered_json VfsMount::BuildLayerSpec(struct ContainerParams &Containe
     auto ResolveTargetPresubstituted = [&](const std::string &Base, const nlohmann::ordered_json &Sub) {
         return CheckOneTarget(Base, ReadStr(Sub, "TARGET"), Sub, "TARGET");
     };
+    //The plans' removals, each once (NodeLower::ContentOps' REMOVES): one list the FS indexes, each gone from its plan's layers
+    //laid up to it. A game's removal paths are guest coordinates, mapped into the runner's layout like its places.
+    nlohmann::ordered_json Removals = nlohmann::ordered_json::array();
+    size_t PlanStart = 0;
     for (auto &Sub : ContainerParams.SubComponentsArray)
     {
         if (!IsVfsLayer(Sub.value("TYPE", std::string()))) continue;
+        SpecRemovals(Sub, Layers.size(), PlanStart, Removals, [&](const std::string &R) { return LaunchResolver::GuestToLayout(ContainerParams, R); });
         Layers.push_back(MakeVfsSpecLayer(Sub, ResolveSource(Sub, ContainerParams.PackagePath),
                                           ResolveTarget(std::string(), Sub)));   // VFS-root-relative target
     }
@@ -312,9 +322,10 @@ nlohmann::ordered_json VfsMount::BuildLayerSpec(struct ContainerParams &Containe
                 const nlohmann::ordered_json Sub = SubstituteLayer(Raw);
                 nlohmann::ordered_json Spec = MakeVfsSpecLayer(Sub, ResolveLayerSource(Sub, L.PackagePath),
                                                                ResolveTargetPresubstituted(Base, Sub));
-                //its hidden places are under the inner runner's mount too, as its target is
+                //its hidden places are under the inner runner's mount too, as its target is (and its removals: its own plan's)
                 if (Spec.contains("hide") && Spec["hide"].is_array())
                     for (auto &H : Spec["hide"]) if (H.is_string()) H = CheckOneTarget(Base, H.get<std::string>(), Sub, "HIDE");
+                SpecRemovals(Sub, Layers.size(), PlanStart, Removals, [&](const std::string &R) { return CheckOneTarget(Base, R, Sub, "REMOVES"); });
                 Layers.push_back(std::move(Spec));
             }
         }
@@ -375,6 +386,7 @@ nlohmann::ordered_json VfsMount::BuildLayerSpec(struct ContainerParams &Containe
     //emit 56 errors of pure context artifact — which is how a diagnostic stops being read.
 
     Spec["layers"] = Layers;
+    if (!Removals.empty()) Spec["removals"] = std::move(Removals);
     CheckPlan(Spec, "VfsMount::BuildLayerSpec");
     return Spec;
 }
@@ -732,10 +744,14 @@ nlohmann::ordered_json VfsMount::BuildRunnerLayerSpec(struct ContainerParams &Co
     //Boundary.Layers) and never pass through BuildSubComponentsArray, so NOTHING has substituted them yet.
     //Substituting the whole layer here covers PATH and SUBMOUNTS as well as TARGET — a library package parented
     //to a runner would otherwise mount under a literal "%dxwnd_dir%".
+    //the runner's own removals (its chain's: its layers are that chain's), each once, in the runner's own layout
+    nlohmann::ordered_json Removals = nlohmann::ordered_json::array();
+    size_t PlanStart = 0;
     for (const auto &RawSub : ContainerParams.RunnerLayers)
     {
         if (!IsVfsLayer(ReadStr(RawSub, "TYPE"))) continue;
         const nlohmann::ordered_json Sub = SubstituteLayerJson(RawSub, Vars);
+        SpecRemovals(Sub, Layers.size(), PlanStart, Removals, [&](const std::string &R) { return CheckTarget(R, Sub, "REMOVES"); });
         Layers.push_back(MakeVfsSpecLayer(Sub, ResolveLayerSource(Sub, ContainerParams.RunnerPackagePath),
                                           CheckTarget(ReadStr(Sub, "TARGET"), Sub, "TARGET")));
     }
@@ -746,6 +762,7 @@ nlohmann::ordered_json VfsMount::BuildRunnerLayerSpec(struct ContainerParams &Co
     // restores proton's default DLL_COPY list, so builtins SYMLINK into the RO wine mount. Pure node data; no engine
     // special-case (the loop above already mounted it like any other runner-build VFS layer).
     Spec["layers"] = Layers;
+    if (!Removals.empty()) Spec["removals"] = std::move(Removals);
     CheckPlan(Spec, "VfsMount::BuildRunnerLayerSpec");
     return Spec;
 }

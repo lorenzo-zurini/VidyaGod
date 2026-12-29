@@ -1130,12 +1130,25 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
         //And what a LEAVE leaves out of it (gen 10's TAKE false): those places too show what is below.
         std::vector<std::string> Hide = I.Except;
         for (const auto &H : Sh[J].Hide) if (std::find(Hide.begin(), Hide.end(), H) == Hide.end()) Hide.push_back(H);
-        //and what the removals above it remove: its own files there are gone, whatever is laid after the removal stays
-        std::set<std::string> Held;
-        for (const auto &H : Hide) { std::string Lh = LowerAscii(H); while (!Lh.empty() && Lh.back() == '/') Lh.pop_back(); Held.insert(Lh); }
-        for (const auto &[R, Path] : Removals) if (R > J) HideAlso(Hide, Held, Path);
         if (!Hide.empty()) L["HIDE"] = Hide;
         Out.emplace_back(J, std::move(L));
+    }
+    //Each removal once, on the content op laid last before it (REMOVES: gone from every layer of this plan up to and with that
+    //op, never from one laid after it), the plan's first op marked PLAN_START: the mount's spec holds them as one list
+    //(VidyaGodFS layerspec.h Removal, ManifestModel::SpecRemovals), not a copy in every layer beneath. A removal with nothing
+    //laid before it removes nothing. (A path a folder removed at the same place already covers is not named again.)
+    if (!Out.empty() && !Removals.empty())
+    {
+        Out.front().second["PLAN_START"] = true;
+        std::map<size_t, std::pair<std::vector<std::string>, std::set<std::string>>> On;   // carrier (index in Out) -> its removals
+        for (const auto &[R, Path] : Removals)
+        {
+            const auto It = std::lower_bound(Out.begin(), Out.end(), R, [](const auto &E, size_t V) { return E.first < V; });
+            if (It == Out.begin()) continue;
+            auto &[List, Held] = On[static_cast<size_t>(std::prev(It) - Out.begin())];
+            HideAlso(List, Held, Path);
+        }
+        for (auto &[K, V] : On) Out[K].second["REMOVES"] = V.first;
     }
     return Out;
 }
