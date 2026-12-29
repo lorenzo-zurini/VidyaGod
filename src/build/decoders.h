@@ -99,6 +99,9 @@ bool ProveDecoded(const Candidate &C, const Decoded &D, uint64_t Size, const std
 // corrections when no encoder of the plugin makes the container again (decoders.json fallback_encs). A large record
 // from one of them is a plugin gap (USER 12-28); from any other it is layout.
 bool FallbackEnc(const std::string &Enc);
+// Whether a file is plain: one no plugin is asked about, by its first bytes or its name (decoders.json: plain_magic_hex,
+// plain_ext): a picture, a sound, a program, a document.
+bool IsPlain(const unsigned char *Head, size_t N, const std::string &Path);
 // The bytes of a record that its own plugin counts as kept stream, parse, model or corrections (0: layout only).
 // Nothing when the plugin version cannot say: the list above and the record's size against its container decide then.
 std::optional<uint64_t> RecordKept(const std::string &Enc, uint32_t Version, const unsigned char *Rec, uint64_t Size);

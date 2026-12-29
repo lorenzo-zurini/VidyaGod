@@ -232,6 +232,8 @@ bool SideProvider(const std::string &Path)
     return std::any_of(R().SideProviders.begin(), R().SideProviders.end(), [&](const std::regex &X) { return std::regex_search(Path, X); });
 }
 
+bool IsPlain(const unsigned char *Head, size_t N, const std::string &Path) { return PlainHead(Head, N, Path); }
+
 bool FallbackEnc(const std::string &Enc) { return R().FallbackEncs.count(Enc) != 0; }
 
 std::vector<JoinSet> JoinSets(const std::string &Name, size_t Most)
