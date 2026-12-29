@@ -486,9 +486,10 @@ TEST(content_ops_without_removal_hides_give_the_mount_places_alone)
 // A removal made in its turn (a Delete with no WHEN: gen 10's "path": null) lowers to no edit but to one entry on the content
 // op laid last before it (REMOVES: gone from that layer and every one of its plan beneath, never from one laid after), the
 // plan's first op marked PLAN_START. Each removal is held once, not copied into every layer beneath. A removal a folder at the
-// same place already covers is not named again (in any case). A Delete an option decides (its WHEN) stays an edit after the
+// same place already covers is not named again (by its name as written: another case is another name). A Delete an option decides (its WHEN) stays an edit after the
 // mount. Teeth: keep the Delete as an edit; carry it on the op after it; copy it onto every op beneath; name a covered place
-// again (or let a folder be skipped because a file inside it is held); make the WHEN Delete in its turn.
+// again (or let a folder be skipped because a file inside it is held); cover in any letter case; make the WHEN Delete in
+// its turn.
 TEST(lower_plan_makes_a_removal_in_its_turn_as_the_layers_beneath_hide_it)
 {
     Fold::Plan P;
@@ -517,10 +518,16 @@ TEST(lower_plan_makes_a_removal_in_its_turn_as_the_layers_beneath_hide_it)
     CHECK(Starts == std::vector<bool>({ true, false, false, false }));
     CHECK_EQ(Edits, std::vector<std::string>({ "%GameDir%/intro.bik" }));
     //at one place: the folder, then a file inside it (covered: not named), and the other way (both named)
-    P.Seq = { Zip("v1.zip"), Edit("%GameDir%/Data"), Edit("%GameDir%/data/x.txt") };
+    P.Seq = { Zip("v1.zip"), Edit("%GameDir%/Data"), Edit("%GameDir%/Data/x.txt") };
     const ordered_json L1 = NodeLower::LowerPlan(P);
     CHECK_EQ(L1.size(), (size_t)1);
     if (L1.size() == 1) CHECK_EQ(L1[0].value("REMOVES", ordered_json()), ordered_json::array({ "%GameDir%/Data" }));
+    //another case is another name: kept, both ways (the mount on Linux, the builder and the proof match names exactly)
+    P.Seq = { Zip("v1.zip"), Edit("%GameDir%/Data"), Edit("%GameDir%/data/x.txt"), Edit("%GameDir%/README.TXT"), Edit("%GameDir%/readme.txt") };
+    const ordered_json Lc = NodeLower::LowerPlan(P);
+    CHECK_EQ(Lc.size(), (size_t)1);
+    if (Lc.size() == 1)
+        CHECK_EQ(Lc[0].value("REMOVES", ordered_json()), ordered_json::array({ "%GameDir%/Data", "%GameDir%/data/x.txt", "%GameDir%/README.TXT", "%GameDir%/readme.txt" }));
     P.Seq = { Zip("v1.zip"), Edit("%GameDir%/data/x.txt"), Edit("%GameDir%/Data") };
     const ordered_json L2 = NodeLower::LowerPlan(P);
     CHECK_EQ(L2.size(), (size_t)1);

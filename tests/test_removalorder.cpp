@@ -19,6 +19,8 @@
 #include "overlay.h"
 #include "vfsops.h"
 #include "commit.h"       // the builder: nodes and their trees (maps) as a package is written
+#include "state.h"        // and the state it resolves a node to
+#include "resolve.h"
 #include "node10.h"
 #include "source.h"
 #include "store.h"
@@ -566,4 +568,46 @@ TEST(removal_order_a_long_laid_chain_folds_in_time_near_linear_in_its_layers)
     std::printf("    907 x 650 (Minecraft's newest end): %zu items, %.2f s, peak %zu MiB (%zu MiB before)\n", Items, S, Peak / 1024, Before / 1024);
     CHECK(S < 60.0);
     CHECK(Peak < Before + 3 * 1024 * 1024);                                     // under 3 GiB more than before
+}
+
+// Removals merged onto one op cover each other by the name as written, as the builder, the proof and the mount on Linux match
+// names: a folder removal "Data" does not cover "data/x.txt", nor "README.TXT" "readme.txt" (two files in the state, each
+// removed). A parent's own files, then a chain whose second node removes them, laid and folded to a map (the map's chain-wide
+// removals land on one op), show the same files as the builder's state of the parent: none of the four. Teeth: cover in any
+// letter case (one of each pair shows).
+TEST(removal_order_removals_merged_on_one_op_cover_by_the_name_as_written)
+{
+    for (int Fact = 0; Fact < 2; ++Fact)
+    {
+        Built K(Fact ? "case_laid" : "case_map");
+        const FileSet Four = { { "Data/a.txt", "the tool's a" }, { "data/x.txt", "the tool's x" }, { "README.TXT", "the tool's README" },
+                               { "readme.txt", "the tool's readme" }, { "tool.txt", "the tool" } };
+        const Build::CommitResult T1 = K.Folder("Tool 1", Four);
+        json N = { {"LABEL", "Tool 2"}, {"TAKE", Take({ T1.NodeCid })},
+                   {"FILES", { {"Data", nullptr}, {"README.TXT", nullptr}, {"data/x.txt", nullptr}, {"readme.txt", nullptr} }} };
+        if (Fact) N["ENV"] = { {"VG_DEMO", "1"} };                    // (a line that is not a file: laid, not a map)
+        const Build::CommitResult T2 = K.Written(N, {}, T1.Node);
+        json T = json::object(); T["."] = true; T[T2.NodeCid] = true;
+        const json Pn = { {"LABEL", "Parent"}, {"TAKE", T}, {"FILES", { {"Data/a.txt", FileOf("the parent's a")}, {"README.TXT", FileOf("the parent's README")},
+                                                                       {"data/x.txt", FileOf("the parent's x")}, {"readme.txt", FileOf("the parent's readme")} }} };
+        const Build::CommitResult Pr = K.Written(Pn, { { "Data/a.txt", "the parent's a" }, { "README.TXT", "the parent's README" },
+                                                       { "data/x.txt", "the parent's x" }, { "readme.txt", "the parent's readme" } });
+        const std::vector<std::string> Ask{ "Data/a.txt", "data/x.txt", "README.TXT", "readme.txt", "tool.txt" };
+        std::set<std::string> KFolded, KLaid;
+        const auto Folded = LaunchBuilt(K, Pr.Node, Ask, true, &KFolded);
+        const auto Laid = LaunchBuilt(K, Pr.Node, Ask, false, &KLaid);
+        CHECK_EQ(KFolded.count("MAP") && !KFolded.count("EDIT"), Fact == 0);   // files only: the chain is a map
+        CHECK(Folded == Laid);
+        //the builder's state of the parent: none of the four, the tool's own file
+        Build::StateRoot Rt; std::string Err;
+        CHECK(Build::NodeState(*K.Store, Pr.Node, &Rt, &Err));
+        for (const std::string &A : Ask)
+        {
+            Build::StateEntry E;
+            const bool InState = Build::StateReader(*K.Store, Rt).Get(A, &E);
+            CHECK_EQ(InState, A == "tool.txt");
+            CHECK_EQ(Laid.at(A) != "(absent)", InState);
+            CHECK_EQ(Folded.at(A) != "(absent)", InState);
+        }
+    }
 }

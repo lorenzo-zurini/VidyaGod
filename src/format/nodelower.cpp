@@ -870,20 +870,21 @@ bool MadeInTurn(const ordered_json &O)
     return O.is_object() && Str(O.value("MODE", ordered_json())) == "Delete" && !O.contains("WHEN");
 }
 
-//Path into a layer's hidden places, unless one of them already covers it (itself, or a folder above it, in any ASCII case,
-//as the FS matches them). Lower: the places held, lowered.
-void HideAlso(std::vector<std::string> &Hide, std::set<std::string> &Lower, const std::string &Path)
+//Path into a list of removed places, unless one of them already covers it: itself, or a folder above it, by the name as
+//written. (Exact, as the builder, the proof and the mount on Linux match names: a folder "Data" does not cover
+//"data/x.txt", nor "README.TXT" "readme.txt". Letter case is to be decided as a whole.) Held: the places held.
+void HideAlso(std::vector<std::string> &Hide, std::set<std::string> &Held, const std::string &Path)
 {
-    std::string L = LowerAscii(Path);
+    std::string L = Path;
     while (!L.empty() && L.back() == '/') L.pop_back();
     if (L.empty()) return;
     for (size_t S = 0;; ++S)
     {
         S = L.find('/', S);
-        if (Lower.count(L.substr(0, S))) return;
+        if (Held.count(L.substr(0, S))) return;
         if (S == std::string::npos) break;
     }
-    Lower.insert(L);
+    Held.insert(L);
     Hide.push_back(Path);
 }
 
