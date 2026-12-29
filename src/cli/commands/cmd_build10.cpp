@@ -872,7 +872,7 @@ VG_COMMANDS
           Flag("stop-at-gap", "stop after the first node in which a container was refused or made again with kept bytes (a plugin gap): the result names the node, nothing after it is built, and the folder is not a whole package"), },
         { "build10 repack ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/repack/[777]\\ Quake" },
         { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
-          "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "Build::D3::Prover::State", "Build::DiffFromParent", "Build::NoteRemovals", "Build::RepackParents", "delta3::Compress", "delta3::Seekable",
+          "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "Build::D3::Prover::State", "Build::DiffFromParent", "Build::NoteRemovals", "Build::IsPlain", "Build::RepackParents", "delta3::Compress", "delta3::Seekable",
           "Node10::ServedPath",
           "Build::Source::BytesOfCid", "Build::Source::KnownDecode", "Build::StoredSource::BytesOfCid", "Build::StoredSource::KnownDecode", "Build::StoredSource::WriteInto",
           "CidCache::Lookup::Open", "CidCache::Lookup::Of", "CidCache::RecipeInputs", "cidstore::Store::coded",

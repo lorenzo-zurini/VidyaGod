@@ -1179,6 +1179,68 @@ TEST(a_zip_of_stored_plain_members_is_stored_as_the_file_it_is)
     fs::remove_all(R);
 }
 
+// USER 12-29: a document is no archive. A Windows help file, a compiled HTML help file and an office document stay whole
+// like a picture or a sound, loose or as a member of an archive that IS opened, whatever a plugin could make of them.
+// Teeth: the document names (or the two help magics) out of the plain rules: the spreadsheet is opened as the zip it
+// is, and the help files are asked of their plugins and refused.
+TEST(a_help_file_or_an_office_document_is_left_whole_like_a_picture)
+{
+    const std::string R = Root("documents");
+    fs::create_directories(R + "/src");
+    std::string Sheet;
+    for (int I = 0; I < 4000; ++I) Sheet += "<row r=\"" + std::to_string(I) + "\"><c t=\"s\"><v>" + std::to_string((I * 7919) % 613) + "</v></c></row>\n";
+    MakeMixedZip(R + "/src/prices.xlsx", { { "xl/worksheets/sheet1.xml", Sheet, false }, { "[Content_Types].xml", "<Types/>", false } });
+    MakeMixedZip(R + "/letter.docx", { { "word/document.xml", "<w:document>" + Sheet + "</w:document>", false } });   // (another document than the sheet: the same bytes would be one file stored once)
+    MakeMixedZip(R + "/src/letter.zip", { { "letter.docx", Read(R + "/letter.docx"), true }, { "note.txt", Sheet, false } });
+    // (a help file its plugin recognises: the magic, the directory's place, its stated size, and a directory whose
+    // B+ tree magic reads: one empty leaf page. Random bytes after the magic are not asked of the plugin at all)
+    auto Help = [](char Fill) {
+        std::string H("\x3f\x5f\x03\x00\x10\x00\x00\x00\xff\xff\xff\xff", 12);
+        const uint32_t Size = 16 + 9 + 38 + 1024 + 70000;       // (and free space after it: a file under decode_min is asked of no plugin)
+        for (int K = 0; K < 4; ++K) H.push_back(static_cast<char>(Size >> (8 * K)));
+        const uint32_t Used = 38 + 1024, Reserved = Used + 9;
+        for (int K = 0; K < 4; ++K) H.push_back(static_cast<char>(Reserved >> (8 * K)));
+        for (int K = 0; K < 4; ++K) H.push_back(static_cast<char>(Used >> (8 * K)));
+        H.push_back('\x04');
+        H += std::string("\x3b\x29\x02\x04\x00\x04", 6) + std::string("z4", 2) + std::string(14, '\0');
+        H += std::string("\x00\x00\x00\x00\x00\x00\xff\xff\x01\x00\x01\x00\x00\x00\x00\x00", 16);
+        H += std::string("\xf8\x03\x00\x00\xff\xff\xff\xff", 8) + std::string(1016, Fill) + std::string(70000, Fill);
+        return H; };
+    Put(R + "/src/manual.hlp", Help('\0'));
+    Put(R + "/src/renamed.dat", Help('\x20'));                // (a help file under another name: by its first bytes)
+    Put(R + "/src/guide.chm", "ITSF" + Noise(7000, 92));
+    Put(R + "/src/renamed.bin", "ITSF" + Noise(6000, 95));    // (and a compiled HTML help file under another name)
+    auto Store = Build::Table::Open(R + "/store");
+    Build::CommitResult Res;
+    std::string Err;
+    Build::CommitOptions O; O.CacheDir = R + "/cache";
+    CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Documents", Store.get(), &Res, &Err, O));
+    const auto Ms = Members(Read(Res.Unit));
+    const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
+    if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\nerr %s refused %llu decoded %llu opened %llu\n", Tree.c_str(), Err.c_str(), (unsigned long long)Res.Refused, (unsigned long long)Res.Decoded, (unsigned long long)Res.Opened);
+    CHECK(Err.empty() && Res.Refused == 0 && Res.InexactDecodes == 0);
+    for (const char *Doc : { "prices.xlsx", "manual.hlp", "renamed.dat", "guide.chm", "renamed.bin" })
+    {
+        CHECK(Tree.find(std::string("\n") + Doc + "\t=\tnew\t") != std::string::npos);
+        CHECK(Tree.find(std::string("\n") + Doc + "#") == std::string::npos);
+    }
+    // (the archive around a document is opened as ever; the document in it is a member, whole)
+    CHECK(Tree.find("letter.zip#ZIP:note.txt") != std::string::npos);
+    CHECK(Tree.find("letter.zip#ZIP:letter.docx#") == std::string::npos);
+    CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
+    fs::remove_all(R);
+    // the rule itself, entry by entry (the files above that are no real help files are asked of no plugin either way):
+    // a document by its name whatever its bytes, a help file by its first bytes whatever its name
+    auto Plain = [](const std::string &Head, const char *Name) { return Build::IsPlain(reinterpret_cast<const unsigned char *>(Head.data()), Head.size(), Name); };
+    const std::string Zip("PK\x03\x04 and the rest of a zip's first bytes", 40), Ole("\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 an OLE file", 24), Other("nothing that is known by its bytes", 34);
+    for (const char *Name : { "a.docx", "a.xlsx", "a.pptx", "a.docm", "a.xlsm", "a.pptm", "a.dotx", "a.xltx", "a.odt", "a.ods", "a.odp", "A.XLSX" }) CHECK(Plain(Zip, Name));
+    for (const char *Name : { "a.doc", "a.xls", "a.ppt" }) CHECK(Plain(Ole, Name));
+    for (const char *Name : { "a.hlp", "A.HLP", "a.chm" }) CHECK(Plain(Other, Name));
+    CHECK(Plain(std::string("\x3f\x5f\x03\x00 a help file's first bytes", 28), "dijoy.hl_#SZDD:data"));
+    CHECK(Plain(std::string("ITSF a compiled HTML help file's first bytes", 44), "dxdiag.ch_#SZDD:data"));
+    CHECK(!Plain(Zip, "a.zip") && !Plain(Zip, "a.pk3") && !Plain(Ole, "a.msi") && !Plain(Other, "a.dat"));
+}
+
 // Teeth: the next version of a zip read in place, its decoded member unchanged (so already made by the parent and not
 // decoded again), marked made while no line of the new delta made it: World of Goo 2's second version failed with
 // "nothing in this delta or its base makes it" after three hours. (25 December.)

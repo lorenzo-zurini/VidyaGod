@@ -1,5 +1,5 @@
 {
- "comment": "The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. 12-23: every encoding of VidyaGodFS archives-1221 at d23569c (298 encodings, 386 plugin versions), with the round's converter rows and preflight rules (archives_1221/COVERAGE.md sections 5 and 6, ROUND2.md, the group reports); what this shape cannot say is in archives_1221/decoders_NOTES.md. Fields the builder does not read yet: side_rules[*].by_name (NOTES 1). 12-27: join_rules (archives_1221/JOIN_DESIGN_1227.md): per encoding, how a first volume's NAME gives the names of the next ones ({n} the volume number, {n:2} padded to 2 digits, {n:w2} padded to the width of group 2; each template runs n from start to end, then the next); the builder joins the volumes that exist, in order, into one entry <first volume>#JOIN that the plugin reads (containers.cpp, Joins). 12-28 (USER on EA's .fsh: \"open\", and \"an archive with just one file is still an archive\"): EASHPI opens every .fsh texture set, of one texture or of many; .fsh is no longer plain by name. 12-28 (USER: \"remove the fallback so it doesnt happen again, and consider such a case a plugin gap\"): fallback_encs lists the encodings that have, in some version, a closing that keeps the original's bytes, its parse, a model or corrections when no encoder makes the container again (archives_1221/FALLBACKS_1228.md; every other encoding rebuilds exactly, refuses, or keeps only layout). A decode by one of them whose record is over 4 KiB and over 2% of its container is counted and named as a plugin gap, and its package is held. An encoding leaves the list when no version of it has such a closing left. 12-28 (USER: \"dont special case for pictures, it was only an example\"): the picture rule of 12-27 is withdrawn with its keys, so a compressed file is decoded like any other container whatever it holds (ZLIBWRAP takes compressed pictures, Flash and music by name again), a picture or sound file itself stays plain, and a decode that needs a fallback record is a plugin gap, not a reason to leave the file whole: the package that came out 3.7 times larger decoded lacked a zstd encoder, which ZSTD 2 now is. 12-28: an archive cut short as shipped (a test sample that is the first 128 KiB of a real file) is refused by RAR 8, CAB 9 and ZIP 7 with \"cut short: the format says N bytes, the file has M\"; the unreadable rows for that message leave such a file whole, counted neither as a refusal nor as a gap (USER on damaged streams: \"exactly as shipped\"). The builder no longer judges that itself.",
+ "comment": "12-29 (USER, decided twice the same day and final: 'documents really are wasted work. Redist isnt wasted work'): documents stay whole like pictures and sounds, never opened, also inside a redistributable, which itself IS decoded: Windows help (.hlp), compiled HTML help (.chm) and office documents (plain_ext, and the two help magics in plain_magic_hex). The builder's decoding rules (spec 29, section 12): which plugin reads a file, best first, and what is plain. 12-23: every encoding of VidyaGodFS archives-1221 at d23569c (298 encodings, 386 plugin versions), with the round's converter rows and preflight rules (archives_1221/COVERAGE.md sections 5 and 6, ROUND2.md, the group reports); what this shape cannot say is in archives_1221/decoders_NOTES.md. Fields the builder does not read yet: side_rules[*].by_name (NOTES 1). 12-27: join_rules (archives_1221/JOIN_DESIGN_1227.md): per encoding, how a first volume's NAME gives the names of the next ones ({n} the volume number, {n:2} padded to 2 digits, {n:w2} padded to the width of group 2; each template runs n from start to end, then the next); the builder joins the volumes that exist, in order, into one entry <first volume>#JOIN that the plugin reads (containers.cpp, Joins). 12-28 (USER on EA's .fsh: \"open\", and \"an archive with just one file is still an archive\"): EASHPI opens every .fsh texture set, of one texture or of many; .fsh is no longer plain by name. 12-28 (USER: \"remove the fallback so it doesnt happen again, and consider such a case a plugin gap\"): fallback_encs lists the encodings that have, in some version, a closing that keeps the original's bytes, its parse, a model or corrections when no encoder makes the container again (archives_1221/FALLBACKS_1228.md; every other encoding rebuilds exactly, refuses, or keeps only layout). A decode by one of them whose record is over 4 KiB and over 2% of its container is counted and named as a plugin gap, and its package is held. An encoding leaves the list when no version of it has such a closing left. 12-28 (USER: \"dont special case for pictures, it was only an example\"): the picture rule of 12-27 is withdrawn with its keys, so a compressed file is decoded like any other container whatever it holds (ZLIBWRAP takes compressed pictures, Flash and music by name again), a picture or sound file itself stays plain, and a decode that needs a fallback record is a plugin gap, not a reason to leave the file whole: the package that came out 3.7 times larger decoded lacked a zstd encoder, which ZSTD 2 now is. 12-28: an archive cut short as shipped (a test sample that is the first 128 KiB of a real file) is refused by RAR 8, CAB 9 and ZIP 7 with \"cut short: the format says N bytes, the file has M\"; the unreadable rows for that message leave such a file whole, counted neither as a refusal nor as a gap (USER on damaged streams: \"exactly as shipped\"). The builder no longer judges that itself.",
  "decode_min": 4096,
  "decode_depth": 8,
  "decoders": [
@@ -1683,7 +1683,9 @@
   "58455832",
   "4d4f494b",
   "465753",
-  "ab4b5458"
+  "ab4b5458",
+  "3f5f0300",
+  "49545346"
  ],
  "plain_ext": [
   ".dll",
@@ -1770,7 +1772,23 @@
   "csg5.dat",
   "csg6.dat",
   "csg7.dat",
-  "csg8.dat"
+  "csg8.dat",
+  ".hlp",
+  ".chm",
+  ".docx",
+  ".xlsx",
+  ".pptx",
+  ".docm",
+  ".xlsm",
+  ".pptm",
+  ".dotx",
+  ".xltx",
+  ".odt",
+  ".ods",
+  ".odp",
+  ".doc",
+  ".xls",
+  ".ppt"
  ],
  "undecoded_magic": [
   {
