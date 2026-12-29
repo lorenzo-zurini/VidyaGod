@@ -608,6 +608,31 @@ TEST(a_re_provided_copy_hides_what_later_layers_rewrote)
     CHECK(ManifestModel::MakeVfsSpecLayer(Op, "/x/dgv.zip", "C:/g")["hide"] == ordered_json::array({"C:/g/dgVoodoo.conf"}));
 }
 
+// A part laid over an end that already holds what it re-provides, twice (the dgVoodoo shape: c holds dgv and its re-provided
+// copy, applied as a graft over an end that took dgv): the first copy replaces the end's, the second, matching a slot the
+// part itself just replaced, is laid as it is — never matched again (the fold keeps one index for the whole composition,
+// and a slot replaced in an item leaves it only once the item is laid). Teeth: match the replaced slot again (the index
+// gives up a slot twice).
+TEST(a_part_re_providing_one_copy_twice_replaces_the_ends_copy_once)
+{
+    auto N = [](ordered_json L) { return ordered_json{ {"LAYERS", std::move(L)} }; };
+    auto Z = [](const char *Name) { return ordered_json{ {"ZIP", Name}, {"SOURCE", std::string("Qm") + Name}, {"TARGET", "FILES/C:/g"} }; };
+    const ordered_json Dgv = N({ Z("dgv"), {{"NODE", "cfg"}} });
+    const ordered_json Cfg = N({ {{"EDIT", ordered_json::array({ {{"MODE", "AppendLine"}, {"VALUE", "x"}} })}, {"TARGET", "FILES/C:/g/dgVoodoo.conf"}} });
+    const ordered_json A = N({ Z("game"), {{"NODE", "dgv"}} }), B = N({ {{"NODE", "a"}}, Z("b-over") });
+    const ordered_json C = N({ {{"NODE", "b"}}, {{"NODE", "dgv"}} });
+    const ordered_json R = N({ {{"NODE", "dgv"}} });
+    Fold::Library L;
+    for (const auto &[K, J] : std::vector<std::pair<std::string, const ordered_json *>>{
+             {"dgv", &Dgv}, {"cfg", &Cfg}, {"a", &A}, {"b", &B}, {"c", &C}, {"r", &R}})
+        L.Nodes[K] = { J, "/b" };
+    const Fold::Plan P = Fold::Resolve(L, "r", {}, {}, { "c" });
+    CHECK(P.Error.empty());
+    std::vector<std::string> Seq;
+    for (const auto &I : P.Seq) Seq.push_back(I.Kind == "EDIT" ? std::string("edit") : I.Payload + (I.Except.empty() ? "" : "*"));
+    CHECK(Seq == std::vector<std::string>({ "game", "dgv", "edit", "b-over", "dgv*" }));
+}
+
 // A VIEW layer (ISA 10, 04): its listing mounts as a folder over its one content, which mounts for its bytes when nothing
 // shows it; a TAKE of part of it is a submount. Teeth: lower a view without its base; leave its content unmounted;
 // accept a codec as its description; accept a listing not named .vgview.
