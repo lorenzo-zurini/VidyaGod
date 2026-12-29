@@ -65,7 +65,10 @@
   },
   {
    "enc": "VISE",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "STARKIT",
@@ -85,7 +88,10 @@
   },
   {
    "enc": "ARJ",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "PEOVL",
@@ -123,7 +129,7 @@
    "enc": "ZIP",
    "mode": "code",
    "versions": [
-    10
+    11
    ]
   },
   {
@@ -241,7 +247,10 @@
   },
   {
    "enc": "YAY0",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "RE3SLD",
@@ -297,7 +306,10 @@
   },
   {
    "enc": "NSO",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "UPKG",
@@ -1020,7 +1032,10 @@
   },
   {
    "enc": "RNC",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "SCIVOL",
@@ -1076,7 +1091,10 @@
   },
   {
    "enc": "JJ2",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "J2SAMP",
@@ -1422,7 +1440,10 @@
   },
   {
    "enc": "ZIPLOC",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "XZWRAP",
