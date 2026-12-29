@@ -33,7 +33,13 @@
     "%Documents%": "C:\\users\\player\\Documents",
     "%GameDir%": "C:\\%PackageUID%"
   },
-  "KeepDirs": [],
+  "KeepDirs": [
+    {
+      "cloud": true,
+      "path": "drive_c/90000000000001/rm4/saves",
+      "target": "RmSaves"
+    }
+  ],
   "KeepFiles": [],
   "KeepRegKeys": [],
   "LaunchEnv": {},
@@ -80,7 +86,8 @@
       "HIDE": [
         "/drive_c/90000000000001/rm1/x.txt",
         "/drive_c/90000000000001/rm2/Data",
-        "/drive_c/90000000000001/rm3/gone.txt"
+        "/drive_c/90000000000001/rm3/gone.txt",
+        "/drive_c/90000000000001/rm4/saves/old.sav"
       ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm1a",
       "TARGET": "/drive_c/90000000000001/rm1",
@@ -90,7 +97,8 @@
       "HIDE": [
         "/drive_c/90000000000001/rm1/x.txt",
         "/drive_c/90000000000001/rm2/Data",
-        "/drive_c/90000000000001/rm3/gone.txt"
+        "/drive_c/90000000000001/rm3/gone.txt",
+        "/drive_c/90000000000001/rm4/saves/old.sav"
       ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm1b",
       "TARGET": "/drive_c/90000000000001/rm1",
@@ -99,7 +107,8 @@
     {
       "HIDE": [
         "/drive_c/90000000000001/rm2/Data",
-        "/drive_c/90000000000001/rm3/gone.txt"
+        "/drive_c/90000000000001/rm3/gone.txt",
+        "/drive_c/90000000000001/rm4/saves/old.sav"
       ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm1v2",
       "TARGET": "/drive_c/90000000000001/rm1",
@@ -108,7 +117,8 @@
     {
       "HIDE": [
         "/drive_c/90000000000001/rm2/Data",
-        "/drive_c/90000000000001/rm3/gone.txt"
+        "/drive_c/90000000000001/rm3/gone.txt",
+        "/drive_c/90000000000001/rm4/saves/old.sav"
       ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm2base",
       "TARGET": "/drive_c/90000000000001/rm2",
@@ -116,7 +126,8 @@
     },
     {
       "HIDE": [
-        "/drive_c/90000000000001/rm3/gone.txt"
+        "/drive_c/90000000000001/rm3/gone.txt",
+        "/drive_c/90000000000001/rm4/saves/old.sav"
       ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm2next",
       "TARGET": "/drive_c/90000000000001/rm2",
@@ -124,7 +135,8 @@
     },
     {
       "HIDE": [
-        "/drive_c/90000000000001/rm3/gone.txt"
+        "/drive_c/90000000000001/rm3/gone.txt",
+        "/drive_c/90000000000001/rm4/saves/old.sav"
       ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm3own",
       "TARGET": "/drive_c/90000000000001/rm3",
@@ -132,10 +144,19 @@
     },
     {
       "HIDE": [
-        "/drive_c/90000000000001/rm3/gone.txt"
+        "/drive_c/90000000000001/rm3/gone.txt",
+        "/drive_c/90000000000001/rm4/saves/old.sav"
       ],
       "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm3tool",
       "TARGET": "/drive_c/90000000000001/rm3",
+      "TYPE": "VFSDirLayer"
+    },
+    {
+      "HIDE": [
+        "/drive_c/90000000000001/rm4/saves/old.sav"
+      ],
+      "PATH": "<DATA>/fixture/[90000000000001] Launch Matrix/rm4base",
+      "TARGET": "/drive_c/90000000000001/rm4",
       "TYPE": "VFSDirLayer"
     },
     {

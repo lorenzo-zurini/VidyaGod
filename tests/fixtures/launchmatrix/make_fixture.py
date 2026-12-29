@@ -96,11 +96,11 @@ set -u
 echo "=== argv"
 i=0; for a in "$@"; do echo "  [$i] $a"; i=$((i+1)); done
 echo "=== removals, each made in its turn"
-for f in rm1/a.txt rm1/b.txt rm1/x.txt rm2/keep.txt rm2/Data/old.txt rm2/Data/new.txt rm3/tool.txt rm3/gone.txt; do
+for f in rm1/a.txt rm1/b.txt rm1/x.txt rm2/keep.txt rm2/Data/old.txt rm2/Data/new.txt rm3/tool.txt rm3/gone.txt rm4/saves/old.sav rm4/saves/slot1.sav; do
   echo "  $f: $(cat "$f" 2>/dev/null || echo ABSENT)"
 done
 echo "=== their tree"
-find rm1 rm2 rm3 2>/dev/null | LC_ALL=C sort | sed 's/^/  /'
+find rm1 rm2 rm3 rm4 2>/dev/null | LC_ALL=C sort | sed 's/^/  /'
 echo "=== done"
 """
 
@@ -224,6 +224,8 @@ def make_content(B):
     write(f"{B}/rm3tool/gone.txt", "the tool's, in its first version\n")
     write(f"{B}/rm3tool/tool.txt", "the tool\n")
     write(f"{B}/rm3own/gone.txt", "the parent's own\n")
+    write(f"{B}/rm4base/saves/old.sav", "the package's old save\n")
+    write(f"{B}/rm4base/saves/slot1.sav", "the package's slot\n")
     write(f"{B}/rmprobe.sh", RM_PROBE, 0o755)
     #Drops its own flag then runs the content through an interpreter, so the chain does not depend on the
     #mount preserving an executable bit either.
@@ -501,7 +503,12 @@ def nodes(B):
     add("lm_rm3_tool1", [{"DIR": "rm3tool", "TARGET": F(G + "/rm3")}])
     add("lm_rm3_tool2", [node("lm_rm3_tool1"), {"EDIT": [{"MODE": "Delete"}], "TARGET": F(G + "/rm3/gone.txt")}])
     add("lm_rm3_parent", [{"DIR": "rm3own", "TARGET": F(G + "/rm3")}, node("lm_rm3_tool2")])
-    add("lm_removals", [node("lm_rm1_v2"), node("lm_rm2_next"), node("lm_rm3_parent"),
+    # Case 4: a removal inside a kept folder: made by the mount in the package's layers, so the launch neither refuses it nor
+    # is marked failed, and the kept folder (the user's, above) is not touched.
+    add("lm_rm4_base", [{"DIR": "rm4base", "TARGET": F(G + "/rm4")}])
+    add("lm_rm4_next", [node("lm_rm4_base"), {"EDIT": [{"MODE": "Delete"}], "TARGET": F(G + "/rm4/saves/old.sav")}])
+    add("lm_removals", [node("lm_rm1_v2"), node("lm_rm2_next"), node("lm_rm3_parent"), node("lm_rm4_next"),
+                        {"KEEP": {F(G + "/rm4/saves/"): {"NAME": "RmSaves"}}},
                         {"FILE": "rmprobe.sh", "TARGET": F(G + "/bin")},
                         play("linux64", G + "/bin/rmprobe.sh", ["--removals"], WORKDIR=G), tile()],
         VARIANT="lm_removals")

@@ -861,12 +861,13 @@ namespace {
 //A removal made in its turn (a Delete: how gen 10 lowers a node's "path": null, 25.3) is the mount's, not an edit after it:
 //every layer beneath it hides its path (as a LEAVE hides what it leaves out), so what the removing node gives at that path
 //(after the Delete, inside a folder it removes) and what later layers give stay, and a chain laid layer by layer shows the
-//files the format means. Not a Delete an option decides at launch (its WHEN: an edit after the mount, as before), nor one
-//that reaches the user's kept state (carried as a FileEdit marked KEPT, which the launch refuses).
-bool MadeInTurn(const Fold::Plan &P, const Fold::Item &I, const ordered_json &O)
+//files the format means. Under a kept address too: the hidden places are the package's own layers beneath, and the user's
+//copy lives in the write layer above them, so a removal in its turn touches nothing of the user's (a Delete made through
+//the mount would land in their store: that is what the launch refuses). Not a Delete an option decides at launch (its
+//WHEN): an edit after the mount, as before, marked KEPT (and refused) where it reaches the user's state.
+bool MadeInTurn(const ordered_json &O)
 {
-    return O.is_object() && Str(O.value("MODE", ordered_json())) == "Delete" && !O.contains("WHEN")
-        && KeptUnder(P.Keep, EditAddress(O, I.Target)).empty();
+    return O.is_object() && Str(O.value("MODE", ordered_json())) == "Delete" && !O.contains("WHEN");
 }
 
 //Path into a layer's hidden places, unless one of them already covers it (itself, or a folder above it, in any ASCII case,
@@ -1006,7 +1007,7 @@ std::vector<Mount> ApplyView(std::vector<Mount> Ms, const ordered_json &View)
 
 } // namespace
 
-std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Plan &P)
+std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Plan &P, bool RemovalHides)
 {
     std::vector<std::pair<size_t, ordered_json>> Out;
     const auto Cid = [](const Fold::Item &I) { return I.Source.is_string() ? I.Source.get<std::string>() : std::string(); };
@@ -1102,9 +1103,9 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
     //The removals made in their turn, where each is in the sequence (MadeInTurn, and a map's: its chain's, Fold's Removes):
     //the layers beneath each hide its path.
     std::vector<std::pair<size_t, std::string>> Removals;
-    for (size_t J = 0; J < P.Seq.size(); ++J)
+    for (size_t J = 0; RemovalHides && J < P.Seq.size(); ++J)
         if (P.Seq[J].Kind == "EDIT" && P.Seq[J].Ops.is_array()
-            && std::any_of(P.Seq[J].Ops.begin(), P.Seq[J].Ops.end(), [&](const ordered_json &O) { return MadeInTurn(P, P.Seq[J], O); }))
+            && std::any_of(P.Seq[J].Ops.begin(), P.Seq[J].Ops.end(), [](const ordered_json &O) { return MadeInTurn(O); }))
             Removals.emplace_back(J, P.Seq[J].Target);
         else if (P.Seq[J].Kind == "MAP")                                     //a map stands for its chain: what its chain removes
             for (const std::string &R : P.Seq[J].Removes) Removals.emplace_back(J, R);
@@ -1139,7 +1140,7 @@ std::vector<std::pair<size_t, nlohmann::ordered_json>> ContentOps(const Fold::Pl
     return Out;
 }
 
-nlohmann::ordered_json LowerPlan(const Fold::Plan &P)
+nlohmann::ordered_json LowerPlan(const Fold::Plan &P, bool RemovalHides)
 {
     ordered_json Out = ordered_json::array();
 
@@ -1164,7 +1165,7 @@ nlohmann::ordered_json LowerPlan(const Fold::Plan &P)
     };
 
     std::map<size_t, ordered_json> Content;           // a content item's op, by its place in the sequence
-    for (auto &[J, Op] : ContentOps(P)) Content.emplace(J, std::move(Op));
+    for (auto &[J, Op] : ContentOps(P, RemovalHides)) Content.emplace(J, std::move(Op));
     for (size_t J = 0; J < P.Seq.size(); ++J)
     {
         const Fold::Item &I = P.Seq[J];
@@ -1180,7 +1181,7 @@ nlohmann::ordered_json LowerPlan(const Fold::Plan &P)
                 //beneath it hide its path in the mount (ContentOps), so nothing laid after it is removed with them.
                 if (L["TYPE"] == "FileEdit")
                 {
-                    if (MadeInTurn(P, I, O)) continue;
+                    if (MadeInTurn(O)) continue;
                     L["OVERRIDE"] = true;
                     //A Delete never reaches the user's state (a removal in a kept folder would be stored with their
                     //saves): one that would is carried with the kept address it meets, and the launch refuses it.

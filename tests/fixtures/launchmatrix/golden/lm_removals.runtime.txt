@@ -9,6 +9,8 @@
   rm2/Data/new.txt: new
   rm3/tool.txt: the tool
   rm3/gone.txt: ABSENT
+  rm4/saves/old.sav: ABSENT
+  rm4/saves/slot1.sav: the package's slot
 === their tree
   rm1
   rm1/a.txt
@@ -20,6 +22,9 @@
   rm2/keep.txt
   rm3
   rm3/tool.txt
+  rm4
+  rm4/saves
+  rm4/saves/slot1.sav
 === done
 === launcher: the private home at teardown
 === launcher: binary patches

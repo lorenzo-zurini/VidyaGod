@@ -424,31 +424,59 @@ TEST(kept_under_finds_the_users_state_a_delete_would_reach)
     CHECK(NodeLower::KeptUnder(Keep, "FILES/%Documents%/X/readme.txt").empty());      // outside the pattern
 }
 
-// LowerPlan carries a Delete that would reach the user's state with the kept address (the launch refuses it), and never
-// lowers a Delete as a package default (IF_UNSAVED); such a Delete hides nothing in the mount. The package's own removal
-// (intro.bik) is made in its turn instead: no edit, the layer beneath hides it. Teeth: drop the KEPT mark (the first op
-// lowers clean); make a kept Delete in its turn (it is hidden and no longer refused).
+// A package's removal under a kept address is made in its turn like any other: a hidden place of the layer beneath (the
+// user's copy lives in the write layer above it), no edit. A Delete an option decides (WHEN) stays an edit, carried with the
+// kept address it meets (the launch refuses it), never a package default (IF_UNSAVED); one that meets no kept address has
+// no mark. Teeth: leave a kept removal as an edit (the launch refuses it and is marked failed); drop the KEPT mark from the
+// WHEN Delete; make the WHEN Delete in its turn.
 TEST(lower_plan_marks_a_delete_that_reaches_kept_state)
 {
     Fold::Plan P;
     P.Keep = { {"FILES/%GameDir%/Saves/", true}, {"FILES/%GameDir%/profile.dat", true} };
-    const auto Edit = [](const std::string &Target) {
-        Fold::Item I; I.Kind = "EDIT"; I.Target = Target; I.Ops = ordered_json::array({ {{"MODE", "Delete"}} }); return I; };
+    const auto Edit = [](const std::string &Target, ordered_json Op = {{"MODE", "Delete"}}) {
+        Fold::Item I; I.Kind = "EDIT"; I.Target = Target; I.Ops = ordered_json::array({ std::move(Op) }); return I; };
     Fold::Item Z; Z.Kind = "ZIP"; Z.Payload = "game.zip"; Z.Dir = "/lib/pkg"; Z.Target = "%GameDir%";
-    P.Seq = { Z, Edit("%GameDir%/Saves/a.sav"), Edit("%GameDir%/profile.dat"), Edit("%GameDir%/videos/intro.bik") };
+    const ordered_json When = {{"MODE", "Delete"}, {"WHEN", "%reset% == 1"}};
+    P.Seq = { Z, Edit("%GameDir%/Saves/a.sav"), Edit("%GameDir%/profile.dat"), Edit("%GameDir%/videos/intro.bik"),
+              Edit("%GameDir%/Saves/b.sav", When), Edit("%GameDir%/videos/outro.bik", When) };
     const ordered_json L = NodeLower::LowerPlan(P);
-    int Edits = 0;
+    std::vector<std::string> Edits;
     for (const auto &O : L)
     {
-        if (O.value("TYPE", std::string()) == "VFSZipLayer") CHECK_EQ(O.value("HIDE", ordered_json()), ordered_json::array({ "%GameDir%/videos/intro.bik" }));
+        if (O.value("TYPE", std::string()) == "VFSZipLayer")
+            CHECK_EQ(O.value("HIDE", ordered_json()), ordered_json::array({ "%GameDir%/Saves/a.sav", "%GameDir%/profile.dat", "%GameDir%/videos/intro.bik" }));
         if (O.value("TYPE", std::string()) != "FileEdit") continue;
-        ++Edits;
+        Edits.push_back(O["FILE"].get<std::string>());
         CHECK(O.value("OVERRIDE", false));
         CHECK(!O.contains("IF_UNSAVED"));
-        CHECK(O.contains("KEPT"));
-        CHECK(O["FILE"] != "%GameDir%/videos/intro.bik");
+        CHECK_EQ(O.contains("KEPT"), O["FILE"] == "%GameDir%/Saves/b.sav");
     }
-    CHECK_EQ(Edits, 2);
+    CHECK_EQ(Edits, std::vector<std::string>({ "%GameDir%/Saves/b.sav", "%GameDir%/videos/outro.bik" }));
+}
+
+// Asked without the removals' hides (the builder's proof: it places the lists and makes the removals itself), the content
+// ops carry no removal's path, the plan no removal's edit, and the rest is as a launch has it: a re-provided copy's places
+// stay hidden, an option's Delete stays an edit. Teeth: ignore the flag (the hides come back); drop the other hides with it.
+TEST(content_ops_without_removal_hides_give_the_mount_places_alone)
+{
+    Fold::Plan P;
+    const auto Edit = [](const std::string &Target, ordered_json Op = {{"MODE", "Delete"}}) {
+        Fold::Item I; I.Kind = "EDIT"; I.Target = Target; I.Ops = ordered_json::array({ std::move(Op) }); return I; };
+    Fold::Item Z; Z.Kind = "ZIP"; Z.Payload = "v1.zip"; Z.Dir = "/lib/pkg"; Z.Target = "%GameDir%"; Z.Except = { "%GameDir%/dgVoodoo.conf" };
+    Fold::Item Z2 = Z; Z2.Payload = "v2.zip"; Z2.Except.clear();
+    P.Seq = { Z, Edit("%GameDir%/Data"), Z2, Edit("%GameDir%/intro.bik", {{"MODE", "Delete"}, {"WHEN", "%skip% == 1"}}) };
+    const auto With = NodeLower::ContentOps(P), Without = NodeLower::ContentOps(P, false);
+    CHECK_EQ(With.size(), (size_t)2);
+    CHECK_EQ(Without.size(), (size_t)2);
+    if (With.size() != 2 || Without.size() != 2) return;
+    CHECK_EQ(With[0].second.value("HIDE", ordered_json()), ordered_json::array({ "%GameDir%/dgVoodoo.conf", "%GameDir%/Data" }));
+    CHECK_EQ(Without[0].second.value("HIDE", ordered_json()), ordered_json::array({ "%GameDir%/dgVoodoo.conf" }));
+    CHECK(!Without[1].second.contains("HIDE"));
+    CHECK_EQ(Without[0].first, With[0].first);
+    CHECK_EQ(Without[1].second.value("TARGET", std::string()), With[1].second.value("TARGET", std::string()));
+    std::vector<std::string> Edits;
+    for (const auto &O : NodeLower::LowerPlan(P, false)) if (O.value("TYPE", std::string()) == "FileEdit") Edits.push_back(O["FILE"].get<std::string>());
+    CHECK_EQ(Edits, std::vector<std::string>({ "%GameDir%/intro.bik" }));
 }
 
 // A removal made in its turn (a Delete with no WHEN: gen 10's "path": null) lowers to the hidden places of every layer

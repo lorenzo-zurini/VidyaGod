@@ -22,6 +22,7 @@
 #include "source.h"
 #include "store.h"
 
+#include <algorithm>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -101,7 +102,9 @@ void RemoveThrough(VfsState &S, const std::string &P)
 }
 
 // The launch of a node: what each path in Ask shows once the mount is up and the plan's edits are made
-std::map<std::string, std::string> Launch(Pkg &K, const std::string &Root, const std::vector<std::string> &Ask)
+// Seed: files already in the write layer (the user's own copies) when the mount comes up. Edits: the plan's FileEdits, counted.
+std::map<std::string, std::string> Launch(Pkg &K, const std::string &Root, const std::vector<std::string> &Ask,
+                                          const std::map<std::string, std::string> &Seed = {}, int *Edits = nullptr)
 {
     Fold::Library Lib;
     for (const auto &[C, L] : K.Read) Lib.Nodes[C] = { &L, K.D.string() };
@@ -118,6 +121,8 @@ std::map<std::string, std::string> Launch(Pkg &K, const std::string &Root, const
     }
     const fs::path Wl = K.D / "writelayer";
     fs::remove_all(Wl); fs::create_directories(Wl);
+    for (const auto &[F, B] : Seed) { fs::create_directories((Wl / F).parent_path()); std::ofstream(Wl / F, std::ios::binary) << B; }
+    if (Edits) *Edits = static_cast<int>(std::count_if(Ops.begin(), Ops.end(), [](const json &Op) { return Op.value("TYPE", std::string()) == "FileEdit"; }));
     json Sj = { {"mountpoint", "/m"}, {"readonly", false}, {"writelayer", Wl.string()}, {"layers", Layers} };
     CidCache::UseRecipes(Sj, K.Cache);
     Spec Sp; std::string Err; VfsState S;
@@ -440,4 +445,52 @@ TEST(removal_order_a_runners_removal_is_made_in_its_own_build)
     CHECK_EQ(ReadThrough(S, "protonfixes/.git/HEAD"), std::string("ref 8.32"));
     CHECK_EQ(ReadThrough(S, "protonfixes/.git/ORIG_HEAD"), std::string("(absent)"));
     CHECK_EQ(ReadThrough(S, "files/bin/wine"), std::string("wine 8.32"));
+}
+
+// A removal under a kept folder (Quake II keeps %GameDir%/baseq2/config.cfg and its 2022 depot removes it): node A gives
+// saves/old.sav, version 2 removes it, the end keeps FILES/saves/. The package's file is gone, a file the user already has in
+// the write layer above stays, and no edit is left for the launch to refuse (it used to be a Delete marked KEPT, refused, and
+// the launch marked failed). Teeth: leave a kept removal as an edit (the plan holds one, and through the mount it takes the
+// user's copy).
+TEST(removal_order_a_removal_under_a_kept_folder_is_made_and_the_users_copy_stays)
+{
+    Pkg K("kept");
+    const std::string A = K.Node("A", { {"LABEL", "A"}, {"FILES", { {"game.exe", K.File("the game")}, {"saves/old.sav", K.File("the package's save")},
+                                                                    {"saves/slot1.sav", K.File("the package's slot")} }} });
+    const std::string V2 = K.Node("V2", { {"LABEL", "V2"}, {"TAKE", Take({ A })}, {"FILES", { {"saves/old.sav", nullptr} }} });
+    const std::string End = K.Node("End", { {"LABEL", "End"}, {"VARIANT", "the game"}, {"TAKE", Take({ V2 })}, {"KEEP", { {"FILES/saves/", true} }},
+        {"EXEC", { {"Play", { {"EXE", "game.exe"}, {"HOST", "win32"} }} }} });
+    int Edits = -1;
+    auto Got = Launch(K, End, { "saves/old.sav", "saves/slot1.sav", "game.exe" }, {}, &Edits);
+    CHECK_EQ(Edits, 0);
+    CHECK_EQ(Got["saves/old.sav"], std::string("(absent)"));
+    CHECK_EQ(Got["saves/slot1.sav"], std::string("the package's slot"));
+    CHECK_EQ(Got["game.exe"], std::string("the game"));
+    // the user has their own old.sav (in the write layer, above the package's layers): it stays
+    Got = Launch(K, End, { "saves/old.sav", "saves/slot1.sav" }, { { "saves/old.sav", "the user's save" } }, &Edits);
+    CHECK_EQ(Edits, 0);
+    CHECK_EQ(Got["saves/old.sav"], std::string("the user's save"));
+    CHECK_EQ(Got["saves/slot1.sav"], std::string("the package's slot"));
+}
+
+// The sharpest kept case, RollerCoaster Tycoon 2's: the end keeps %GameDir%/Data/game.cfg (the file itself, not a folder)
+// and removes it, the game writing its own. The package's game.cfg is gone; once the user has a game.cfg (a kept file is
+// seeded into the write layer before the mount) it is theirs that shows; nothing is left for the launch to refuse. Teeth:
+// leave a kept removal as an edit.
+TEST(removal_order_a_removed_file_that_is_itself_kept_shows_only_the_users)
+{
+    Pkg K("kept_file");
+    const std::string Base = K.Node("RCT2", { {"LABEL", "RollerCoaster Tycoon 2"}, {"FILES", {
+        {"%GameDir%/Data/game.cfg", K.File("the package's default settings")}, {"%GameDir%/RCT2.exe", K.File("the game")} }} });
+    const std::string End = K.Node("End", { {"LABEL", "RollerCoaster Tycoon 2 (OpenRCT2)"}, {"VARIANT", "OpenRCT2"}, {"TAKE", Take({ Base })},
+        {"FILES", { {"%GameDir%/Data/game.cfg", nullptr} }}, {"KEEP", { {"FILES/%GameDir%/Data/game.cfg", true} }},
+        {"EXEC", { {"Play", { {"EXE", "%GameDir%/RCT2.exe"}, {"HOST", "win32"} }} }} });
+    int Edits = -1;
+    auto Got = Launch(K, End, { "%GameDir%/Data/game.cfg", "%GameDir%/RCT2.exe" }, {}, &Edits);
+    CHECK_EQ(Edits, 0);
+    CHECK_EQ(Got["%GameDir%/Data/game.cfg"], std::string("(absent)"));
+    CHECK_EQ(Got["%GameDir%/RCT2.exe"], std::string("the game"));
+    Got = Launch(K, End, { "%GameDir%/Data/game.cfg" }, { { "%GameDir%/Data/game.cfg", "the user's settings" } }, &Edits);
+    CHECK_EQ(Edits, 0);
+    CHECK_EQ(Got["%GameDir%/Data/game.cfg"], std::string("the user's settings"));
 }
