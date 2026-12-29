@@ -2827,7 +2827,12 @@ TEST(a_compressed_picture_is_decoded_like_any_other_compressed_file)
     Put(R + "/src/twin_b.image", HeadB + Frame);
     {   // (one code of 64,000 pixels, then the end code)
         std::string Spk("\xFE\xFF\x00\x7D", 4);
-        Spk += Noise(64000, 96);
+        {   // (as X-COM's packer writes it, which is all UFOSPK 2 makes: maximal runs. One run of pixels, so no pair of
+            // two zero bytes in it: the packer would have made that a skip)
+            std::string Pixels = Noise(64000, 96);
+            for (char &C : Pixels) if (C == 0) C = 1;
+            Spk += Pixels;
+        }
         Spk += std::string("\xFD\xFF", 2);
         Put(R + "/src/pic.spk", Spk);
     }

@@ -60,7 +60,7 @@
    "enc": "WISE",
    "mode": "code",
    "versions": [
-    3
+    4
    ]
   },
   {
@@ -123,7 +123,7 @@
    "enc": "ZIP",
    "mode": "code",
    "versions": [
-    9
+    10
    ]
   },
   {
@@ -370,11 +370,17 @@
   },
   {
    "enc": "FPDAT",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "FPDATH",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "FPDATRAW",
@@ -437,7 +443,10 @@
   },
   {
    "enc": "ARXPAK",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "STUFFIT",
@@ -575,7 +584,10 @@
   },
   {
    "enc": "UFOSPK",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "NBSTORE",
@@ -1018,15 +1030,24 @@
   },
   {
    "enc": "IS3Z",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "IS3EX",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "DCLDIR",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "MAXISPAK",
@@ -1034,7 +1055,10 @@
   },
   {
    "enc": "DFPACKED",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "EESSA",
