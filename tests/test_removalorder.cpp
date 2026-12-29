@@ -7,6 +7,7 @@
 // (FileEdits::ProcessFileEdits, after the mount: containerwrapper.cpp, step 10).
 
 #include <cstring>
+#include <chrono>
 #include "vgtest.h"
 #include "cid.h"
 #include "cidcache.h"
@@ -499,4 +500,70 @@ TEST(removal_order_a_removed_file_that_is_itself_kept_shows_only_the_users)
     Got = Launch(K, End, { "%GameDir%/Data/game.cfg" }, { { "%GameDir%/Data/game.cfg", "the user's settings" } }, &Edits);
     CHECK_EQ(Edits, 0);
     CHECK_EQ(Got["%GameDir%/Data/game.cfg"], std::string("the user's settings"));
+}
+
+// ---- The fold of a long laid chain: near-linear in layers plus removals ----------------------------------------------------
+namespace {
+
+// A chain of lowered gen 10 nodes (each: NODE its parent, an EDIT Delete per null, its own list), taken with one other node
+// by a top node, as the proof and the builder fold it (no folder: no map stands for the chain). Its time, and its items.
+double FoldChain(int Nodes, int Nulls, size_t *Items = nullptr)
+{
+    std::map<std::string, json> N;
+    for (int I = 0; I < Nodes; ++I)
+    {
+        json L = json::array();
+        if (I) L.push_back({ {"NODE", "N" + std::to_string(I - 1)} });
+        if (I) for (int F = 0; F < Nulls; ++F)
+            L.push_back({ {"EDIT", json::array({ { {"MODE", "Delete"} } })}, {"TARGET", "FILES/%GameDir%/data/d" + std::to_string(I - 1) + "/f" + std::to_string(F) + ".bin"} });
+        L.push_back({ {"CIDS", "N" + std::to_string(I) + ".json"}, {"SUB", -1}, {"PART", 0}, {"TARGET", "FILES/%GameDir%"} });
+        N["N" + std::to_string(I)] = { {"LABEL", "N" + std::to_string(I)}, {"LAYERS", L} };
+    }
+    N["Other"] = { {"LABEL", "Other"}, {"LAYERS", json::array({ { {"CIDS", "Other.json"}, {"SUB", -1}, {"PART", 0}, {"TARGET", "FILES/%GameDir%"} } })} };
+    N["Top"] = { {"LABEL", "Top"}, {"LAYERS", json::array({ { {"NODE", "Other"} }, { {"NODE", "N" + std::to_string(Nodes - 1)} } })} };
+    Fold::Library Lib;
+    for (const auto &[C, J] : N) Lib.Nodes.emplace(C, Fold::Library::Entry{ &J, std::string() });
+    const auto T0 = std::chrono::steady_clock::now();
+    const Fold::Plan P = Fold::Resolve(Lib, "Top");
+    const double S = std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
+    CHECK(P.Error.empty());
+    size_t Edits = 0;
+    for (const auto &It : P.Seq) Edits += It.Kind == "EDIT";
+    CHECK_EQ(Edits, static_cast<size_t>(Nodes - 1) * Nulls);
+    CHECK_EQ(P.Seq.size(), Edits + Nodes + 1);
+    if (Items) *Items = P.Seq.size();
+    return S;
+}
+
+size_t PeakKiB()
+{
+    std::ifstream I("/proc/self/status");
+    std::string L;
+    while (std::getline(I, L)) if (L.rfind("VmHWM:", 0) == 0) return std::stoull(L.substr(6));
+    return 0;
+}
+
+} // namespace
+
+// Four times the layers take about four times as long, not sixteen (each layer was matched against the whole composition
+// so far, and every node's composition copied). Then the size of Minecraft's newest end, 907 nodes and 589,442 removals,
+// folds in bounded time and memory (it did not finish before: 1,000 by 500 was stopped at five and a half minutes). The big
+// one is asked only once the small ones scale, so a quadratic fold fails here instead of hanging the suite. Teeth: build the
+// composition's index again for every layer; keep a copy of every node's composition; copy a parent's composition into its
+// child instead of handing it down.
+TEST(removal_order_a_long_laid_chain_folds_in_time_near_linear_in_its_layers)
+{
+    double Small = 1e9, Big = 1e9;
+    for (int Run = 0; Run < 3; ++Run) { Small = std::min(Small, FoldChain(50, 99)); Big = std::min(Big, FoldChain(200, 99)); }
+    std::printf("    50 x 99: %.3f s, 200 x 99: %.3f s (ratio %.1f)\n", Small, Big, Big / std::max(Small, 1e-3));
+    CHECK(Big < 2.0);
+    CHECK(Big < 8.0 * std::max(Small, 0.01));
+    if (Big >= 2.0 || Big >= 8.0 * std::max(Small, 0.01)) return;
+    const size_t Before = PeakKiB();
+    size_t Items = 0;
+    const double S = FoldChain(907, 650, &Items);
+    const size_t Peak = PeakKiB();
+    std::printf("    907 x 650 (Minecraft's newest end): %zu items, %.2f s, peak %zu MiB (%zu MiB before)\n", Items, S, Peak / 1024, Before / 1024);
+    CHECK(S < 60.0);
+    CHECK(Peak < Before + 3 * 1024 * 1024);                                     // under 3 GiB more than before
 }
