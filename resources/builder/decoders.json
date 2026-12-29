@@ -31,7 +31,10 @@
   },
   {
    "enc": "INNOSETUP",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "INNO",
@@ -738,7 +741,10 @@
   },
   {
    "enc": "EAABK",
-   "mode": "list"
+   "mode": "list",
+   "versions": [
+    4
+   ]
   },
   {
    "enc": "EASCHL",
@@ -809,7 +815,10 @@
   },
   {
    "enc": "HPI",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "MOPA",
