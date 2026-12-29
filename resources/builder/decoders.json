@@ -130,7 +130,7 @@
    "enc": "CAB",
    "mode": "code",
    "versions": [
-    10
+    11
    ]
   },
   {
@@ -321,7 +321,10 @@
   },
   {
    "enc": "WINHELP",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    4
+   ]
   },
   {
    "enc": "BIFC",
@@ -1382,7 +1385,10 @@
   },
   {
    "enc": "ZLIBWRAP",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "ZIPLOC",
