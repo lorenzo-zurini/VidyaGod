@@ -18,10 +18,15 @@
 #include "commit.h"
 #include "store.h"
 #include "delta3.h"
+#include "storedsource.h"
 
 #include <filesystem>
 #include <fstream>
 #include <zip.h>
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 namespace fs = std::filesystem;
 using json = nlohmann::ordered_json;
@@ -973,8 +978,8 @@ std::vector<uint64_t> OffsetsOf(const fs::path &F)
 //(each test sets the store's knobs and puts them back)
 struct Knobs
 {
-    size_t Inline = CidCache::InlineRecipes; uint64_t Side = CidCache::CheckedSideBytes; int Save = CidCache::RecipeSaveSeconds;
-    ~Knobs() { CidCache::InlineRecipes = Inline; CidCache::CheckedSideBytes = Side; CidCache::RecipeSaveSeconds = Save; CidCache::OnRecipesSaved = nullptr; CidCache::OnInlineHeld = nullptr; }
+    size_t Inline = CidCache::InlineRecipes; uint64_t Side = CidCache::CheckedSideBytes; int Save = CidCache::RecipeSaveSeconds; size_t Run = CidCache::SortRunBytes;
+    ~Knobs() { CidCache::InlineRecipes = Inline; CidCache::CheckedSideBytes = Side; CidCache::RecipeSaveSeconds = Save; CidCache::SortRunBytes = Run; CidCache::OnRecipesSaved = nullptr; CidCache::OnInlineHeld = nullptr; }
 };
 
 } // namespace
@@ -1264,5 +1269,297 @@ TEST(cidcache_the_launchs_recipes_file_is_the_result_written_as_it_is_made)
     std::set<std::string> Missing;
     CHECK(Bytes == CidCache::Recipes({ D }, Need, Cache / "cids", Missing).dump());
     CHECK_EQ(RF.filename().string(), HexOf(Cid::Sha256(Bytes)).substr(0, 32) + ".json");
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+// ---- what the cache keeps is believed only for what it describes (30 December) ----------------------------------------
+
+namespace {
+
+//A view that reads one side input: its file "s" is the side's first byte, then two bytes of what it opens (at 200)
+const char *kSidedView = R"J({"NAME": "s", "ISA": 10, "MODE": "VIEW", "NAMES": "utf-8", "SIDES": 2, "REGISTERS": {"x": 1}, "ENTRY": "@v",
+    "CODE": ["@v", "echar 115", "set x (sbyte 1 0)", "wbyte x", "epart 200 2", "efin", "end"]})J";
+
+bool FolderMakes(const fs::path &D, const fs::path &Cache, const std::string &C, bool CheckLines = true)
+{
+    const auto F = CidCache::Folder(D, Cache, nullptr, CheckLines);
+    return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == C; });
+}
+
+//The index the cache keeps of one folder (not checked.json)
+fs::path IndexOf(const fs::path &Cache)
+{
+    for (const auto &E : fs::directory_iterator(Cache))
+        if (E.path().extension() == ".json" && E.path().filename() != "checked.json") return E.path();
+    return {};
+}
+
+//San Andreas's storage in small: an installer's header; a disc that is no file of the folder, stored as pieces of that
+//header and opened, so that it lists the header as its member; a cabinet's content (a plain file) opened with a side
+//input. Plain: the header is a plain file of the folder, the side input a range of it the tree makes. Stretch: the side
+//input is also made of a stretch of the disc, which the tree says the header is a range of. HeaderMade: the header is
+//no plain file (the tree makes it from one), and is itself the side input; and another cabinet is opened before it,
+//whose side input is made of the disc by a line that does not read (its add member is not in the tree).
+//The cabinet's one file is Member.
+struct DiscAndCabinet
+{
+    enum Shape { Plain, Stretch, HeaderMade };
+    std::string Hdr = "HEADER-0123456789-abcdefghijklmnopqrstuvwxyz", Disc, Cab = std::string(200, '\0') + "HELLOWORLD", Member, CMember;
+    DiscAndCabinet(const fs::path &D, const char *HeaderFile, Shape Sh)
+    {
+        const auto Img = toyContent({ {"data1.hdr", 0, 200, (uint32_t)Hdr.size()}, {"z.bin", 0, 200 + (uint32_t)Hdr.size(), 4} }, Hdr + "ZZZZ", 200);
+        Disc.assign(Img.begin(), Img.end());
+        const std::string MidB = Disc.substr(150), Side = Sh == HeaderMade ? Hdr : Hdr.substr(0, 8) + (Sh == Stretch ? MidB.substr(0, 4) : std::string());
+        const std::string CHdr = CidOf(Hdr), CDisc = CidOf(Disc), CMid = CidOf(MidB), CSide = CidOf(Side), HN = std::to_string(Hdr.size());
+        Member = Side.substr(0, 1) + "HE"; CMember = CidOf(Member);
+        Put(D / HeaderFile, Sh == HeaderMade ? "0123456789" + Hdr : Hdr);
+        Put(D / "cab.content", Cab);
+        std::string Err;
+        const std::string New = Disc.substr(0, 200) + "ZZZZ";
+        const std::string ZNew = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>(New.data()), New.size(), Err);
+        std::string T = "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nenc\tS\tvmdesc\t1\tdesc/S.json\n"
+            "open\t" + CDisc + "\tTOY\nopen\t" + CidOf(Cab) + "," + CSide + "\tS\n"
+            "pieces\tdisc.img\t" + std::to_string(Disc.size()) + "\t" + CDisc + "\tadd/d.zst\tnew 200, " + CHdr + " 0.." + HN + ", new 4\n";
+        if (Sh == Plain) T += "range\tside.bin\t8\t" + CSide + "\t" + CHdr + "\t0..8\n";
+        if (Sh == HeaderMade)
+        {
+            const std::string Cab2 = std::string(200, '\0') + "WORLDHELLO", CS1 = CidOf("a side input that is never made");
+            Put(D / "cab2.content", Cab2);
+            T = "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nenc\tS\tvmdesc\t1\tdesc/S.json\n"
+                "open\t" + CDisc + "\tTOY\nopen\t" + CidOf(Cab2) + "," + CS1 + "\tS\nopen\t" + CidOf(Cab) + "," + CSide + "\tS\n"
+                "pieces\tdisc.img\t" + std::to_string(Disc.size()) + "\t" + CDisc + "\tadd/d.zst\tnew 200, " + CHdr + " 0.." + HN + ", new 4\n"
+                "range\tdata1.hdr\t" + HN + "\t" + CHdr + "\t" + CidOf("0123456789" + Hdr) + "\t10.." + std::to_string(10 + Hdr.size()) + "\n"
+                "pieces\ts1.bin\t12\t" + CS1 + "\tadd/gone.zst\tnew 4, " + CDisc + " 0..8\n";
+        }
+        if (Sh == Stretch)
+            T += "range\tmid.bin\t" + std::to_string(MidB.size()) + "\t" + CMid + "\t" + CDisc + "\t150.." + std::to_string(Disc.size()) + "\n"
+                 "range\thdr.again\t" + HN + "\t" + CHdr + "\t" + CMid + "\t50.." + std::to_string(50 + Hdr.size()) + "\n"
+                 "pieces\tside.bin\t12\t" + CSide + "\t-\t" + CHdr + " 0..8, " + CMid + " 0..4\n";
+        StoreZip(D / "s.vgtz", { {"TREE.txt", T}, {"desc/TOY.json", kToyView}, {"desc/S.json", kSidedView}, {"add/d.zst", ZNew} });
+    }
+    //the cabinet's content copied anew: the same bytes, another file
+    void CopyCabinetAnew(const fs::path &D) const { fs::remove(D / "cab.content"); Put(D / "cab.new", Cab); fs::rename(D / "cab.new", D / "cab.content"); }
+};
+
+} // namespace
+
+//SAN ANDREAS, VICE CITY (28 and 30 December): "nothing in its package makes %GameDir%/anim/anim.img and 377 more", in a
+//HOME that had read the package before. The first read of the folder lists the cabinet's files. Then the cabinet's
+//content is copied anew (the queue stages a package again for every run, at the same path): the disc's open, named by
+//the disc's CID, is kept, and the cabinet's, named by its file, is made again. Its side input was then put together
+//with the header "as a range of the disc", the disc's kept open saying so, and the disc of pieces of the header: "go
+//round in a ring". That failure was kept too, every file of the cabinet was made by nothing from then on, and the
+//builder refused a package its storage makes whole.
+//Teeth: take a line whose input is being made as if that input were made (each CID's first line, whatever it reads).
+TEST(cidcache_an_open_made_again_beside_one_kept_lists_the_files_it_listed)
+{
+    const fs::path D = Fresh("ringopen"), Cache = Fresh("ringopencache"), Scratch = Fresh("ringopenscratch");
+    const DiscAndCabinet K(D, "data1.hdr", DiscAndCabinet::Plain);
+    CHECK(FolderMakes(D, Cache, K.CMember));
+    K.CopyCabinetAnew(D);
+    CHECK(FolderMakes(D, Cache, K.CMember));
+    //the builder, over the same cache: the node that names the cabinet's file opens, and the file is its bytes
+    nlohmann::ordered_json N;
+    N["LABEL"] = "Game";
+    N["FILES"]["%GameDir%/s"] = nlohmann::ordered_json::array({ K.Member.size(), K.CMember });
+    std::string Err;
+    auto Src = Build::StoredSource::Open(N, { D.string() }, Cache.string(), (Scratch / "s").string(), "Game", &Err);
+    CHECK_EQ(Err, std::string());
+    CHECK(Src != nullptr);
+    std::vector<Build::SourceEntry> L;
+    if (Src && Src->List(&L, nullptr) && L.size() == 1)
+    {
+        std::string BE;
+        const auto F = Src->Bytes(L[0], &BE);
+        CHECK_EQ(BE, std::string());
+        CHECK(F && std::string(reinterpret_cast<const char *>(F->P), F->N) == K.Member);
+    }
+    else CHECK(false);
+    Src.reset();
+    fs::remove_all(D); fs::remove_all(Cache); fs::remove_all(Scratch);
+}
+
+//A line whose input goes round in a ring is passed over, and nothing is concluded from it: the header is first tried as
+//a range of a stretch of the disc (the disc is being made of the header: a ring), then read from its plain file; the
+//stretch and the disc, which could not be made while the header was being made, are made once it is. Teeth: remember
+//the disc as made by nothing when a ring stood in its way; remember the stretch so when the ring was further down.
+TEST(cidcache_what_a_ring_stood_in_the_way_of_is_made_once_the_ring_is_gone)
+{
+    const fs::path D = Fresh("ringway"), Cache = Fresh("ringwaycache");
+    const DiscAndCabinet K(D, "z-data1.hdr", DiscAndCabinet::Stretch);       // (the tree's lines come before the plain file)
+    CHECK(FolderMakes(D, Cache, K.CMember));
+    K.CopyCabinetAnew(D);
+    CHECK(FolderMakes(D, Cache, K.CMember));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A file given its line for one open keeps that line when a later open asks for it. The disc's open is kept from an
+//earlier read, so the header has a line as a range of the disc from the start. An open that fails for its own reasons
+//asked for the disc: the disc was given its line, pieces of the header, and the header its own, a range of a plain
+//file (the disc's range passed over: a ring); neither was made, that open's own line not reading. The cabinet's open
+//then asks for the header: by the line it has, not chosen again now that the disc "is there", which would lead from
+//the disc back to the header. Read as the builder reads a folder (no line checked). Teeth: choose a file's line again
+//each time it is asked for.
+TEST(cidcache_a_file_given_its_line_for_one_open_keeps_it_for_the_next)
+{
+    const fs::path D = Fresh("ringnext"), Cache = Fresh("ringnextcache");
+    const DiscAndCabinet K(D, "g.bin", DiscAndCabinet::HeaderMade);
+    CHECK(FolderMakes(D, Cache, K.CMember, false));
+    K.CopyCabinetAnew(D);
+    CHECK(FolderMakes(D, Cache, K.CMember, false));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//What an open reads is put together from lines that name one input many times (a disc's line names one file in dozens
+//of pieces) and from lines whose inputs nothing makes: each CID is gone through once, however many lines lead to it.
+//Teeth: go through a made CID again each time a line names it; go through a CID nothing makes again each time (either
+//doubles the work at every level, and forty levels never come back).
+TEST(cidcache_what_an_open_reads_is_gone_through_once_however_many_lines_lead_to_it)
+{
+    const fs::path D = Fresh("deepopen"), Cache = Fresh("deepopencache");
+    const int Levels = 40;
+    std::string B(64, '\0');
+    for (size_t I = 0; I < B.size(); ++I) B[I] = static_cast<char>('0' + I);
+    Put(D / "base.bin", B);
+    std::string T;
+    //made: each level the one below it, turned by one byte, named twice by its line
+    std::string Below = CidOf(B), Top = B;
+    for (int I = Levels - 1; I >= 0; --I)
+    {
+        Top = Top.substr(1) + Top.substr(0, 1);
+        const std::string C = CidOf(Top);
+        T += "pieces\tl" + std::to_string(I) + "\t64\t" + C + "\t-\t" + Below + " 1..64, " + Below + " 0..1\n";
+        Below = C;
+    }
+    const std::string CTop = Below;
+    //made by nothing: each level two lines over the one below it, the last by none
+    const auto Lost = [](int I) { return CidOf("made by nothing " + std::to_string(I)); };
+    for (int I = 0; I < Levels; ++I)
+        T += "range\tn" + std::to_string(I) + "\t4\t" + Lost(I) + "\t" + Lost(I + 1) + "\t0..4\n"
+             "pieces\tn" + std::to_string(I) + "\t4\t" + Lost(I) + "\t-\t" + Lost(I + 1) + " 0..4\n";
+    const std::string Cab = std::string(200, '\0') + "HELLOWORLD", Cab2 = std::string(200, '\0') + "WORLDHELLO";
+    Put(D / "cab.content", Cab); Put(D / "cab2.content", Cab2);
+    StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CTop + "\tS\nopen\t" + CidOf(Cab2) + "," + Lost(0) + "\tS\n" + T},
+                             {"desc/S.json", kSidedView} });
+    const auto F = CidCache::Folder(D, Cache);
+    const auto Has = [&](const std::string &C) { return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == C; }); };
+    CHECK(Has(CidOf(Top.substr(0, 1) + "HE")));
+    CHECK(!Has(CidOf("WWO")) && !Has(CidOf(std::string(1, '\0') + "WO")));   // (its side input is made by nothing: it lists none)
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//An open that failed is no answer to keep. A package read while a file of it was not there yet (a staging cut short):
+//the disc its tree opens could not be made, and that was kept, named by the disc's CID, which says nothing of what the
+//folder holds. Once the file is there the open is tried again and the disc's files are made. Teeth: keep a failed open
+//for as long as the build's name stands.
+TEST(cidcache_an_open_that_failed_is_tried_again)
+{
+    const fs::path D = Fresh("openagain"), Cache = Fresh("openagaincache");
+    const auto Img = toyContent({ {"d", 1, 0, 0}, {"d/a.txt", 0, 200, 5}, {"b.bin", 3, 205, 6} }, "HELLOWORLD0123456789", 200);
+    const std::string Disc(Img.begin(), Img.end()), Big = "0123456789" + Disc + "tail", CA = CidOf("HELLO");
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nopen\t" + CidOf(Disc) + "\tTOY\n"
+        "range\tdisc.img\t" + std::to_string(Disc.size()) + "\t" + CidOf(Disc) + "\t" + CidOf(Big) + "\t10.." + std::to_string(10 + Disc.size()) + "\n"}, {"desc/TOY.json", kToyView} });
+    CHECK(!FolderMakes(D, Cache, CA));                                       // (what the disc is a range of is not there)
+    Put(D / "big.bin", Big);
+    CHECK(FolderMakes(D, Cache, CA));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A file's record that says the file did not read is no answer to keep either: a read that failed for the moment's sake
+//(the disk's, the process's) left the file making nothing for as long as its size and times stood. The record such a
+//read leaves is put in the index by hand; the file is read again. Teeth: keep a record by its stamp whatever it says.
+TEST(cidcache_a_file_that_did_not_read_is_read_again)
+{
+    const fs::path D = Fresh("readagain"), Cache = Fresh("readagaincache");
+    const std::string Disc = std::string(100, 'x') + "PAYLOAD" + std::string(20, 'y'), CP = CidOf("PAYLOAD");
+    Put(D / "disc.bin", Disc);
+    StoreZip(D / "t.vgtz", { {"TREE.txt", "VGTREE 2\nrange\tp.bin\t7\t" + CP + "\t" + CidOf(Disc) + "\t100..107\n"} });
+    CHECK(FolderMakes(D, Cache, CP));
+    const fs::path CF = IndexOf(Cache);
+    CHECK(!CF.empty());
+    json J = json::parse(std::ifstream(CF));
+    CHECK(J["files"].contains("t.vgtz"));
+    J["files"]["t.vgtz"] = { {"stamp", J["files"]["t.vgtz"]["stamp"]}, {"error", "its bytes do not read"}, {"produced", json::array()} };
+    Put(CF, J.dump());
+    CHECK(FolderMakes(D, Cache, CP));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A line found not to make its CID is not what an open reads: the side input's first line makes other bytes, which the
+//first read finds out (the open fails, and the folder's lines are checked after it); the open is tried again at the
+//next read, and takes the line that does make it. Teeth: put a line found wrong among what an open reads.
+TEST(cidcache_an_open_does_not_read_a_line_found_wrong)
+{
+    const fs::path D = Fresh("wrongline"), Cache = Fresh("wronglinecache");
+    const std::string Base = "notthese" + std::string("SIDEBYTE"), Cab = std::string(200, '\0') + "HELLOWORLD", CSide = CidOf("SIDEBYTE"), CM = CidOf("SHE");
+    Put(D / "base.bin", Base); Put(D / "cab.content", Cab);
+    StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CSide + "\tS\n"
+        "range\tside.bin\t8\t" + CSide + "\t" + CidOf(Base) + "\t0..8\n"
+        "range\tside.bin\t8\t" + CSide + "\t" + CidOf(Base) + "\t8..16\n"}, {"desc/S.json", kSidedView} });
+    CHECK(!FolderMakes(D, Cache, CM));
+    CHECK(FolderMakes(D, Cache, CM));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+#ifndef _WIN32
+//A table is written from sorted runs spilled to the disk the cache is on. A run that does not go to disk whole (the
+//disk full for a moment: a file-size limit stands in for it, lifted once the tree is read) fails the table: written
+//from what was left of the runs, it lacked lines its index said it held, and the files those lines make were made by
+//nothing for as long as the tree's stamp stood. The failed table leaves no record of the files hashed for it; they are
+//read again. Teeth: write the table from whatever the runs hold.
+TEST(cidcache_a_table_whose_lines_did_not_all_reach_the_disk_is_not_written)
+{
+    Knobs K;
+    CidCache::InlineRecipes = 0;
+    CidCache::SortRunBytes = 2048;
+    const fs::path D = Fresh("fullspill"), Cache = Fresh("fullspillcache");
+    std::string Base(400, '\0');
+    for (size_t I = 0; I < Base.size(); ++I) Base[I] = static_cast<char>((I * 37) ^ (I >> 3));
+    Put(D / "base.bin", Base);
+    std::string T = "VGTREE 2\n";
+    std::set<std::string> Need;
+    for (size_t I = 1; I <= 150; ++I)
+    {
+        const std::string C = CidOf(Base.substr(0, I));
+        Need.insert(C);
+        T += "range\tf" + std::to_string(I) + ".bin\t" + std::to_string(I) + "\t" + C + "\t" + CidOf(Base) + "\t0.." + std::to_string(I) + "\n";
+    }
+    StoreZip(D / "t.vgtz", { {"TREE.txt", T} });
+    struct rlimit Old {};
+    getrlimit(RLIMIT_FSIZE, &Old);
+    struct rlimit Small = Old; Small.rlim_cur = 512;
+    auto *OldHandler = signal(SIGXFSZ, SIG_IGN);                              // a short write, not a kill
+    size_t Calls = 0;
+    CidCache::OnInlineHeld = [&](size_t) { if (++Calls == 2) setrlimit(RLIMIT_FSIZE, &Old); };   // (base.bin, then the tree: room again)
+    setrlimit(RLIMIT_FSIZE, &Small);
+    CidCache::Folder(D, Cache);
+    setrlimit(RLIMIT_FSIZE, &Old);
+    signal(SIGXFSZ, OldHandler);
+    CidCache::OnInlineHeld = nullptr;
+    CHECK_EQ(Calls, size_t(2));
+    const auto F = CidCache::Folder(D, Cache);
+    size_t Made = 0;
+    for (const auto &X : F) Made += Need.count(X.Cid);
+    CHECK_EQ(Made, Need.size());
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+#endif
+
+//The index says how big the table written beside it is, and a table of another size is not its table: one cut short
+//(a machine that stopped between the two files' writes leaves the index naming a table that is empty) holds none of
+//the lines the index says it does, and the files it held are read again. Teeth: read whatever table has the name.
+TEST(cidcache_a_table_cut_short_is_not_the_indexs_table)
+{
+    Knobs K;
+    CidCache::InlineRecipes = 0;
+    const fs::path D = Fresh("cuttable"), Cache = Fresh("cuttablecache");
+    const std::string Disc = std::string(100, 'x') + "PAYLOAD" + std::string(20, 'y'), CP = CidOf("PAYLOAD");
+    Put(D / "disc.bin", Disc);
+    StoreZip(D / "t.vgtz", { {"TREE.txt", "VGTREE 2\nrange\tp.bin\t7\t" + CP + "\t" + CidOf(Disc) + "\t100..107\n"} });
+    CHECK(FolderMakes(D, Cache, CP));
+    const auto Ts = Tables(Cache);
+    CHECK_EQ(Ts.size(), size_t(1));
+    if (Ts.size() == 1) fs::resize_file(Ts[0], 0);
+    CHECK(FolderMakes(D, Cache, CP));
     fs::remove_all(D); fs::remove_all(Cache);
 }

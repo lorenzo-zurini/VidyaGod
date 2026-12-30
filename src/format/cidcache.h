@@ -39,6 +39,8 @@ extern size_t InlineRecipes;
 extern std::function<void(size_t)> OnInlineHeld;
 //How big checked.json (what was checked lately) grows before it goes into checked.tab
 extern uint64_t CheckedSideBytes;
+//How many bytes of lines a table being written holds in memory before they go to disk as a sorted run (tests: few)
+extern size_t SortRunBytes;
 
 
 //A CID a storage file produces, the recipe (its paths as the cache file keeps them: by name), and whether its bytes were
