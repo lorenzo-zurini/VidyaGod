@@ -242,7 +242,10 @@
   },
   {
    "enc": "MK8GHOST",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "YAZ0",
@@ -257,7 +260,10 @@
   },
   {
    "enc": "RE3SLD",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "BARS",
@@ -894,7 +900,7 @@
    "enc": "RAR",
    "mode": "code",
    "versions": [
-    9
+    10
    ]
   },
   {
@@ -965,15 +971,24 @@
   },
   {
    "enc": "MW2PACK",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    4
+   ]
   },
   {
    "enc": "RE2BIN",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "RE2ADT",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "REPAK",
@@ -981,11 +996,17 @@
   },
   {
    "enc": "ROFS",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "BOF4LZ",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "BOF4SND",
@@ -1162,7 +1183,10 @@
   },
   {
    "enc": "PS3RLZ",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    2
+   ]
   },
   {
    "enc": "PS3RCO",
