@@ -218,6 +218,36 @@ cidstore::Store::forget  # the same checking step: the files a round opened are 
 _tr_*                        # zlib's trees.c, inside the port: reached by `cids code`/`cids plugins` through a plugin that searches with the old-zlib mode (ISCAB)
 zcalloc                      # zlib's allocator hook, inside the port: as _tr_*
 zcfree                       # zlib's allocator hook, inside the port: as _tr_*
+# ---- InstallShield 5's zlib 0.93 port (VidyaGodFS/src/plugins/z093: zlib 0.93's deflate as shipped; z093.c names them vgz093_*): its header's names ----
+deflateInit                  # zlib 0.93's deflate, inside the port: reached by `cids code`/`cids plugins` and `build10 repack` through ISCAB 4 and 5 (z093_put)
+deflateInit2                 # inside the zlib 0.93 port: as deflateInit
+deflate                      # inside the zlib 0.93 port: as deflateInit
+deflateEnd                   # inside the zlib 0.93 port: as deflateInit
+deflateCopy                  # inside the zlib 0.93 port: as deflateInit
+deflateReset                 # inside the zlib 0.93 port: as deflateInit
+ct_init                      # inside the zlib 0.93 port: as deflateInit
+ct_tally                     # inside the zlib 0.93 port: as deflateInit
+ct_flush_block               # inside the zlib 0.93 port: as deflateInit
+ct_align                     # inside the zlib 0.93 port: as deflateInit
+ct_stored_block              # inside the zlib 0.93 port: as deflateInit
+adler32                      # inside the zlib 0.93 port: as deflateInit
+z_error                      # declared by zlib 0.93's header, not built: as inflateInit
+inflateInit                  # declared by zlib 0.93's header, not built: the port takes the deflate side only
+inflateInit2                 # declared by zlib 0.93's header, not built: as inflateInit
+inflate                      # declared by zlib 0.93's header, not built: as inflateInit
+inflateEnd                   # declared by zlib 0.93's header, not built: as inflateInit
+inflateSync                  # declared by zlib 0.93's header, not built: as inflateInit
+inflateReset                 # declared by zlib 0.93's header, not built: as inflateInit
+compress                     # declared by zlib 0.93's header, not built: as inflateInit
+uncompress                   # declared by zlib 0.93's header, not built: as inflateInit
+crc32                        # declared by zlib 0.93's header, not built: as inflateInit
+gzopen                       # declared by zlib 0.93's header, not built: as inflateInit
+gzdopen                      # declared by zlib 0.93's header, not built: as inflateInit
+gzread                       # declared by zlib 0.93's header, not built: as inflateInit
+gzwrite                      # declared by zlib 0.93's header, not built: as inflateInit
+gzflush                      # declared by zlib 0.93's header, not built: as inflateInit
+gzclose                      # declared by zlib 0.93's header, not built: as inflateInit
+gzerror                      # declared by zlib 0.93's header, not built: as inflateInit
 vgdelta::DeltaByteSource::runsOnDisk   # a test probe: whether a chain's flat map was spilled to the SSD (vgfs_tests)
 VfsRecipe                                 # served by the mount's getxattr (user.vgfs.recipe), which the catalogue reads: no command; vgfs_tests
 MmapByteSource::describe                  # a file's recipe, reached through the mount's getxattr only (VfsRecipe)

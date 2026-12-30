@@ -63,7 +63,7 @@
    "enc": "WISE",
    "mode": "code",
    "versions": [
-    4
+    5
    ]
   },
   {
@@ -132,14 +132,14 @@
    "enc": "ZIP",
    "mode": "code",
    "versions": [
-    11
+    12
    ]
   },
   {
    "enc": "CAB",
    "mode": "code",
    "versions": [
-    13
+    14
    ]
   },
   {
@@ -192,11 +192,17 @@
   },
   {
    "enc": "UEPAK",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    7
+   ]
   },
   {
    "enc": "IOSTORE",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    3
+   ]
   },
   {
    "enc": "IDPAK",
@@ -716,7 +722,11 @@
   },
   {
    "enc": "ISCAB",
-   "mode": "code"
+   "mode": "code",
+   "versions": [
+    4,
+    5
+   ]
   },
   {
    "enc": "BXF",
@@ -1130,7 +1140,7 @@
    "enc": "JJ2",
    "mode": "code",
    "versions": [
-    2
+    3
    ]
   },
   {
