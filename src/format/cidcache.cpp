@@ -29,6 +29,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <link.h>          // dl_iterate_phdr: the build ID of the program
+#endif
 
 namespace fs = std::filesystem;
 using nlohmann::json;
@@ -41,6 +44,9 @@ std::function<void(size_t)> OnInlineHeld;
 size_t InlineRecipes = 16384;
 uint64_t CheckedSideBytes = 8ull << 20;
 size_t SortRunBytes = 64u << 20;
+std::function<bool(const std::string &, uint64_t, size_t)> OnRead;
+
+bool ReadFailed(ssize_t Got, size_t Asked, uint64_t At, uint64_t Size) { return Got < 0 || (Got == 0 && Asked && At < Size); }
 
 namespace
 {
@@ -50,7 +56,52 @@ namespace
 #endif
 //A recipe found WRONG is wrong for the build that judged it: an engine fixed since (a recipe kind it did not know, a
 //decoder it got wrong) must judge it again, so a wrong verdict carries its build and counts for that build only.
-const char *const kJudge = VIDYAGOD_VERSION;
+//The build that judges: its version and, where the linker writes one, the link's own identity (the build ID, a hash of
+//the program). The version alone is worked out when cmake runs, so a plugin fixed and built again without it kept the
+//name, and what the build before it had refused stayed refused.
+std::string JudgeName()
+{
+    std::string Name = VIDYAGOD_VERSION;
+#if defined(__linux__)
+    struct Ctx { uintptr_t Me; std::string Id; };
+    static const char Anchor = 0;
+    Ctx C{ reinterpret_cast<uintptr_t>(&Anchor), {} };
+    dl_iterate_phdr([](struct dl_phdr_info *I, size_t, void *V) -> int {
+        Ctx &X = *static_cast<Ctx *>(V);
+        bool Mine = false;                                               // the program these lines are linked into
+        for (int K = 0; K < I->dlpi_phnum; ++K)
+        {
+            const auto &H = I->dlpi_phdr[K];
+            if (H.p_type == PT_LOAD && X.Me >= I->dlpi_addr + H.p_vaddr && X.Me - (I->dlpi_addr + H.p_vaddr) < H.p_memsz) Mine = true;
+        }
+        if (!Mine) return 0;
+        for (int K = 0; K < I->dlpi_phnum; ++K)
+        {
+            const auto &H = I->dlpi_phdr[K];
+            if (H.p_type != PT_NOTE) continue;
+            const uint8_t *P = reinterpret_cast<const uint8_t *>(I->dlpi_addr + H.p_vaddr);
+            for (size_t At = 0, End = H.p_memsz; At + sizeof(ElfW(Nhdr)) <= End;)
+            {
+                ElfW(Nhdr) N;
+                std::memcpy(&N, P + At, sizeof N);
+                const size_t Nm = At + sizeof N, Ds = Nm + ((size_t(N.n_namesz) + 3) & ~size_t(3)), Nx = Ds + ((size_t(N.n_descsz) + 3) & ~size_t(3));
+                if (Ds > End || N.n_descsz > End - Ds) break;
+                if (N.n_type == NT_GNU_BUILD_ID && N.n_namesz == 4 && !std::memcmp(P + Nm, "GNU", 4))
+                {
+                    static const char Hx[] = "0123456789abcdef";
+                    for (size_t B = 0; B < N.n_descsz && B < 8; ++B) { X.Id += Hx[P[Ds + B] >> 4]; X.Id += Hx[P[Ds + B] & 15]; }
+                    return 1;
+                }
+                At = Nx;
+            }
+        }
+        return 1;
+    }, &C);
+    if (!C.Id.empty()) Name += "+" + C.Id;
+#endif
+    return Name;
+}
+const std::string kJudge = JudgeName();
 constexpr int kLegacyVersion = 4;   // (3: open lines keep their plugin, version and side inputs; 4: and the files their views write)
 constexpr int kVersion = 5;         // (5: an index and a table, the lines of big records in the table)
 //a tree comes from a peer (26.3)
@@ -65,13 +116,40 @@ std::string Hex(const std::string &B)
     return O;
 }
 
-std::shared_ptr<ByteSource> OpenSource(const fs::path &P, std::string &Err)
+//What the cache reads of a storage file, noting a read that failed (ReadFailed). What was worked out from bytes that
+//did not all read is no answer to keep: a member left out for a read's sake, a table taken for a plain zip. It is
+//worked out again at the next read; what a file that did read was found to be is kept.
+struct ReadNote
+{
+    std::string Name;                            // the file's name in its folder, or the CID of a file made from storage
+    std::atomic<bool> Failed{ false };
+    template <class Fn> ssize_t Read(Fn &&Do, size_t N, uint64_t Off, uint64_t Size)
+    {
+        const ssize_t R = OnRead && !OnRead(Name, Off, N) ? -EIO : Do();
+        if (ReadFailed(R, N, Off, Size)) Failed = true;
+        return R;
+    }
+};
+struct WatchedFile : FdByteSource, ReadNote
+{
+    WatchedFile(HostIO::Fd F, uint64_t S, std::string N) : FdByteSource(F, S, true) { Name = std::move(N); }
+    ssize_t pread(void *B, size_t N, uint64_t Off) override { return Read([&] { return FdByteSource::pread(B, N, Off); }, N, Off, sz); }
+};
+struct WatchedMade : ByteSource, ReadNote
+{
+    std::shared_ptr<ByteSource> In;
+    WatchedMade(std::shared_ptr<ByteSource> S, std::string N) : In(std::move(S)) { Name = std::move(N); }
+    ssize_t pread(void *B, size_t N, uint64_t Off) override { return Read([&] { return In->pread(B, N, Off); }, N, Off, In->size()); }
+    uint64_t size() const override { return In->size(); }
+};
+
+std::shared_ptr<WatchedFile> OpenSource(const fs::path &P, const std::string &Name, std::string &Err)
 {
     HostIO::Fd Fd = HostIO::Open(P.string(), O_RDONLY);
     if (Fd < 0) { Err = "cannot open " + P.string(); return nullptr; }
     HostIO::Stat St;
     if (HostIO::Fstat(Fd, St) != 0) { HostIO::Close(Fd); Err = "cannot stat " + P.string(); return nullptr; }
-    return std::make_shared<FdByteSource>(Fd, St.size, true);
+    return std::make_shared<WatchedFile>(Fd, St.size, Name);
 }
 
 //The CID of every byte of S ("" when they do not all read: a disk failing mid-file never gives a prefix's CID)
@@ -276,11 +354,9 @@ bool TreeLines(const std::string &T, const std::shared_ptr<ZipIndex> &Z, const s
 //Many: asked how many lines the file makes (a tree's, its own included); true: they are given to To one by one, each
 //with its place among them, and Out stays empty. A tree is read through once first, so that one that does not read
 //gives none of its lines.
-bool Produce(const fs::path &P, const std::string &Name, std::vector<Produced> &Out, Opens &Op, std::string &Err,
+bool Produce(const std::shared_ptr<ByteSource> &Src, const fs::path &P, const std::string &Name, std::vector<Produced> &Out, Opens &Op, std::string &Err,
              const std::function<bool(size_t)> &Many = {}, const std::function<void(size_t, Produced &&)> &To = {})
 {   //(Name: its path in the package folder, '/' between parts: a library's libraries/<maven path>/x.jar)
-    auto Src = OpenSource(P, Err);
-    if (!Src) return false;
     const std::string Own = CidOfSource(*Src);
     if (Own.empty()) { Err = "its bytes do not read"; return false; }
     Out.push_back({ Own, { {"kind", "plain"}, {"size", Src->size()}, {"file", Name} }, 1 });
@@ -1125,12 +1201,12 @@ bool Convert(const fs::path &Legacy, const fs::path &Stem, json &Doc, std::share
     std::vector<std::string> Dict;
     for (const auto &[N, K] : Count) Dict.push_back(N);
     if (!S.Finish(Tab.string() + ".tmp", {}, false, Lines, ByPlace(Dict), OffPath(Tab).string() + ".tmp") || !PutTable(Tab)) { DropTable(Tab); return false; }
-    json X = { {"version", kVersion}, {"judge", D.value("judge", std::string())}, {"package", D.value("package", std::string())},
-               {"tablegen", 1}, {"tablejudge", D.value("judge", std::string())}, {"tablelines", Lines}, {"names", Dict} };
-    X["files"] = std::move(D["files"]);
-    if (!WriteAtomically(Stem.string() + ".json", X.dump())) return false;
     Table = Mapped::Open(Tab);
     if (!Table) return false;
+    json X = { {"version", kVersion}, {"judge", D.value("judge", std::string())}, {"package", D.value("package", std::string())},
+               {"tablegen", 1}, {"tablejudge", D.value("judge", std::string())}, {"tablelines", Lines}, {"tablebytes", Table->N}, {"names", Dict} };
+    X["files"] = std::move(D["files"]);
+    if (!WriteAtomically(Stem.string() + ".json", X.dump())) return false;
     Doc = std::move(X);
     LogOut("CidCache::Folder", Legacy.string() + ": an older build's cache, kept as an index and a table of " + std::to_string(Lines) + " lines in "
            + std::to_string(static_cast<int>(std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count())) + " s");
@@ -1474,8 +1550,11 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
         if (Prog) Prog->Add(0, 0, N);
         json Rec;
         //(a record that says its file did not read is no answer to keep: the file is read again. A read that failed
-        //for the moment's sake, a disk's or the process's, left its file making nothing for as long as its stamp stood)
-        if (OldFiles.contains(N) && OldFiles[N].value("stamp", json()) == S && !S.is_null() && !OldFiles[N].contains("error")) Rec = std::move(OldFiles[N]);
+        //for the moment's sake, a disk's or the process's, left its file making nothing for as long as its stamp stood.
+        //One that says the file read and this build made no sense of it, "judged", is kept: for this build, and these
+        //bytes, it is so however often it is asked, and asking hashes the whole file again)
+        if (OldFiles.contains(N) && OldFiles[N].value("stamp", json()) == S && !S.is_null()
+            && (!OldFiles[N].contains("error") || OldFiles[N].value("judged", std::string()) == kJudge)) Rec = std::move(OldFiles[N]);
         else if (F.extension() == ".json" && IsNodeFile(F)) { Changed = true; Rec = { {"stamp", S}, {"node", true}, {"cid", Cid::OfFile(F.string())} }; }   // a node file: no storage (kept, so not parsed again; its CID for anchors)
         else
         {
@@ -1492,8 +1571,11 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
                 if (!Pend.S) Pend.S = std::make_unique<Sorter>(Stem.string() + ".merge", LineKey);
                 if (LineSafe(X.Cid)) { Pend.S->Add(MakeLine(X.Cid, N, I, X.State, X.Recipe.dump())); ++K; }
             };
-            if (!Produce(F, N, Pr, Op, Why, [&](size_t Count) { return Streamed = Count > InlineRecipes || P->InlineLines + Count > InlineRecipes; }, Table))
-            { Rec["error"] = Why; LogWarn("CidCache::Folder", F.string() + ": " + Why); }
+            const auto Src = OpenSource(F, N, Why);
+            const bool Ok = Src && Produce(Src, F, N, Pr, Op, Why, [&](size_t Count) { return Streamed = Count > InlineRecipes || P->InlineLines + Count > InlineRecipes; }, Table);
+            if (!Src || Src->Failed) Rec["error"] = Ok ? "its bytes did not all read" : Why;
+            else if (!Ok) { Rec["error"] = Why; Rec["judged"] = kJudge; }
+            if (Rec.contains("error")) LogWarn("CidCache::Folder", F.string() + ": " + Rec["error"].get<std::string>());
             if (Streamed) { Rec["tabled"] = K; Pend.Names.insert(N); }
             else if (Pr.size() > InlineRecipes || P->InlineLines + Pr.size() > InlineRecipes)
             {
@@ -1525,6 +1607,7 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
             Pend = Pending();
         }
     }
+    std::map<std::pair<std::string, uint64_t>, int> Set;                 // states found for tabled lines (an open's input; the checks)
     //`open` lines: a file of this folder (a plain file, or one its storage makes: a disc's cooked user data) read through
     //a VIEW description or a native plugin; each member listed as ranges of it is a range (or pieces) of it, hashed as
     //it is listed. A member a plugin lists in its decoded content is made only by a tree's coded line (the container
@@ -1552,79 +1635,50 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
                 Want.push_back({ O[0].get<std::string>(), O[1].get<std::string>(), O[2].get<uint32_t>(), O[3].get<std::string>(), O[4].get<std::vector<std::string>>() });
         //the folder's recipes, for an opened file or a side input no plain file holds: those of its files' records and
         //of the opens gone through so far (kept, or made now: the same either way), one per CID, put in as a file needs
-        //them: for each, the first of its lines whose inputs are all made in turn, never round in a ring. (A disc stored
-        //as pieces of a file it also lists as a member: that member's range of the disc is no way to make the disc. Each
-        //CID's first line that read, whatever it read, was just that once the disc's open was kept from an earlier run
-        //and the open after it was made again, its file copied anew: San Andreas and Vice City, "go round in a ring",
-        //their cabinets' files then made by nothing.)
+        //them (StockRecipes): for each, the first of its lines whose inputs are all made in turn, never round in a
+        //ring, a plain file before a member, a member before a tree's line. (A disc stored as pieces of a file it also
+        //lists as a member: that member's range of the disc is no way to make the disc. Each CID's first line that
+        //read, whatever it read, was just that once the disc's open was kept from an earlier run and the open after it
+        //was made again, its file copied anew: San Andreas and Vice City, "go round in a ring", their cabinets' files
+        //then made by nothing.)
         std::unique_ptr<cidstore::Store> Made;
         //(a CID Made holds keeps the recipe it has: the others were chosen over it, and another line for it, an open's
         //listed since, could lead back to them)
         std::set<std::string> Stocked;                                   // the CIDs whose recipe Made holds
+        struct From { std::string Name; uint64_t Idx = 0; };             // a line: its record and place
+        std::map<std::string, std::vector<From>> Tried;                  // a CID's lines as LinesOf last gave them
+        std::map<std::string, From> Chose;                               // the line each CID of Made was given
+        std::vector<std::string> Order;                                  // those CIDs, each after what it is made of
+        std::set<std::pair<std::string, uint64_t>> Skip;                 // lines that made nothing in this read
         const auto LinesOf = [&](const std::string &X) {
-            std::vector<json> Rs;
+            struct Got { json R; int Pref; From F; };
+            std::vector<Got> Gs;
             std::vector<Hit> Hs;
             P->Of(X, nullptr, Hs, Pool);
-            for (const Hit &H : Hs) if (H.State >= 0) Rs.push_back(json::parse(H.Text.begin(), H.Text.end(), nullptr, false));
+            for (const Hit &H : Hs)
+            {
+                const auto J = Set.find({ H.Name, H.Idx });
+                if ((J != Set.end() ? J->second : H.State) < 0) continue;   // (found not to make it, before or in this read)
+                if (Skip.count({ H.Name, H.Idx })) continue;                // (made nothing in this read)
+                json R = json::parse(H.Text.begin(), H.Text.end(), nullptr, false);
+                if (!R.is_object()) continue;
+                const int Pref = Preference(R);
+                Gs.push_back({ Absolute(std::move(R), Package), Pref, { H.Name, H.Idx } });
+            }
+            std::stable_sort(Gs.begin(), Gs.end(), [](const Got &A, const Got &B) { return A.Pref < B.Pref; });
+            std::vector<json> Rs;
+            std::vector<From> &T = Tried[X];
+            T.clear();
+            for (Got &G : Gs) { Rs.push_back(std::move(G.R)); T.push_back(std::move(G.F)); }
             return Rs;
         };
-        //(walked without recursion, as the builder walks its own: a chain of patches may be thousands deep)
         const auto Stock = [&](const std::string &Root) {
-            struct Frame { std::string C; std::vector<json> Rs; size_t Ri = 0; std::vector<std::string> Ds; size_t Di = 0; cidstore::Recipe Y; bool Have = false, Ring = false; };
-            std::vector<Frame> St;
-            std::set<std::string> Busy, No;                              // being made now; found to be made by nothing here
-            const auto Push = [&](const std::string &C) { Frame F; F.C = C; F.Rs = LinesOf(C); Busy.insert(C); St.push_back(std::move(F)); };
-            if (!Stocked.count(Root)) Push(Root);
-            bool Back = false, BackOk = false, BackRing = false;         // (a frame has just ended: with what)
-            while (!St.empty())
-            {
-                Frame *F = &St.back();
-                if (Back)
-                {
-                    Back = false;
-                    if (BackOk) ++F->Di;
-                    else { F->Have = false; ++F->Ri; F->Ring = F->Ring || BackRing; }
-                }
-                if (!F->Have)
-                {   // its next recipe that reads
-                    for (; F->Ri < F->Rs.size(); ++F->Ri)
-                    {
-                        std::string W2;
-                        F->Y = cidstore::Recipe{};
-                        if (!cidstore::ParseRecipe(Absolute(F->Rs[F->Ri], Package), F->Y, W2)) continue;
-                        F->Ds = Deps(F->Rs[F->Ri]);
-                        F->Di = 0; F->Have = true;
-                        break;
-                    }
-                    if (!F->Have)
-                    {   // nothing makes it (not remembered when a ring stood in the way: asked from elsewhere, it may be made)
-                        if (!F->Ring) No.insert(F->C);
-                        Busy.erase(F->C);
-                        BackRing = F->Ring; BackOk = false; Back = true;
-                        St.pop_back();
-                        continue;
-                    }
-                }
-                bool Down = false;
-                while (F->Di < F->Ds.size())
-                {
-                    const std::string D = F->Ds[F->Di];
-                    if (Stocked.count(D)) { ++F->Di; continue; }
-                    if (No.count(D)) { F->Have = false; ++F->Ri; break; }                     // (an input nothing makes: its next recipe)
-                    if (Busy.count(D)) { F->Have = false; ++F->Ri; F->Ring = true; break; }   // (a ring: not by this recipe)
-                    Push(D);                                             // (F is no longer where it was)
-                    Down = true;
-                    break;
-                }
-                if (Down) continue;
-                F = &St.back();
-                if (!F->Have) continue;
-                Made->put(F->C, std::move(F->Y));
-                Stocked.insert(F->C);
-                Busy.erase(F->C);
-                BackOk = true; BackRing = false; Back = true;
-                St.pop_back();
-            }
+            std::set<std::string> No;                                    // made by nothing here, as this walk found
+            return StockRecipes<cidstore::Recipe>(Root, LinesOf,
+                [](const json &R, cidstore::Recipe &Y) { std::string W2; return cidstore::ParseRecipe(R, Y, W2); },
+                [&](const std::string &C) { return Stocked.count(C) ? 1 : No.count(C) ? -1 : 0; },
+                [&](const std::string &C, cidstore::Recipe &&Y, size_t Which) { Made->put(C, std::move(Y)); Stocked.insert(C); Chose[C] = Tried[C][Which]; Order.push_back(C); },
+                [&](const std::string &C) { No.insert(C); });
         };
         for (const Open &Op : Want)
         {
@@ -1636,27 +1690,74 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
             json Of = json(C);
             if (Pn) { const auto Fr = P->Files.find(*Pn); Of = json::array({ *Pn, Fr != P->Files.end() && Fr->is_object() ? Fr->value("stamp", json()) : json() }); }
             json Rec;
-            //(an open that failed is never kept as an answer: it is tried again. What it could not do may be this
-            //folder's as it was then, a file not yet there, or a build's: a ring among the folder's recipes in Vagrant
-            //Story's case and in San Andreas's, kept for good by builds that told themselves apart by a name they shared)
-            if (OldFiles.contains(Key) && OldFiles[Key].value("of", json()) == Of && !OldFiles[Key].contains("error"))
+            //(an open whose bytes could not be read or made is never kept as an answer: it is tried again. What it could
+            //not do may be this folder's as it was then, a file not yet there, or the moment's: a ring among the
+            //folder's recipes in Vagrant Story's case and in San Andreas's, kept for good. One the plugin or the
+            //description said no to, of bytes that did read, "judged", is this build's judgement of those bytes, and
+            //is kept: asking again makes and hashes what it opens, and gets the same no)
+            if (OldFiles.contains(Key) && OldFiles[Key].value("of", json()) == Of
+                && (!OldFiles[Key].contains("error") || OldFiles[Key].value("judged", std::string()) == kJudge))
             { P->Put(Key, OldFiles[Key]); continue; }
             Changed = true;
             Rec = { {"of", Of} };
             std::string Why;
-            //a file the folder holds: its plain file, else made from the folder's recipes (and checked to be its bytes)
+            std::vector<std::shared_ptr<ReadNote>> Notes;                // what this open read: whether a read failed
+            const auto Note = [&](const auto &S) { if (S) Notes.push_back(std::shared_ptr<ReadNote>(S, S.get())); return S; };
+            //a file the folder holds: its plain file, else made from the folder's recipes and checked to be its bytes.
+            //Other bytes: a line it was put together from is wrong. Which one is found (each file it is made of hashed,
+            //those they are made of first: the first that is not its CID's bytes, its inputs being theirs), that line is
+            //set aside, for this read and, kept as lines found wrong are, for those after it; what was put together is
+            //taken back, and the walk goes on to the lines left. (A launch and the builder check no line as they read a
+            //folder: an open whose input's first line was wrong failed at every one of their reads.)
             const auto Bytes = [&](const std::string &Want2, std::string &W) -> std::shared_ptr<ByteSource> {
-                if (const std::string *F = PlainOf(Want2)) return OpenSource(Package / *F, W);
-                if (!Made) Made = std::make_unique<cidstore::Store>(std::map<std::string, cidstore::Recipe>{});
-                Stock(Want2);
-                auto B = Made->get(Want2, W);
-                if (B && CidOfSource(*B) != Want2) { B = nullptr; W = "what the folder makes of it is not its bytes"; }
-                return B;
+                if (const std::string *F = PlainOf(Want2)) return Note(OpenSource(Package / *F, *F, W));
+                std::string First;                                       // why the first line set aside made nothing
+                for (;;)
+                {
+                    if (!Made) Made = std::make_unique<cidstore::Store>(std::map<std::string, cidstore::Recipe>{});
+                    if (!Stock(Want2)) { W = First.empty() ? "nothing in the folder makes it" : First; return nullptr; }
+                    auto Got = Made->get(Want2, W);
+                    const auto B = Got ? Note(std::make_shared<WatchedMade>(std::move(Got), Want2)) : nullptr;
+                    const std::string Is = B ? CidOfSource(*B) : std::string();
+                    if (B && Is == Want2) return B;
+                    //(not made, or its bytes did not read: a line under it may be the wrong one all the same, a patch
+                    //over other bytes than its base's decoding to nothing. The search says)
+                    const std::string *Bad = nullptr;
+                    std::string Makes;
+                    bool Nothing = false;
+                    for (const std::string &X : Order)
+                    {
+                        std::string W3;
+                        auto In = Made->get(X, W3);
+                        if (!In) { Bad = &X; Nothing = true; if (First.empty()) First = W3; break; }
+                        Makes = CidOfSource(*Note(std::make_shared<WatchedMade>(std::move(In), X)));
+                        if (Makes.empty()) break;                        // (a read failed: nothing is concluded)
+                        if (Makes != X) { Bad = &X; break; }
+                    }
+                    if (!Bad) { W = "its bytes do not read"; return nullptr; }
+                    const From L = Chose.at(*Bad);
+                    if (Nothing)
+                    {   //its line makes nothing now, what it is made of being right: a record that does not read, or the
+                        //moment's (a file gone, no room to decode in). Set aside for this read only, no verdict kept
+                        Skip.insert({ L.Name, L.Idx });
+                    }
+                    else
+                    {
+                        LogWarn("CidCache::Folder", Package.string() + ": a line that should make " + *Bad + " does not: it makes other bytes (" + Makes + ")");
+                        if (P->Tabled(L.Name)) Set[{ L.Name, L.Idx }] = -1;
+                        else P->Files[L.Name]["produced"][L.Idx][2] = -1;
+                    }
+                    //what was put together is taken back, and with it what the store decoded and listed over the wrong
+                    //bytes: it keeps those by the CIDs they were made of, not by the bytes those had
+                    Made->forget();
+                    Stocked.clear(); Order.clear();                      // (each is given its line anew as the walk comes to it)
+                }
             };
             //what it opens: one file, or several joined in order (a disc's tracks: a CUE view's content is all of them)
             const std::vector<std::string> Parts = Split(C, "+");
             std::vector<std::pair<std::string, uint64_t>> PartAt;            // each part's CID and where it starts in the whole
             std::shared_ptr<ByteSource> Src;
+            bool Refused = false;                                        // the plugin or the description said no
             {
                 std::vector<std::shared_ptr<ByteSource>> Ps0; uint64_t At = 0;
                 for (const std::string &Pt : Parts)
@@ -1708,7 +1809,7 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
                     if (SideBytes.size() != Reads) { Ok = false; Why = "its description reads " + std::to_string(Reads) + " side input(s), the line names " + std::to_string(SideBytes.size()); }
                 }
                 if (Ok) Ok = coding::RunView(D, *Src, Es2, Why, 1ull << 32, SideBytes);
-                if (!Ok) { if (Why.empty()) Why = "its description is no VIEW"; Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": " + Why); }
+                if (!Ok) { if (Why.empty()) Why = "its description is no VIEW"; Refused = true; Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": " + Why); }
                 else
                     for (const auto &E : Es2)
                     {
@@ -1731,7 +1832,7 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
                 std::vector<plugins::Member> Ms;
                 size_t Coded = 0;
                 if (!Pl || !plugins::List(*Pl, *Src, Ms, Why, SideBytes))
-                { if (Why.empty()) Why = "no plugin " + Op.Plugin; Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": " + Why); }
+                { if (Why.empty()) Why = "no plugin " + Op.Plugin; Refused = true; Rec["error"] = Why; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": " + Why); }
                 else
                     for (const auto &M : Ms)
                     {
@@ -1752,12 +1853,16 @@ std::unique_ptr<Pkg> Refresh(const fs::path &Package, const fs::path &Dir, std::
                 if (Coded) LogOut("CidCache::Folder", Package.string() + ": " + std::to_string(Coded) + " member(s) of " + C + " are coded: a tree's coded line makes them");
             }
             Rec["produced"] = std::move(Ps);
+            //a read that failed: what was listed stands for this read, and the open is no answer to keep (a member left
+            //out for a read's sake was left out for good, the open named by a CID never asked again)
+            const bool Unread = std::any_of(Notes.begin(), Notes.end(), [](const std::shared_ptr<ReadNote> &X) { return X->Failed.load(); });
+            if (Unread && !Rec.contains("error")) { Rec["error"] = "its bytes did not all read"; LogWarn("CidCache::Folder", Package.string() + ": opening " + C + ": its bytes did not all read"); }
+            if (Refused && !Unread) Rec["judged"] = kJudge;
             P->Put(Key, std::move(Rec));
         }
     }
     //every line not yet checked whose inputs this folder makes: made and hashed now, once (what needs another folder's
     //storage is checked when a launch first chooses it, Recipes)
-    std::map<std::pair<std::string, uint64_t>, int> Set;                 // states found for tabled lines
     if (CheckLines)
     {
         std::vector<std::string> Need;
@@ -1994,6 +2099,8 @@ std::vector<fs::path> StorageFiles(const fs::path &Package, std::error_code &Ec)
     std::sort(Out.begin(), Out.end());
     return Out;
 }
+
+const std::string &Judge() { return kJudge; }
 
 std::vector<Produced> Folder(const fs::path &Package, const fs::path &Dir, std::string *Err, bool CheckLines)
 {

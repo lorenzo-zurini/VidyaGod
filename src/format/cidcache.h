@@ -14,6 +14,7 @@
 // were made and hashed to its CID, once (any package of a launch can name any CID: only the right bytes count).
 
 #include <cstdint>
+#include <sys/types.h>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -41,6 +42,15 @@ extern std::function<void(size_t)> OnInlineHeld;
 extern uint64_t CheckedSideBytes;
 //How many bytes of lines a table being written holds in memory before they go to disk as a sorted run (tests: few)
 extern size_t SortRunBytes;
+//(tests) asked before each read of a storage file's bytes as a folder is indexed (the file's name in the folder, or the
+//CID of a file made from its storage; where; how many bytes): false, and the read fails as a disk's would
+extern std::function<bool(const std::string &, uint64_t, size_t)> OnRead;
+// The build whose verdicts a cache keeps (a line found wrong, an open refused): its version and its link's identity.
+const std::string &Judge();
+//Whether a read that gave Got (bytes, or an error below zero) for Asked bytes at At of a file of Size bytes failed: an
+//error, or no bytes where the file has them (a file cut short since it was opened). Bytes asked past a file's end are
+//no failure: a zip or a view that names them names them wrongly every time.
+bool ReadFailed(ssize_t Got, size_t Asked, uint64_t At, uint64_t Size);
 
 
 //A CID a storage file produces, the recipe (its paths as the cache file keeps them: by name), and whether its bytes were
@@ -98,6 +108,93 @@ private:
 };
 //The CIDs a recipe reads: what must be made before it makes anything.
 std::vector<std::string> RecipeInputs(const nlohmann::json &Recipe);
+
+//A store given one recipe per CID, for Root and everything it is made of, from lines that may name each other in rings:
+//for each CID the first of its lines, in the order LinesOf gives them, that reads and whose inputs are all given theirs
+//in turn. A line that leads back to a CID being gone through is passed over. The one walk of the cache's opens (what
+//an open reads that no plain file holds) and of the builder (StoredSource: a file's recipe when it is first read).
+//  LinesOf(cid): its lines (recipes, paths absolute), the one to try first first
+//  Parse(line, recipe): false: this build does not read the line
+//  StateOf(cid): 1: it has its recipe (the caller's store holds it); -1: known to be made by nothing; 0: not known
+//  Put(cid, recipe, which): its recipe, parsed from the which-th of its lines; every input has its own by then
+//  None(cid): nothing makes it, whatever else is being gone through (for the caller to remember)
+//A CID that failed only because a CID being gone through stood in its way (a ring) is made by nothing for as long as
+//that one is being gone through, and is asked again after: remembered so, a ring reached through many lines is gone
+//through once, not once for each way down to it.
+//True: Root has its recipe. Walked without recursion: a chain of patches may be thousands deep.
+template <class Recipe, class LinesFn, class ParseFn, class StateFn, class PutFn, class NoneFn>
+bool StockRecipes(const std::string &Root, LinesFn &&LinesOf, ParseFn &&Parse, StateFn &&StateOf, PutFn &&Put, NoneFn &&None)
+{
+    if (const int K = StateOf(Root)) return K > 0;
+    struct Frame { std::string C; std::vector<nlohmann::json> Rs; size_t Ri = 0; std::vector<std::string> Ds; size_t Di = 0; Recipe Y; bool Have = false; std::set<size_t> While; };
+    std::vector<Frame> St;
+    std::map<std::string, size_t> Busy;                          // being gone through: its place on the stack
+    std::map<std::string, std::set<size_t>> NotWhile;            // made by nothing while the frames at these places are gone through
+    std::vector<std::vector<std::string>> Held;                  // by place: what NotWhile holds until that frame ends
+    const auto Push = [&](const std::string &C) { Frame F; F.C = C; F.Rs = LinesOf(C); Busy[C] = St.size(); St.push_back(std::move(F)); Held.emplace_back(); };
+    const auto Pop = [&]() { for (const std::string &X : Held.back()) NotWhile.erase(X); Held.pop_back(); Busy.erase(St.back().C); St.pop_back(); };
+    //what a frame's failure hangs on: frames above it (that it is itself being gone through is no condition of its own)
+    const auto Hang = [&](Frame &F, const std::set<size_t> &On) { for (const size_t D : On) if (D < St.size() - 1) F.While.insert(D); };
+    Push(Root);
+    bool Back = false, BackOk = false;                           // (a frame has just ended: with what)
+    std::set<size_t> BackWhile;
+    while (!St.empty())
+    {
+        Frame *F = &St.back();
+        if (Back)
+        {
+            Back = false;
+            if (BackOk) ++F->Di;
+            else { F->Have = false; ++F->Ri; Hang(*F, BackWhile); }
+        }
+        if (!F->Have)
+        {   // its next line that reads
+            for (; F->Ri < F->Rs.size(); ++F->Ri)
+            {
+                F->Y = Recipe{};
+                if (!Parse(F->Rs[F->Ri], F->Y)) continue;
+                F->Ds = RecipeInputs(F->Rs[F->Ri]);
+                F->Di = 0; F->Have = true;
+                break;
+            }
+            if (!F->Have)
+            {   // nothing makes it: for good, or for as long as the deepest frame its failure hangs on is gone through
+                BackWhile = F->While;
+                if (BackWhile.empty()) None(F->C);
+                else { NotWhile[F->C] = BackWhile; Held[*BackWhile.rbegin()].push_back(F->C); }
+                Pop();
+                BackOk = false; Back = true;
+                continue;
+            }
+        }
+        bool Down = false;
+        while (F->Di < F->Ds.size())
+        {
+            const std::string D = F->Ds[F->Di];
+            const int K = StateOf(D);
+            if (K > 0) { ++F->Di; continue; }
+            const auto B = Busy.find(D);
+            const auto N = NotWhile.find(D);
+            if (K < 0 || B != Busy.end() || N != NotWhile.end())
+            {   // an input nothing makes, or not now (a ring): not by this line
+                if (B != Busy.end()) Hang(*F, { B->second });
+                if (N != NotWhile.end()) Hang(*F, N->second);
+                F->Have = false; ++F->Ri;
+                break;
+            }
+            Push(D);                                             // (F is no longer where it was)
+            Down = true;
+            break;
+        }
+        if (Down) continue;
+        F = &St.back();
+        if (!F->Have) continue;
+        Put(F->C, std::move(F->Y), F->Ri);
+        Pop();
+        BackOk = true; Back = true;
+    }
+    return StateOf(Root) > 0;
+}
 
 } // namespace CidCache
 

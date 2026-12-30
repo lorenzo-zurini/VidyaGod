@@ -1286,6 +1286,16 @@ bool FolderMakes(const fs::path &D, const fs::path &Cache, const std::string &C,
     return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == C; });
 }
 
+//Every read of storage bytes the cache makes while one of these lives: counted by name, and failed where Fail says so
+struct Reads
+{
+    std::map<std::string, size_t> Of;
+    std::function<bool(const std::string &, uint64_t, size_t)> Fail;
+    Reads() { CidCache::OnRead = [this](const std::string &N, uint64_t At, size_t K) { ++Of[N]; return !(Fail && Fail(N, At, K)); }; }
+    ~Reads() { CidCache::OnRead = nullptr; }
+    size_t Count(const std::string &N) const { const auto It = Of.find(N); return It == Of.end() ? 0 : It->second; }
+};
+
 //The index the cache keeps of one folder (not checked.json)
 fs::path IndexOf(const fs::path &Cache)
 {
@@ -1296,10 +1306,12 @@ fs::path IndexOf(const fs::path &Cache)
 
 //San Andreas's storage in small: an installer's header; a disc that is no file of the folder, stored as pieces of that
 //header and opened, so that it lists the header as its member; a cabinet's content (a plain file) opened with a side
-//input. Plain: the header is a plain file of the folder, the side input a range of it the tree makes. Stretch: the side
-//input is also made of a stretch of the disc, which the tree says the header is a range of. HeaderMade: the header is
-//no plain file (the tree makes it from one), and is itself the side input; and another cabinet is opened before it,
-//whose side input is made of the disc by a line that does not read (its add member is not in the tree).
+//input. Plain: the header is a plain file of the folder, the side input a range of it the tree makes. Stretch: the
+//header is no plain file: the tree says it is a range of a stretch, the stretch a range of an extent, the extent a
+//range of the disc (all of which lead back to the header while the disc is made of it), and, a line tried after those,
+//pieces of a plain file; the side input is made of the header and of the stretch. HeaderMade: the header is no plain
+//file (the tree makes it from one), and is itself the side input; and another cabinet is opened before it, whose side
+//input is made of the disc by a line that does not read (its add member is not in the tree).
 //The cabinet's one file is Member.
 struct DiscAndCabinet
 {
@@ -1309,10 +1321,11 @@ struct DiscAndCabinet
     {
         const auto Img = toyContent({ {"data1.hdr", 0, 200, (uint32_t)Hdr.size()}, {"z.bin", 0, 200 + (uint32_t)Hdr.size(), 4} }, Hdr + "ZZZZ", 200);
         Disc.assign(Img.begin(), Img.end());
-        const std::string MidB = Disc.substr(150), Side = Sh == HeaderMade ? Hdr : Hdr.substr(0, 8) + (Sh == Stretch ? MidB.substr(0, 4) : std::string());
+        const std::string Ext = Hdr.substr(0, 20), MidB = Ext.substr(0, 10), Held = "0123456789" + Hdr;
+        const std::string Side = Sh == HeaderMade ? Hdr : Hdr.substr(0, 8) + (Sh == Stretch ? MidB.substr(0, 4) : std::string());
         const std::string CHdr = CidOf(Hdr), CDisc = CidOf(Disc), CMid = CidOf(MidB), CSide = CidOf(Side), HN = std::to_string(Hdr.size());
         Member = Side.substr(0, 1) + "HE"; CMember = CidOf(Member);
-        Put(D / HeaderFile, Sh == HeaderMade ? "0123456789" + Hdr : Hdr);
+        Put(D / HeaderFile, Sh == Plain ? Hdr : Held);
         Put(D / "cab.content", Cab);
         std::string Err;
         const std::string New = Disc.substr(0, 200) + "ZZZZ";
@@ -1328,12 +1341,14 @@ struct DiscAndCabinet
             T = "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nenc\tS\tvmdesc\t1\tdesc/S.json\n"
                 "open\t" + CDisc + "\tTOY\nopen\t" + CidOf(Cab2) + "," + CS1 + "\tS\nopen\t" + CidOf(Cab) + "," + CSide + "\tS\n"
                 "pieces\tdisc.img\t" + std::to_string(Disc.size()) + "\t" + CDisc + "\tadd/d.zst\tnew 200, " + CHdr + " 0.." + HN + ", new 4\n"
-                "range\tdata1.hdr\t" + HN + "\t" + CHdr + "\t" + CidOf("0123456789" + Hdr) + "\t10.." + std::to_string(10 + Hdr.size()) + "\n"
+                "range\tdata1.hdr\t" + HN + "\t" + CHdr + "\t" + CidOf(Held) + "\t10.." + std::to_string(10 + Hdr.size()) + "\n"
                 "pieces\ts1.bin\t12\t" + CS1 + "\tadd/gone.zst\tnew 4, " + CDisc + " 0..8\n";
         }
         if (Sh == Stretch)
-            T += "range\tmid.bin\t" + std::to_string(MidB.size()) + "\t" + CMid + "\t" + CDisc + "\t150.." + std::to_string(Disc.size()) + "\n"
-                 "range\thdr.again\t" + HN + "\t" + CHdr + "\t" + CMid + "\t50.." + std::to_string(50 + Hdr.size()) + "\n"
+            T += "range\tmid.bin\t10\t" + CMid + "\t" + CidOf(Ext) + "\t0..10\n"
+                 "range\text.bin\t20\t" + CidOf(Ext) + "\t" + CDisc + "\t200..220\n"
+                 "range\thdr.again\t" + HN + "\t" + CHdr + "\t" + CMid + "\t0.." + HN + "\n"   // (never taken: it leads back; nor would it read)
+                 "pieces\tdata1.hdr\t" + HN + "\t" + CHdr + "\t-\t" + CidOf(Held) + " 10.." + std::to_string(10 + Hdr.size()) + "\n"
                  "pieces\tside.bin\t12\t" + CSide + "\t-\t" + CHdr + " 0..8, " + CMid + " 0..4\n";
         StoreZip(D / "s.vgtz", { {"TREE.txt", T}, {"desc/TOY.json", kToyView}, {"desc/S.json", kSidedView}, {"add/d.zst", ZNew} });
     }
@@ -1379,17 +1394,41 @@ TEST(cidcache_an_open_made_again_beside_one_kept_lists_the_files_it_listed)
     fs::remove_all(D); fs::remove_all(Cache); fs::remove_all(Scratch);
 }
 
-//A line whose input goes round in a ring is passed over, and nothing is concluded from it: the header is first tried as
-//a range of a stretch of the disc (the disc is being made of the header: a ring), then read from its plain file; the
-//stretch and the disc, which could not be made while the header was being made, are made once it is. Teeth: remember
-//the disc as made by nothing when a ring stood in its way; remember the stretch so when the ring was further down.
+//A line that leads back to a file being made is passed over, and what failed for that ring's sake is made once the
+//ring is gone. The header is first tried as a range of the disc (the disc is made of the header: a ring), then as a
+//range of a stretch, which is a range of an extent, which is a range of the disc (the same ring, further down), then
+//as pieces of a plain file. The disc, the extent and the stretch could not be made while the header was being made;
+//the side input, made of the header and the stretch, asks for the stretch once the header is made, and it is made.
+//Read as the builder reads a folder (no line checked). Teeth: take a line whose input is being made as if that input
+//were made; remember the disc, the extent (which met the disc's failure again) or the stretch (whose input failed) as
+//made by nothing for good; keep such a failure after the header is made.
 TEST(cidcache_what_a_ring_stood_in_the_way_of_is_made_once_the_ring_is_gone)
 {
     const fs::path D = Fresh("ringway"), Cache = Fresh("ringwaycache");
-    const DiscAndCabinet K(D, "z-data1.hdr", DiscAndCabinet::Stretch);       // (the tree's lines come before the plain file)
-    CHECK(FolderMakes(D, Cache, K.CMember));
+    const DiscAndCabinet K(D, "g.bin", DiscAndCabinet::Stretch);
+    CHECK(FolderMakes(D, Cache, K.CMember, false));
     K.CopyCabinetAnew(D);
-    CHECK(FolderMakes(D, Cache, K.CMember));
+    CHECK(FolderMakes(D, Cache, K.CMember, false));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//What failed for two rings' sake is asked again as soon as the nearer one is gone. The side input is made of B and of
+//X. B is tried as a range of X; X as a range of the side input (being made: a ring) and as pieces of B (being made:
+//another). X fails for both; B is then made from a plain file, and X, asked for next, is made of it. Teeth: hold X's
+//failure for as long as the farther ring stands (the side input is being made until the end: X is never asked again).
+TEST(cidcache_what_failed_for_two_rings_is_asked_again_when_the_nearer_is_gone)
+{
+    const fs::path D = Fresh("tworings"), Cache = Fresh("tworingscache");
+    const std::string G = "0123456789", B = G.substr(0, 4), X = B + B.substr(0, 2), R = B + X.substr(0, 4), Cab = std::string(200, '\0') + "HELLOWORLD";
+    const std::string CG = CidOf(G), CB = CidOf(B), CX = CidOf(X), CR = CidOf(R);
+    Put(D / "g.bin", G); Put(D / "cab.content", Cab);
+    StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CR + "\tS\n"
+        "pieces\tr.bin\t8\t" + CR + "\t-\t" + CB + " 0..4, " + CX + " 0..4\n"
+        "range\tb.bin\t4\t" + CB + "\t" + CX + "\t0..4\n"
+        "range\tb.bin\t4\t" + CB + "\t" + CG + "\t0..4\n"
+        "range\tx.bin\t6\t" + CX + "\t" + CR + "\t0..6\n"
+        "pieces\tx.bin\t6\t" + CX + "\t-\t" + CB + " 0..4, " + CB + " 0..2\n"}, {"desc/S.json", kSidedView} });
+    CHECK(FolderMakes(D, Cache, CidOf("0HE"), false));
     fs::remove_all(D); fs::remove_all(Cache);
 }
 
@@ -1411,12 +1450,17 @@ TEST(cidcache_a_file_given_its_line_for_one_open_keeps_it_for_the_next)
 }
 
 //What an open reads is put together from lines that name one input many times (a disc's line names one file in dozens
-//of pieces) and from lines whose inputs nothing makes: each CID is gone through once, however many lines lead to it.
-//Teeth: go through a made CID again each time a line names it; go through a CID nothing makes again each time (either
-//doubles the work at every level, and forty levels never come back).
+//of pieces), from lines whose inputs nothing makes, and from lines that lead back to what is being made: each CID is
+//gone through once, however many lines lead to it. Four chains of forty levels: made (each level names the one below
+//twice); made by nothing (two lines a level, the last level none); a ring to the top (two lines a level, the last
+//level a range of the first); rings of one (as the second, and every level also "a range of itself"). The builder's
+//own walk (StoredSource) is the same one. Teeth, each of which doubles the work at every level so that forty never
+//come back: go through a made CID again each time a line names it; go through a CID nothing makes again each time;
+//forget a CID that failed for a ring's sake while the ring still stands; take a CID's own being made for a ring that
+//may yet go (it is then never known to be made by nothing).
 TEST(cidcache_what_an_open_reads_is_gone_through_once_however_many_lines_lead_to_it)
 {
-    const fs::path D = Fresh("deepopen"), Cache = Fresh("deepopencache");
+    const fs::path D = Fresh("deepopen"), Cache = Fresh("deepopencache"), Scratch = Fresh("deepopenscratch");
     const int Levels = 40;
     std::string B(64, '\0');
     for (size_t I = 0; I < B.size(); ++I) B[I] = static_cast<char>('0' + I);
@@ -1432,20 +1476,53 @@ TEST(cidcache_what_an_open_reads_is_gone_through_once_however_many_lines_lead_to
         Below = C;
     }
     const std::string CTop = Below;
-    //made by nothing: each level two lines over the one below it, the last by none
-    const auto Lost = [](int I) { return CidOf("made by nothing " + std::to_string(I)); };
-    for (int I = 0; I < Levels; ++I)
-        T += "range\tn" + std::to_string(I) + "\t4\t" + Lost(I) + "\t" + Lost(I + 1) + "\t0..4\n"
-             "pieces\tn" + std::to_string(I) + "\t4\t" + Lost(I) + "\t-\t" + Lost(I + 1) + " 0..4\n";
-    const std::string Cab = std::string(200, '\0') + "HELLOWORLD", Cab2 = std::string(200, '\0') + "WORLDHELLO";
-    Put(D / "cab.content", Cab); Put(D / "cab2.content", Cab2);
-    StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CTop + "\tS\nopen\t" + CidOf(Cab2) + "," + Lost(0) + "\tS\n" + T},
-                             {"desc/S.json", kSidedView} });
-    const auto F = CidCache::Folder(D, Cache);
-    const auto Has = [&](const std::string &C) { return std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == C; }); };
-    CHECK(Has(CidOf(Top.substr(0, 1) + "HE")));
-    CHECK(!Has(CidOf("WWO")) && !Has(CidOf(std::string(1, '\0') + "WO")));   // (its side input is made by nothing: it lists none)
-    fs::remove_all(D); fs::remove_all(Cache);
+    //the three that nothing makes: two lines a level over the level below; what the last level reads differs
+    const auto Level = [](const char *Chain, int I) { return CidOf(std::string(Chain) + " level " + std::to_string(I)); };
+    const auto Chain = [&](const char *Name, const std::string &Last, bool Itself) {
+        for (int I = 0; I < Levels; ++I)
+            T += (Itself ? "range\t" + std::string(Name) + std::to_string(I) + "\t4\t" + Level(Name, I) + "\t" + Level(Name, I) + "\t0..4\n" : std::string())
+                 + "range\t" + std::string(Name) + std::to_string(I) + "\t4\t" + Level(Name, I) + "\t" + Level(Name, I + 1) + "\t0..4\n"
+                 "pieces\t" + std::string(Name) + std::to_string(I) + "\t4\t" + Level(Name, I) + "\t-\t" + Level(Name, I + 1) + " 0..4\n";
+        if (!Last.empty()) T += "range\t" + std::string(Name) + "last\t4\t" + Level(Name, Levels) + "\t" + Last + "\t0..4\n";
+    };
+    Chain("lost", std::string(), false);
+    Chain("top", Level("top", 0), false);
+    Chain("self", std::string(), true);
+    std::string Opens;
+    std::vector<std::string> Cabs;
+    for (const std::string &Side : { CTop, Level("lost", 0), Level("top", 0), Level("self", 0) })
+    {
+        Cabs.push_back(std::string(200, '\0') + "HE" + std::to_string(Cabs.size()) + "padding");
+        Put(D / ("cab" + std::to_string(Cabs.size()) + ".content"), Cabs.back());
+        Opens += "open\t" + CidOf(Cabs.back()) + "," + Side + "\tS\n";
+    }
+    StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\n" + Opens + T}, {"desc/S.json", kSidedView} });
+    const auto F = CidCache::Folder(D, Cache, nullptr, false);
+    //(a cabinet's file is a view's: the first one's is made, the others' side inputs are made by nothing and they list none)
+    size_t Views = 0;
+    for (const auto &X : F) Views += X.Recipe.value("kind", std::string()) == "view";
+    CHECK_EQ(Views, size_t(1));
+    CHECK(std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == CidOf(Top.substr(0, 1) + "HE"); }));
+    //the builder asked for the top of each chain: the made one is its bytes, the others are said to be made by nothing
+    nlohmann::ordered_json N;
+    N["LABEL"] = "Chains";
+    N["FILES"]["made"] = nlohmann::ordered_json::array({ 64, CTop });
+    for (const char *C : { "lost", "top", "self" }) N["FILES"][C] = nlohmann::ordered_json::array({ 4, Level(C, 0) });
+    std::string Err;
+    auto Src = Build::StoredSource::Open(N, { D.string() }, Cache.string(), (Scratch / "s").string(), "Chains", &Err);
+    CHECK(Src != nullptr);
+    std::vector<Build::SourceEntry> L;
+    if (Src && Src->List(&L, nullptr))
+        for (const Build::SourceEntry &E : L)
+        {
+            std::string BE;
+            const auto Fl = Src->Bytes(E, &BE);
+            if (E.Path == "made") CHECK(Fl && std::string(reinterpret_cast<const char *>(Fl->P), Fl->N) == Top);
+            else CHECK(!Fl && BE.find("nothing in its package makes it") != std::string::npos);
+        }
+    CHECK_EQ(L.size(), size_t(4));
+    Src.reset();
+    fs::remove_all(D); fs::remove_all(Cache); fs::remove_all(Scratch);
 }
 
 //An open that failed is no answer to keep. A package read while a file of it was not there yet (a staging cut short):
@@ -1460,6 +1537,10 @@ TEST(cidcache_an_open_that_failed_is_tried_again)
     StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nopen\t" + CidOf(Disc) + "\tTOY\n"
         "range\tdisc.img\t" + std::to_string(Disc.size()) + "\t" + CidOf(Disc) + "\t" + CidOf(Big) + "\t10.." + std::to_string(10 + Disc.size()) + "\n"}, {"desc/TOY.json", kToyView} });
     CHECK(!FolderMakes(D, Cache, CA));                                       // (what the disc is a range of is not there)
+    { const json J = json::parse(std::ifstream(IndexOf(Cache)));
+      size_t Said = 0;
+      for (const auto &[N, Rec] : J["files"].items()) Said += Rec.value("error", std::string()) == "nothing in the folder makes it" && !Rec.contains("judged");
+      CHECK_EQ(Said, size_t(1)); }
     Put(D / "big.bin", Big);
     CHECK(FolderMakes(D, Cache, CA));
     fs::remove_all(D); fs::remove_all(Cache);
@@ -1485,20 +1566,329 @@ TEST(cidcache_a_file_that_did_not_read_is_read_again)
     fs::remove_all(D); fs::remove_all(Cache);
 }
 
-//A line found not to make its CID is not what an open reads: the side input's first line makes other bytes, which the
-//first read finds out (the open fails, and the folder's lines are checked after it); the open is tried again at the
-//next read, and takes the line that does make it. Teeth: put a line found wrong among what an open reads.
-TEST(cidcache_an_open_does_not_read_a_line_found_wrong)
+//A line that makes other bytes is set aside as soon as an open finds it out, and the open goes on with the lines
+//left, in the read that found it: a launch and the builder check no line as they read a folder, so an open whose
+//input's first line was wrong failed at every one of their reads, its files made by nothing. Here the side input is a
+//range of M; M's first line makes other bytes, its second is a range of N; N's first line makes other bytes, its
+//second the right ones. The first read lists the cabinet's file, and what it found is kept where later reads look:
+//the builder's lookup gives M and N their one good line each. Inline, and in the table. Teeth: blame a file whose
+//input is the one that is wrong; keep what was put together through the wrong line; forget the verdict after the read.
+TEST(cidcache_an_open_sets_a_wrong_line_aside_and_reads_on)
 {
-    const fs::path D = Fresh("wrongline"), Cache = Fresh("wronglinecache");
-    const std::string Base = "notthese" + std::string("SIDEBYTE"), Cab = std::string(200, '\0') + "HELLOWORLD", CSide = CidOf("SIDEBYTE"), CM = CidOf("SHE");
+    Knobs K;
+    for (const size_t Inline : { CidCache::InlineRecipes, size_t(0) })
+    {
+        CidCache::InlineRecipes = Inline;
+        const fs::path D = Fresh("wrongline"), Cache = Fresh("wronglinecache");
+        const std::string Wrong = "notthese-M-N", Right = "SIDEBYTE-M-N", Base = Wrong + Right, Cab = std::string(200, '\0') + "HELLOWORLD";
+        const std::string CBase = CidOf(Base), CN = CidOf(Right), CM = CidOf(Right.substr(0, 10)), CSide = CidOf(Right.substr(0, 8)), CFile = CidOf("SHE");
+        Put(D / "base.bin", Base); Put(D / "cab.content", Cab);
+        StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CSide + "\tS\n"
+            "range\tside.bin\t8\t" + CSide + "\t" + CM + "\t0..8\n"
+            "range\tm.bin\t10\t" + CM + "\t" + CBase + "\t0..10\n"
+            "range\tm.bin\t10\t" + CM + "\t" + CN + "\t0..10\n"
+            "range\tn.bin\t12\t" + CN + "\t" + CBase + "\t0..12\n"
+            "range\tn.bin\t12\t" + CN + "\t" + CBase + "\t12..24\n"}, {"desc/S.json", kSidedView} });
+        CHECK(FolderMakes(D, Cache, CFile, false));
+        { const auto L = CidCache::Lookup::Open({ D }, Cache);
+          const auto Ms = L->Of(CM), Ns = L->Of(CN);
+          CHECK(Ms.size() == 1 && Ms[0].value("src", std::string()) == CN);
+          CHECK(Ns.size() == 1 && Ns[0].value("a", 0) == 12); }
+        CHECK(FolderMakes(D, Cache, CFile, false));
+        fs::remove_all(D); fs::remove_all(Cache);
+    }
+}
+
+//Nothing is concluded from a read that failed: while an open looks for the line that makes other bytes, the plain
+//file under it fails to read (the hook stands in for the disk). No line is set aside for it, the open is no answer
+//to keep, and the next read finds the wrong line and lists the cabinet's file. Teeth: take bytes that did not read
+//for other bytes (the plain file's own line is then set aside for good, and nothing makes the side input any more).
+TEST(cidcache_no_line_is_found_wrong_by_a_read_that_failed)
+{
+    const fs::path D = Fresh("wrongread"), Cache = Fresh("wrongreadcache");
+    const std::string Base = "notthese" + std::string("SIDEBYTE"), Cab = std::string(200, '\0') + "HELLOWORLD", CBase = CidOf(Base), CSide = CidOf("SIDEBYTE");
     Put(D / "base.bin", Base); Put(D / "cab.content", Cab);
     StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CSide + "\tS\n"
-        "range\tside.bin\t8\t" + CSide + "\t" + CidOf(Base) + "\t0..8\n"
-        "range\tside.bin\t8\t" + CSide + "\t" + CidOf(Base) + "\t8..16\n"}, {"desc/S.json", kSidedView} });
-    CHECK(!FolderMakes(D, Cache, CM));
-    CHECK(FolderMakes(D, Cache, CM));
+        "range\tside.bin\t8\t" + CSide + "\t" + CBase + "\t0..8\n"
+        "range\tside.bin\t8\t" + CSide + "\t" + CBase + "\t8..16\n"}, {"desc/S.json", kSidedView} });
+    { Reads R;
+      R.Fail = [&](const std::string &N, uint64_t, size_t) { return N == CBase; };   // (asked for by its CID only in that search)
+      CHECK(!FolderMakes(D, Cache, CidOf("SHE"), false));
+      CHECK(R.Count(CBase) > 0); }
+    { const json J = json::parse(std::ifstream(IndexOf(Cache)));           // (as the read left it: no line marked wrong)
+      size_t Lines = 0, Wrong = 0;
+      for (const auto &[N, Rec] : J["files"].items()) if (Rec.contains("produced")) for (const auto &X : Rec["produced"]) { ++Lines; Wrong += X[2] == -1; }
+      CHECK(Lines >= 3 && Wrong == 0); }
+    CHECK(FolderMakes(D, Cache, CidOf("SHE"), false));
     fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//One zstd frame of Target over Base as prefix, as a tree's zpatch line holds it (no checksum: other bytes for the base
+//decode to other bytes of the same size, as the frames of gen 9 did).
+static std::string PatchOver(const std::string &Base, const std::string &Target)
+{
+    ZSTD_CCtx *C = ZSTD_createCCtx();
+    ZSTD_CCtx_setParameter(C, ZSTD_c_compressionLevel, 19);
+    ZSTD_CCtx_refPrefix(C, Base.data(), Base.size());
+    std::string P(ZSTD_compressBound(Target.size()), '\0');
+    P.resize(ZSTD_compress2(C, P.data(), P.size(), Target.data(), Target.size()));
+    ZSTD_freeCCtx(C);
+    return P;
+}
+
+//What was decoded over a wrong line's bytes goes with the line. The side input Z is a patch over X; X's first line
+//makes other bytes, so Z decodes to other bytes too. The search sets X's first line aside; Z, made again over X's
+//second line, must be decoded again: the store keeps a decoded patch by the CIDs it was made of, not by the bytes
+//they had, so the first decoding came back, the search found X right and Z wrong, and Z's one good line was set aside
+//for good, the file made by nothing at every read after. Inline, and in the table. Teeth: take back the lines given
+//and keep what the store decoded.
+TEST(cidcache_what_was_decoded_over_a_wrong_line_is_forgotten_with_it)
+{
+    Knobs K;
+    for (const size_t Inline : { CidCache::InlineRecipes, size_t(0) })
+    {
+        CidCache::InlineRecipes = Inline;
+        const fs::path D = Fresh("wrongdecoded"), Cache = Fresh("wrongdecodedcache");
+        std::string Wrong, X;
+        for (int I = 0; I < 200; ++I) { Wrong += "not the base, line " + std::to_string(1000 + I) + "\n"; X += "the patch's base line " + std::to_string(1000 + I) + "\n"; }
+        Wrong.resize(X.size(), '.');
+        std::string Z = X; Z.replace(700, 4, "ZZZZ"); Z += "and one line more\n";
+        const std::string Base = Wrong + X, Cab = std::string(200, '\0') + "HELLOWORLD";
+        const std::string CBase = CidOf(Base), CX = CidOf(X), CZ = CidOf(Z), CFile = CidOf(Z.substr(0, 1) + "HE"), N = std::to_string(X.size());
+        Put(D / "base.bin", Base); Put(D / "cab.content", Cab);
+        StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CZ + "\tS\n"
+            "range\tx.bin\t" + N + "\t" + CX + "\t" + CBase + "\t0.." + N + "\n"
+            "range\tx.bin\t" + N + "\t" + CX + "\t" + CBase + "\t" + N + ".." + std::to_string(2 * X.size()) + "\n"
+            "zpatch\tz.bin\t" + std::to_string(Z.size()) + "\t" + CZ + "\t" + CX + "\tpatch/z.zst\n"}, {"desc/S.json", kSidedView}, {"patch/z.zst", PatchOver(X, Z)} });
+        CHECK(FolderMakes(D, Cache, CFile, false));
+        { const auto L = CidCache::Lookup::Open({ D }, Cache);
+          const auto Xs = L->Of(CX), Zs = L->Of(CZ);
+          CHECK(Xs.size() == 1 && Xs[0].value("a", uint64_t(0)) == X.size());
+          CHECK(Zs.size() == 1 && Zs[0].value("kind", std::string()) == "zpatch"); }
+        CHECK(FolderMakes(D, Cache, CFile, false));
+        fs::remove_all(D); fs::remove_all(Cache);
+    }
+}
+
+//A line that makes nothing, what it is made of being right, is passed over for the read and the next line tried: the
+//side input's first line is a patch whose frame says another size, its second the right one. A launch and the
+//builder, which check no line as they read, failed the open at every read. No verdict is kept of it (what made
+//nothing may be the moment's: a file gone, no room to decode in). Teeth: stop at the first line that makes nothing;
+//keep the line as wrong.
+TEST(cidcache_a_line_that_makes_nothing_is_passed_over_for_the_read)
+{
+    const fs::path D = Fresh("makesnothing"), Cache = Fresh("makesnothingcache");
+    std::string Base;
+    for (int I = 0; I < 200; ++I) Base += "the patch's base line " + std::to_string(1000 + I) + "\n";
+    std::string Z = Base; Z.replace(700, 4, "ZZZZ");
+    const std::string Cab = std::string(200, '\0') + "HELLOWORLD", CBase = CidOf(Base), CZ = CidOf(Z), CFile = CidOf(Z.substr(0, 1) + "HE");
+    Put(D / "base.bin", Base); Put(D / "cab.content", Cab);
+    StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CZ + "\tS\n"
+        "zpatch\tz.bin\t" + std::to_string(Z.size()) + "\t" + CZ + "\t" + CBase + "\tpatch/other.zst\n"
+        "zpatch\tz.bin\t" + std::to_string(Z.size()) + "\t" + CZ + "\t" + CBase + "\tpatch/z.zst\n"},
+        {"desc/S.json", kSidedView}, {"patch/other.zst", PatchOver(Base, Z + "longer than the line says")}, {"patch/z.zst", PatchOver(Base, Z)} });
+    CHECK(FolderMakes(D, Cache, CFile, false));
+    { const json J = json::parse(std::ifstream(IndexOf(Cache)));
+      size_t Lines = 0, Wrong = 0;
+      for (const auto &[N, Rec] : J["files"].items()) if (Rec.contains("produced")) for (const auto &X : Rec["produced"]) { ++Lines; Wrong += X[2] == -1; }
+      CHECK(Lines >= 2 && Wrong == 0); }
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//An open whose input no line makes says why the line it had made nothing, the store's own words, not only that
+//nothing makes it: the one line of the side input is a patch whose frame says another size. Teeth: drop the reason of
+//the line passed over.
+TEST(cidcache_an_open_says_why_its_input_was_not_made)
+{
+    const fs::path D = Fresh("whynot"), Cache = Fresh("whynotcache");
+    std::string Base;
+    for (int I = 0; I < 200; ++I) Base += "the patch's base line " + std::to_string(1000 + I) + "\n";
+    std::string Z = Base; Z.replace(700, 4, "ZZZZ");
+    const std::string Cab = std::string(200, '\0') + "HELLOWORLD", CZ = CidOf(Z);
+    Put(D / "base.bin", Base); Put(D / "cab.content", Cab);
+    StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CZ + "\tS\n"
+        "zpatch\tz.bin\t" + std::to_string(Z.size()) + "\t" + CZ + "\t" + CidOf(Base) + "\tpatch/other.zst\n"},
+        {"desc/S.json", kSidedView}, {"patch/other.zst", PatchOver(Base, Z + "longer than the line says")} });
+    CHECK(!FolderMakes(D, Cache, CidOf(Z.substr(0, 1) + "HE"), false));
+    const json J = json::parse(std::ifstream(IndexOf(Cache)));
+    std::string Why;
+    for (const auto &[N, Rec] : J["files"].items()) if (N.find("open ") != std::string::npos && Rec.contains("error")) Why = Rec["error"].get<std::string>();
+    CHECK(Why.find("its side input " + CZ) == 0);
+    CHECK(Why.find("nothing in the folder makes it") == std::string::npos);
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//The build that judges is named by its link, not only by the version cmake worked out when it last ran: a plugin
+//fixed and built again is another judge, and what the build before it refused is asked again. Teeth: name the judge by
+//the version alone.
+TEST(cidcache_the_build_that_judges_is_named_by_its_link)
+{
+#if defined(__linux__)
+    const std::string J = CidCache::Judge();
+    const size_t Plus = J.rfind('+');
+    CHECK(Plus != std::string::npos && J.size() - Plus - 1 == 16);
+    CHECK(Plus != std::string::npos && J.find_first_not_of("0123456789abcdef", Plus + 1) == std::string::npos);
+    const fs::path D = Fresh("judgename"), Cache = Fresh("judgenamecache");
+    Put(D / "a.bin", "some bytes");
+    CidCache::Folder(D, Cache);
+    CHECK(json::parse(std::ifstream(IndexOf(Cache))).value("judge", std::string()) == J);
+    fs::remove_all(D); fs::remove_all(Cache);
+#endif
+}
+
+//The line to try first is the cheap one: a plain file before a tree's line, whatever their records are called (as a
+//walk and the builder's lookup order them). The header's tree line, in a record named before the plain file, makes
+//other bytes; the side input made of the header is read from the plain file, and that line is never tried: nothing is
+//found out about it. Teeth: try a CID's lines in the order of their records' names.
+TEST(cidcache_what_an_open_reads_is_tried_plain_file_first)
+{
+    const fs::path D = Fresh("plainfirst"), Cache = Fresh("plainfirstcache");
+    const std::string Hdr = "HEADER-0", Base = "notthese", Cab = std::string(200, '\0') + "HELLOWORLD", CHdr = CidOf(Hdr), CSide = CidOf("HEAD");
+    Put(D / "hdr.bin", Hdr); Put(D / "base.bin", Base); Put(D / "cab.content", Cab);
+    StoreZip(D / "a.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CSide + "\tS\n"
+        "range\thdr.bin\t8\t" + CHdr + "\t" + CidOf(Base) + "\t0..8\n"
+        "range\tside.bin\t4\t" + CSide + "\t" + CHdr + "\t0..4\n"}, {"desc/S.json", kSidedView} });
+    const auto F = CidCache::Folder(D, Cache, nullptr, false);
+    CHECK(std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == CidOf("HHE"); }));
+    CHECK(std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == CHdr && X.Recipe.value("kind", std::string()) == "range"; }));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A table line that is no recipe (a cache damaged on disk) is passed over as an open gathers a file's lines: the open
+//fails for want of a line, nothing worse. Teeth: order the lines by kind without asking whether each is a recipe (an
+//exception out of every read of the folder).
+TEST(cidcache_a_line_that_is_no_recipe_is_passed_over)
+{
+    Knobs K;
+    CidCache::InlineRecipes = 0;
+    const fs::path D = Fresh("norecipe"), Cache = Fresh("norecipecache");
+    const std::string Base = "SIDEBYTE", Cab = std::string(200, '\0') + "HELLOWORLD", CSide = CidOf("SIDE");
+    Put(D / "base.bin", Base); Put(D / "cab.content", Cab);
+    StoreZip(D / "s.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tS\tvmdesc\t1\tdesc/S.json\nopen\t" + CidOf(Cab) + "," + CSide + "\tS\n"
+        "range\tside.bin\t4\t" + CSide + "\t" + CidOf(Base) + "\t0..4\n"}, {"desc/S.json", kSidedView} });
+    CHECK(FolderMakes(D, Cache, CidOf("SHE"), false));
+    const auto Ts = Tables(Cache);
+    CHECK_EQ(Ts.size(), size_t(1));
+    if (Ts.size() != 1) return;
+    std::string Tb;
+    { std::ifstream In(Ts[0], std::ios::binary); Tb.assign(std::istreambuf_iterator<char>(In), {}); }
+    const size_t At = Tb.find(CSide + "\t"), Brace = At == std::string::npos ? At : Tb.find('{', At);
+    CHECK(Brace != std::string::npos);
+    if (Brace == std::string::npos) return;
+    Tb[Brace] = '[';                                                         // (the same length: the table is still the index's)
+    { std::ofstream Out(Ts[0], std::ios::binary | std::ios::in | std::ios::out); Out.seekp(static_cast<std::streamoff>(Brace)); Out.put('['); }
+    Put(D / "cab.content", Cab);                                             // (written again: its open is made again)
+    CHECK(!FolderMakes(D, Cache, CidOf("SHE"), false));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//What a file that DID read was found to be is kept, as this build's judgement of those bytes: a tree whose table this
+//build does not parse, an open the description says no to. Asking again would hash the whole tree, make and hash what
+//the open reads and run the view, at every launch, every validate and every node of a build, for the same answer. The
+//second read of the folder reads no byte of its storage and writes no index; a judgement another build left is asked
+//again; a healthy file beside them is never read twice. Teeth: read a file again whatever its record says; keep no
+//mark of who judged; keep another build's judgement.
+TEST(cidcache_a_judgement_of_bytes_that_read_is_kept_for_the_build_that_made_it)
+{
+    const fs::path D = Fresh("judged"), Cache = Fresh("judgedcache");
+    const std::string Not(300, 'n');
+    Put(D / "disc.bin", "a healthy file"); Put(D / "not.img", Not);
+    StoreZip(D / "bad.vgtz", { {"TREE.txt", "VGTREE 2\nfrob\tx.bin\t1\t" + CidOf("x") + "\t-\n"} });
+    StoreZip(D / "v.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nopen\t" + CidOf(Not) + "\tTOY\n"}, {"desc/TOY.json", kToyView} });
+    const auto Inode = [&]() { struct stat St {}; return ::stat(IndexOf(Cache).c_str(), &St) == 0 ? St.st_ino : 0; };
+    { Reads R;
+      CidCache::Folder(D, Cache, nullptr, false);
+      CHECK(R.Count("disc.bin") > 0 && R.Count("bad.vgtz") > 0 && R.Count("not.img") > 0); }
+    const auto First = Inode();
+    { Reads R;
+      CidCache::Folder(D, Cache, nullptr, false);
+      CHECK(R.Of.empty());
+      CHECK_EQ(Inode(), First); }
+    const fs::path CF = IndexOf(Cache);
+    json J = json::parse(std::ifstream(CF));
+    size_t Judged = 0;
+    for (auto &[N, Rec] : J["files"].items()) if (Rec.contains("judged")) { Rec["judged"] = "another build"; ++Judged; }
+    CHECK_EQ(Judged, size_t(2));
+    Put(CF, J.dump());
+    { Reads R;
+      CidCache::Folder(D, Cache, nullptr, false);
+      CHECK(R.Count("bad.vgtz") > 0 && R.Count("not.img") > 0 && R.Count("disc.bin") == 0); }
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A stored member of a zip whose bytes fail to read once (the hook stands in for the disk) is not left out for good:
+//the zip's record is no answer to keep, and the next read makes the member. Teeth: keep the record by its stamp.
+TEST(cidcache_a_zip_member_that_did_not_read_is_read_again)
+{
+    const fs::path D = Fresh("zipread"), Cache = Fresh("zipreadcache");
+    const std::string One = "the first member", Two = "the second member's bytes";
+    StoreZip(D / "data.zip", { {"one.txt", One}, {"two.txt", Two} });
+    std::string Zip;
+    { std::ifstream In(D / "data.zip", std::ios::binary); Zip.assign(std::istreambuf_iterator<char>(In), {}); }
+    const size_t At = Zip.find(Two);
+    CHECK(At != std::string::npos);
+    { Reads R;
+      R.Fail = [&](const std::string &N, uint64_t Off, size_t) { return N == "data.zip" && Off == At; };
+      const auto F = CidCache::Folder(D, Cache);
+      CHECK(std::any_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == CidOf(One); }));
+      CHECK(std::none_of(F.begin(), F.end(), [&](const CidCache::Produced &X) { return X.Cid == CidOf(Two); })); }
+    CHECK_EQ(json::parse(std::ifstream(IndexOf(Cache)))["files"]["data.zip"].value("error", std::string()), std::string("its bytes did not all read"));
+    CHECK(FolderMakes(D, Cache, CidOf(Two)));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A file an open lists whose bytes fail to read once is not left out for good either, though the open is named by the
+//CID of what it opens and nothing about that changes. The disc is a range of a plain file; as the disc's first file is
+//hashed, the plain file is cut short (a real short read: no bytes where the file has them), then put back. The next
+//read makes the open again and lists the file. Teeth: keep an open whose bytes did not all read; count only an error
+//as a read that failed.
+TEST(cidcache_an_opens_file_that_did_not_read_is_read_again)
+{
+    const fs::path D = Fresh("openread"), Cache = Fresh("openreadcache");
+    const auto Img = toyContent({ {"d", 1, 0, 0}, {"d/a.txt", 0, 200, 5}, {"b.bin", 3, 205, 6} }, "HELLOWORLD0123456789", 200);
+    const std::string Disc(Img.begin(), Img.end()), Big = "0123456789" + Disc + "tail", CDisc = CidOf(Disc), CA = CidOf("HELLO");
+    Put(D / "big.bin", Big);
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nopen\t" + CDisc + "\tTOY\n"
+        "range\tdisc.img\t" + std::to_string(Disc.size()) + "\t" + CDisc + "\t" + CidOf(Big) + "\t10.." + std::to_string(10 + Disc.size()) + "\n"}, {"desc/TOY.json", kToyView} });
+    { Reads R;
+      R.Fail = [&](const std::string &N, uint64_t Off, size_t) { if (N == CDisc && Off == 200) fs::resize_file(D / "big.bin", 0); return false; };
+      CHECK(!FolderMakes(D, Cache, CA, false)); }
+    Put(D / "big.bin", Big);
+    CHECK(FolderMakes(D, Cache, CA, false));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//A view that says no because its reads failed has judged nothing: the open is tried again. The disc is a plain file;
+//once the folder's files are hashed, every read of it fails, so the view's first look at it does. The next read lists
+//its files. Teeth: keep the description's no as a judgement whether or not the bytes read.
+TEST(cidcache_a_no_given_to_bytes_that_did_not_read_is_no_judgement)
+{
+    Knobs K;
+    const fs::path D = Fresh("nojudge"), Cache = Fresh("nojudgecache");
+    const auto Img = toyContent({ {"d", 1, 0, 0}, {"d/a.txt", 0, 200, 5}, {"b.bin", 3, 205, 6} }, "HELLOWORLD0123456789", 200);
+    const std::string Disc(Img.begin(), Img.end());
+    Put(D / "disc.img", Disc);
+    StoreZip(D / "disc.vgtz", { {"TREE.txt", "VGTREE 2\nenc\tTOY\tvmdesc\t1\tdesc/TOY.json\nopen\t" + CidOf(Disc) + "\tTOY\n"}, {"desc/TOY.json", kToyView} });
+    { Reads R;
+      size_t Files = 0;
+      CidCache::OnInlineHeld = [&](size_t) { ++Files; };
+      R.Fail = [&](const std::string &N, uint64_t, size_t) { return Files == 2 && N == "disc.img"; };
+      CHECK(!FolderMakes(D, Cache, CidOf("HELLO"), false));
+      CHECK_EQ(Files, size_t(2)); }
+    CidCache::OnInlineHeld = nullptr;
+    CHECK(FolderMakes(D, Cache, CidOf("HELLO"), false));
+    fs::remove_all(D); fs::remove_all(Cache);
+}
+
+//What counts as a read that failed: an error, or no bytes where the file has them. Bytes asked past a file's end, and
+//a read of no bytes, are none. Teeth: each of the four.
+TEST(cidcache_a_read_failed_when_it_gave_an_error_or_nothing_where_the_file_has_bytes)
+{
+    CHECK(CidCache::ReadFailed(-5, 4, 0, 10));
+    CHECK(CidCache::ReadFailed(0, 4, 6, 10));
+    CHECK(!CidCache::ReadFailed(0, 4, 10, 10));
+    CHECK(!CidCache::ReadFailed(0, 0, 6, 10));
+    CHECK(!CidCache::ReadFailed(4, 4, 6, 10));
 }
 
 #ifndef _WIN32
@@ -1562,4 +1952,22 @@ TEST(cidcache_a_table_cut_short_is_not_the_indexs_table)
     if (Ts.size() == 1) fs::resize_file(Ts[0], 0);
     CHECK(FolderMakes(D, Cache, CP));
     fs::remove_all(D); fs::remove_all(Cache);
+    //the index an older build's cache is turned into says it as well (its one record claims a CID the file does not
+    //have, kept without hashing: once the table is cut short the file is read, and makes its own)
+    const fs::path D2 = Fresh("cutlegacy"), C2 = Fresh("cutlegacycache");
+    Put(D2 / "real.bin", "real bytes");
+    struct stat St {};
+    CHECK(::stat((D2 / "real.bin").c_str(), &St) == 0);
+    nlohmann::json Old = { {"version", 4}, {"judge", "an older build"}, {"package", D2.string()} };
+    Old["files"]["real.bin"] = { {"stamp", nlohmann::json::array({ static_cast<uint64_t>(St.st_size), int64_t(St.st_mtim.tv_sec) * 1000000000 + St.st_mtim.tv_nsec,
+                                                                    static_cast<uint64_t>(St.st_ino), int64_t(St.st_ctim.tv_sec) * 1000000000 + St.st_ctim.tv_nsec })},
+        {"produced", nlohmann::json::array({ nlohmann::json::array({ "bafkreinotthehashofthisfile", { {"kind", "plain"}, {"size", 10}, {"file", "real.bin"} }, 1 }) })} };
+    Put(C2 / (FolderHash(D2) + ".json"), Old.dump());
+    CHECK(FolderMakes(D2, C2, "bafkreinotthehashofthisfile", false));
+    fs::remove(C2 / (FolderHash(D2) + ".json"));
+    const auto T2 = Tables(C2);
+    CHECK_EQ(T2.size(), size_t(1));
+    if (T2.size() == 1) fs::resize_file(T2[0], 0);
+    CHECK(FolderMakes(D2, C2, CidOf("real bytes"), false));
+    fs::remove_all(D2); fs::remove_all(C2);
 }

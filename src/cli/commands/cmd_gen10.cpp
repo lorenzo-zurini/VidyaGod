@@ -231,11 +231,12 @@ VG_COMMANDS
         "cids folder", "what a package folder's storage produces, by CID (made where its cache is missing or stale)",
         "Every storage file of the folder (all but its node files): its own CID, a STORE zip's stored members, a VGTREE 2 "
         "tree's lines, and the files an `open` line's description lists in a plain file. Kept in <data root>/CACHE/cids, one "
-        "file per folder, made again only for files whose size or time changed. --list: every CID with its recipe.",
+        "file per folder, made again only for files whose size or time changed. --list: every CID with its recipe. judge: the "
+        "build whose verdicts the cache keeps (a line found wrong, an open refused); another build asks again.",
         { AsPath(Pos("package", "a package folder")), Flag("list", "every CID and how it is made"),
           AsPath(Opt("file", "the CID of one file (the library's content recipe), nothing else")) },
         { "cids folder ~/.VidyaGod/LIBRARY/VidyaGod/[749]\\ Age\\ of\\ Empires\\ II", "cids folder . --file game.bin" },
-        { "CidCache::Folder", "Cid::OfFile" }, Needs::Config, false,
+        { "CidCache::Folder", "CidCache::ReadFailed", "CidCache::StockRecipes", "CidCache::Judge", "Cid::OfFile" }, Needs::Config, false,
         [](Command::Context &, const json &A) {
             if (A.contains("file")) { uint64_t N = 0; const std::string C = Cid::OfFile(Command::Str(A, "file"), &N); if (C.empty()) throw std::runtime_error("cannot read " + Command::Str(A, "file")); return json{{"cid", C}, {"size", N}}; }
             const double T0 = Now();
@@ -248,7 +249,7 @@ VG_COMMANDS
                 ++Kinds[X.Recipe.value("kind", std::string())];
                 if (Command::Bool(A, "list", false)) List.push_back({ {"cid", X.Cid}, {"recipe", X.Recipe} });
             }
-            json Out = { {"produced", F.size()}, {"kinds", Kinds}, {"seconds", Now() - T0} };
+            json Out = { {"produced", F.size()}, {"kinds", Kinds}, {"seconds", Now() - T0}, {"judge", CidCache::Judge()} };
             if (!Err.empty()) Out["error"] = Err;
             if (Command::Bool(A, "list", false)) Out["list"] = std::move(List);
             return Out;

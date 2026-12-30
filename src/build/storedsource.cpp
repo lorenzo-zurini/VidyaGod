@@ -10,7 +10,6 @@
 #include <filesystem>
 #include <functional>
 #include <set>
-#include <unordered_set>
 #include <vector>
 
 #include <fcntl.h>
@@ -94,73 +93,18 @@ std::vector<nlohmann::json> StoredSource::Candidates(const std::string &Cid)
 }
 
 // A CID's recipe in the store, with those of everything it is made of: for each, the first of its recipes whose inputs
-// are all made. Unchecked (the builder hashes every file it reads against the CID its node names, here or where it
-// stores it, and proves the delta it writes: a recipe that makes other bytes fails the commit, it is never stored).
-// Walked without recursion: a chain of patches may be thousands deep.
+// are all made (CidCache::StockRecipes, the walk the cache's own opens take: rings passed over, each CID gone through
+// once). Unchecked (the builder hashes every file it reads against the CID its node names, here or where it stores it,
+// and proves the delta it writes: a recipe that makes other bytes fails the commit, it is never stored).
 bool StoredSource::Ensure(const std::string &Root)
 {
     std::lock_guard<std::mutex> G(Mu);
-    if (const auto K = Known.find(Root); K != Known.end()) return K->second;
-    struct Frame { std::string C; std::vector<nlohmann::json> Cs; size_t Ci = 0; std::vector<std::string> Ds; size_t Di = 0; cidstore::Recipe Y; bool Have = false, Ring = false; };
-    std::vector<Frame> St;
-    std::unordered_set<std::string> Busy;
-    auto Push = [&](std::string C) { Frame F; F.Cs = Candidates(C); Busy.insert(C); F.C = std::move(C); St.push_back(std::move(F)); };
-    Push(Root);
-    bool Back = false, BackOk = false, BackRing = false;      // (a frame has just ended: with what)
-    while (!St.empty())
-    {
-        Frame *F = &St.back();
-        if (Back)
-        {
-            Back = false;
-            if (BackOk) ++F->Di;
-            else { F->Have = false; ++F->Ci; F->Ring = F->Ring || BackRing; }
-        }
-        if (!F->Have)
-        {   // its next recipe that reads
-            for (; F->Ci < F->Cs.size(); ++F->Ci)
-            {
-                std::string Why;
-                F->Y = cidstore::Recipe{};
-                { KeptHere Kept; if (!cidstore::ParseRecipe(F->Cs[F->Ci], F->Y, Why)) continue; }   // (a recipe: kept as long as the source)
-                F->Ds = CidCache::RecipeInputs(F->Cs[F->Ci]);
-                F->Di = 0; F->Have = true;
-                break;
-            }
-            if (!F->Have)
-            {   // nothing makes it (not remembered when a ring stood in the way: asked again from elsewhere, it may be made)
-                if (!F->Ring) Known[F->C] = false;
-                Busy.erase(F->C);
-                BackRing = F->Ring; BackOk = false; Back = true;
-                St.pop_back();
-                continue;
-            }
-        }
-        bool Down = false;
-        while (F->Di < F->Ds.size())
-        {
-            const std::string D = F->Ds[F->Di];
-            if (const auto K = Known.find(D); K != Known.end())
-            {
-                if (K->second) { ++F->Di; continue; }
-                F->Have = false; ++F->Ci;                            // (an input nothing makes: its next recipe)
-                break;
-            }
-            if (Busy.count(D)) { F->Have = false; ++F->Ci; F->Ring = true; break; }   // (a ring: not by this recipe)
-            Push(D);                                                 // (F is no longer where it was)
-            Down = true;
-            break;
-        }
-        if (Down) continue;
-        F = &St.back();
-        if (!F->Have) continue;
-        { KeptHere Kept; S->put(std::string(F->C.data(), F->C.size()), std::move(F->Y)); Known[std::string(F->C.data(), F->C.size())] = true; }
-        Busy.erase(F->C);
-        BackOk = true; BackRing = false; Back = true;
-        St.pop_back();
-    }
-    const auto K = Known.find(Root);
-    return K != Known.end() && K->second;
+    return CidCache::StockRecipes<cidstore::Recipe>(Root,
+        [&](const std::string &C) { return Candidates(C); },
+        [](const nlohmann::json &R, cidstore::Recipe &Y) { KeptHere Kept; std::string Why; return cidstore::ParseRecipe(R, Y, Why); },   // (a recipe: kept as long as the source)
+        [&](const std::string &C) { const auto K = Known.find(C); return K == Known.end() ? 0 : K->second ? 1 : -1; },
+        [&](const std::string &C, cidstore::Recipe &&Y, size_t) { KeptHere Kept; S->put(std::string(C.data(), C.size()), std::move(Y)); Known[std::string(C.data(), C.size())] = true; },
+        [&](const std::string &C) { Known[C] = false; });
 }
 
 StoredSource::StoredSource() = default;
