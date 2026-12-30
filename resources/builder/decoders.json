@@ -139,7 +139,7 @@
    "enc": "CAB",
    "mode": "code",
    "versions": [
-    12
+    13
    ]
   },
   {
@@ -821,6 +821,13 @@
    ]
   },
   {
+   "enc": "GAF",
+   "mode": "code",
+   "versions": [
+    1
+   ]
+  },
+  {
    "enc": "MOPA",
    "mode": "code"
   },
@@ -1043,7 +1050,7 @@
    "enc": "RNC",
    "mode": "code",
    "versions": [
-    3
+    4
    ]
   },
   {
@@ -1468,6 +1475,10 @@
   }
  ],
  "enc_ext": {
+  "GAF": [
+   ".gaf",
+   ".taf"
+  ],
   "UNITYRES": [
    ".resource"
   ],
