@@ -704,6 +704,14 @@ TEST(decoding_keeps_to_its_rules_and_its_proof)
     CHECK(Build::Detect(U8(Zip), Zip.size(), "z.zip").K == Build::Detection::Container);
     const std::string Elf = std::string("\x7f" "ELF\x02\x01\x01", 7) + std::string(57, '\0') + Zip;
     CHECK(Build::Detect(U8(Elf), Elf.size(), "setup.bin").K == Build::Detection::Plain);
+    // a leftover archive is named by ALL of its format's marks: MechWarrior 2's project is "PROJ" with "DDIT" at 12. A
+    // text that opens with the word (GoldenEye's "PROJECT MIDAS" help, refused as an archive on 31 December) is plain;
+    // a file with both marks that no plugin reads is still caught
+    const std::string Help = "PROJECT MIDAS - ini help\r\n" + std::string(70000, 'x');
+    CHECK(Build::Detect(U8(Help), Help.size(), "ge/midas_ini_help.txt").K == Build::Detection::Plain);
+    const std::string Proj = std::string("PROJ\x01\x02\x03\x04\x05\x06\x07\x08" "DDIT", 16) + Noise(70000, 5);
+    const auto Left = Build::Detect(U8(Proj), Proj.size(), "data/mw2.bin");
+    CHECK(Left.K == Build::Detection::NoPlugin && Left.Type == "MechWarrior 2 project");
     // the proof: a rebuild must hash to the container's CID
     const auto D = Build::Detect(U8(Zip), Zip.size(), "z.zip");
     Build::Decoded Out;

@@ -30,7 +30,11 @@ struct Rules
     std::map<std::string, std::set<uint32_t>> Versions;       // an encoding whose row names its versions: only those are tried
     std::map<std::string, std::vector<std::string>> EncExt;
     std::vector<std::string> PlainMagic, PlainExt, UndecodedExt;
-    std::vector<std::pair<std::string, std::string>> UndecodedMagic, Unreadable;
+    std::vector<std::pair<std::string, std::string>> Unreadable;
+    // (a format's mark and its name; "also": further fixed marks the format has, each at its place in the first 64
+    // bytes. MechWarrior 2's project is "PROJ" and "DDIT" at 12: "PROJ" alone also opens a help text)
+    struct Mark { std::string Head, Type; std::vector<std::pair<size_t, std::string>> Also; };
+    std::vector<Mark> UndecodedMagic;
     std::set<std::string> ImageEncs, SideAbsentNone;
     std::set<std::string> FallbackEncs;
     struct JoinRow { std::regex Pattern; std::vector<std::string> Next; uint64_t Start = 2, End = UINT64_MAX; };
@@ -55,7 +59,12 @@ struct Rules
         for (const auto &H : J["plain_magic_hex"]) PlainMagic.push_back(Unhex(H.get<std::string>()));
         PlainExt = J["plain_ext"].get<std::vector<std::string>>();
         UndecodedExt = J["undecoded_ext"].get<std::vector<std::string>>();
-        for (const auto &M : J["undecoded_magic"]) UndecodedMagic.emplace_back(Unhex(M["hex"].get<std::string>()), M["type"].get<std::string>());
+        for (const auto &M : J["undecoded_magic"])
+        {
+            Mark K{ Unhex(M["hex"].get<std::string>()), M["type"].get<std::string>(), {} };
+            if (M.contains("also")) for (const auto &A : M["also"]) K.Also.emplace_back(A["at"].get<size_t>(), Unhex(A["hex"].get<std::string>()));
+            UndecodedMagic.push_back(std::move(K));
+        }
         for (const auto &U : J["unreadable"]) Unreadable.emplace_back(U["enc"].get<std::string>(), U["message"].get<std::string>());
         for (const auto &E : J["image_encs"]) ImageEncs.insert(E.get<std::string>());
         for (const auto &E : J["fallback_encs"]) FallbackEncs.insert(E.get<std::string>());
@@ -426,8 +435,14 @@ Detection Detect(const unsigned char *B, uint64_t Size, const std::string &Path,
     // (a file some version read and found empty of files is plain; so is an InstallShield header no cabinet read as
     // its side input: it is a list of files, not a container of them)
     if (Settled || EndsWith(L, ".hdr")) return D;
-    for (const auto &[M, T] : R().UndecodedMagic)
-        if (StartsWith(B, static_cast<size_t>(std::min<uint64_t>(Size, 64)), M)) { D.K = Detection::NoPlugin; D.Type = T; return D; }
+    const size_t Head = static_cast<size_t>(std::min<uint64_t>(Size, 64));
+    for (const auto &M : R().UndecodedMagic)
+    {
+        if (!StartsWith(B, Head, M.Head)) continue;
+        if (!std::all_of(M.Also.begin(), M.Also.end(), [&](const std::pair<size_t, std::string> &A)
+                { return A.first <= Head && StartsWith(B + A.first, Head - A.first, A.second); })) continue;
+        D.K = Detection::NoPlugin; D.Type = M.Type; return D;
+    }
     return D;
 }
 

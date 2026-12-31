@@ -2070,6 +2070,12 @@
   },
   {
    "hex": "50524f4a",
+   "also": [
+    {
+     "at": 12,
+     "hex": "44444954"
+    }
+   ],
    "type": "MechWarrior 2 project"
   },
   {
