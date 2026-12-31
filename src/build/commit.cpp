@@ -235,6 +235,25 @@ void TrimFlatCache(const CommitOptions &O, const std::string &NodeCid, int LockF
 
 } // namespace
 
+// A file put at Path whole or not at all, from a file of the builder's own (a node written with its members).
+bool CopyFileAtomic(const std::string &From, const std::string &Path, std::string *Error)
+{
+    const std::string Tmp = Path + ".tmp";
+    std::error_code Ec;
+    std::filesystem::copy_file(From, Tmp, std::filesystem::copy_options::overwrite_existing, Ec);
+    bool Ok = !Ec;
+    if (Ok)
+    {
+        const int Fd = ::open(Tmp.c_str(), O_WRONLY | O_CLOEXEC);
+        Ok = Fd >= 0 && ::fsync(Fd) == 0;
+        if (Fd >= 0) ::close(Fd);
+    }
+    if (Ok) { std::filesystem::rename(Tmp, Path, Ec); Ok = !Ec; }
+    if (!Ok) { std::filesystem::remove(Tmp, Ec); if (Error) *Error = Path + ": could not be written"; }
+    return Ok;
+}
+
+
 namespace {
 std::atomic<const char *> PhaseWord{ nullptr };
 std::atomic<int64_t> PhaseSince{ 0 };
@@ -402,15 +421,6 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         Lap(R.NodeS);
         const bool KeepFlat = !O.FlatCache.empty() && O.WriteAnchor;
         if (KeepFlat) fs::create_directories(O.FlatCache, Ec);
-        // (what an earlier build of this very node left in the flat cache is not this build's: a repack gives a node
-        // whole, so it keeps its CID while a plugin's change gives it another anchor. Gone before anything is written;
-        // what this build keeps is written anew. The bytes that build kept go when no layout names them any more.)
-        if (!O.FlatCache.empty())
-            for (const auto &X : fs::directory_iterator(O.FlatCache, Ec))
-            {
-                const std::string Nm = X.path().filename().string();
-                if (Nm.rfind("anchor-" + Node.Cid + "-", 0) == 0 || Nm == "anchor-" + Node.Cid + ".idx" || Nm == "anchor-" + Node.Cid + ".lay") fs::remove(X.path(), Ec);
-            }
         std::string IndexPath = Work + "/mine.idx";
         std::map<std::string, std::pair<uint8_t, std::string>> Kinds;
         std::vector<LaidAt> Laid;
@@ -421,6 +431,16 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             std::string TErr;
             if (!WriteRecord(P, Base, Node, Strm, Work, &RecordText, Index, &Kinds, &Laid, R, &TErr)) return Fail(Label + ": " + TErr);
         }
+        // (the node's CID is known from here: the record's walk found its members, and the node was written with them)
+        // (what an earlier build of this very node left in the flat cache is not this build's: a repack gives a node
+        // whole, so it keeps its CID while a plugin's change gives it another anchor. Gone before anything is written;
+        // what this build keeps is written anew. The bytes that build kept go when no layout names them any more.)
+        if (!O.FlatCache.empty())
+            for (const auto &X : fs::directory_iterator(O.FlatCache, Ec))
+            {
+                const std::string Nm = X.path().filename().string();
+                if (Nm.rfind("anchor-" + Node.Cid + "-", 0) == 0 || Nm == "anchor-" + Node.Cid + ".idx" || Nm == "anchor-" + Node.Cid + ".lay") fs::remove(X.path(), Ec);
+            }
         Lap(R.TranslateS);
 
         // ---- written: the delta, then the store, then the node (a node never names a CID nothing makes; and the node
@@ -485,7 +505,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
             if (!R.State.empty()) Store->Put(NodeStateKey(R.NodeCid), R.State);
             if (!Store->Flush(Error)) { Undo(); return false; }
         }
-        if (!WriteFileAtomic(R.Node, Node.Bytes, Error)) { Undo(); return false; }
+        if (!(Node.File.empty() ? WriteFileAtomic(R.Node, Node.Bytes, Error) : CopyFileAtomic(Node.File, R.Node, Error))) { Undo(); return false; }
     }
     {
         const int D = ::open(Package.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);

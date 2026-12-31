@@ -124,8 +124,8 @@ TEST(a_gen10_node_file_over_one_block_verifies_by_its_recipe)
     for (int I = 0; I < 4000; ++I)
     {
         char Name[64];
-        std::snprintf(Name, sizeof Name, "%%GameDir%%/levels/level%05d.dat", I);
-        Files[Name] = json::array({ 0, CidOf("") });
+        std::snprintf(Name, sizeof Name, "level%05d.dat", I);
+        Files["%GameDir%"]["levels"][Name] = json::array({ 0, CidOf("") });
     }
     const json Node = { {"LABEL", "Big"}, {"FILES", Files} };
     const std::string Bytes = Node.dump();

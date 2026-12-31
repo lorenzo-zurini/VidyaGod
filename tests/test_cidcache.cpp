@@ -153,10 +153,10 @@ TEST(cidcache_a_gen10_launch_mounts_every_file_from_its_packages_storage)
         "pieces\tgame/p.bin\t" + std::to_string(Pcs.size()) + "\t" + CPcs + "\tadd/p.zst\tzero 3, " + CMem + " 7..12, new 3, " + CBig + " 299990..300000\n"
         "range\tgame/r.bin\t5000\t" + CRng + "\t" + CBig + "\t1000..6000\n";
     StoreZip(D / "patch.vgtz", { {"TREE.txt", Table}, {"add/n.zst", ZNew}, {"add/p.zst", ZAdd} });
-    const json N = { {"LABEL", "Game"}, {"FILES", {
-        {"%GameDir%/game.bin", json::array({ Big.size(), CBig })}, {"%GameDir%/data/m.txt", json::array({ Member.size(), CMem })},
-        {"%GameDir%/n.txt", json::array({ NewB.size(), CNew })}, {"%GameDir%/p.bin", json::array({ Pcs.size(), CPcs })},
-        {"%GameDir%/r.bin", json::array({ 5000, CRng })}, {"%GameDir%/lost.bin", json::array({ 4, "bafkreinothingmakesthis" })} }},
+    const json N = { {"LABEL", "Game"}, {"FILES", { {"%GameDir%", {
+        {"game.bin", json::array({ Big.size(), CBig })}, {"data", { {"m.txt", json::array({ Member.size(), CMem })} }},
+        {"n.txt", json::array({ NewB.size(), CNew })}, {"p.bin", json::array({ Pcs.size(), CPcs })},
+        {"r.bin", json::array({ 5000, CRng })}, {"lost.bin", json::array({ 4, "bafkreinothingmakesthis" })} }} }},
         {"EXEC", { {"Game", { {"HOST", "win32"}, {"EXE", "%GameDir%/game.bin"} }} }} };
     Put(D / "Game.json", N.dump());
     json L;
@@ -305,7 +305,7 @@ TEST(a_map_stands_in_only_for_a_private_complete_chain)
     std::map<std::string, json> Ls;
     Fold::Library Lib;
     for (int V = 0; V < 3; ++V) { CHECK(NodeGraph::ReadTreeJsonBounded(D / ("v" + std::to_string(V) + ".json"), Ls[Nodes[V]])); Lib.Nodes[Nodes[V]] = { &Ls[Nodes[V]], D.string() }; }
-    const json Mod = { {"LABEL", "Mod"}, {"TAKE", { {Nodes[1], true} }}, {"FILES", { {"mod/m.txt", json::array({ 3, CidOf("abc") })} }} };
+    const json Mod = { {"LABEL", "Mod"}, {"TAKE", { {Nodes[1], true} }}, {"FILES", { {"mod", { {"m.txt", json::array({ 3, CidOf("abc") })} }} }} };
     Put(D / "Mod.json", Mod.dump());
     json LM; CHECK(NodeGraph::ReadTreeJsonBounded(D / "Mod.json", LM));
     const std::string ModCid = LM["GEN10"]["CID"].get<std::string>();
@@ -326,7 +326,7 @@ TEST(a_map_stands_in_only_for_a_private_complete_chain)
     //alone, the same chain is mapped; with its oldest tree gone, it is not
     {
         //(a WHEN naming the chain's oldest node: present, though the map stands in for its chain)
-        const json Solo = { {"LABEL", "Solo"}, {"TAKE", { {Nodes[2], true} }}, {"WHEN", { {Nodes[0], { {"FILES", { {"when/ok.txt", json::array({ 3, CidOf("yes") })} }} }} }} };
+        const json Solo = { {"LABEL", "Solo"}, {"TAKE", { {Nodes[2], true} }}, {"WHEN", { {Nodes[0], { {"FILES", { {"when", { {"ok.txt", json::array({ 3, CidOf("yes") })} }} }} }} }} };
         Put(D / "Solo.json", Solo.dump());
         json LS; CHECK(NodeGraph::ReadTreeJsonBounded(D / "Solo.json", LS));
         const std::string SoloCid = LS["GEN10"]["CID"].get<std::string>();

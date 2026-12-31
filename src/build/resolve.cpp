@@ -6,6 +6,9 @@
 #include "nodegraph.h"
 
 #include <algorithm>
+#include <cctype>
+#include <functional>
+#include <deque>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -248,12 +251,18 @@ bool LeftOutAsWritten(const Fold::json &View, std::string Addr)
 // refuses as it reads the nodes, and for a repack's look at the node files before it builds anything.
 std::string ShapeRefused(const Fold::json &Layers, std::vector<std::string> *Takes)
 {
-    std::set<std::string> Once;
+    std::set<std::string> Once, MembersOf;
     for (const auto &L : Layers)
     {
         const std::string T = Fold::TypeOf(L);
         if (T == "INTO") return "a part (INTO) has no state of its own, a launch applies it onto what it goes into: not resolved by the builder";
         if (L.contains("WHEN")) return "what it holds under a condition (WHEN) is decided at launch, by the options: not resolved by the builder";
+        if (T == "CIDS" && L.contains("MEMBERS") && L["MEMBERS"].is_object() && L["MEMBERS"].contains("NODE") && L["MEMBERS"]["NODE"].is_string())
+        {   // (members taken out of a container of another node: that node is read, for the members it lists)
+            const std::string Of = L["MEMBERS"]["NODE"].get<std::string>();
+            if (MembersOf.insert(Of).second && !Once.count(Of)) Takes->push_back(Of);
+            continue;
+        }
         if (T != "NODE") continue;
         const std::string Ref = L["NODE"].get<std::string>();
         if (L.contains("TAKE")) return "it takes an address of " + Ref + ", not the node whole: not resolved by the builder yet";
@@ -358,6 +367,7 @@ bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::
     std::map<std::string, std::string> Keys;                  // the paths its FILES name, as its lowered layers name them -> as it writes them
     std::set<std::string> Nulls;                              // those it lists as null
     std::vector<std::pair<std::string, const json *>> Ed;
+    std::deque<json> Taken;                                   // (the members a take places: values Ed points at)
     std::string AErr;
     auto Lay = [&] {
         if (Ed.empty()) return true;
@@ -375,7 +385,7 @@ bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::
         {
             if (!Lay()) return Fail(Path + ": " + AErr);
             Cur = It.From;
-            J = json::parse(ReadAll(Nd->second.Path), nullptr, false);
+            J = Node10::ParseFlat(ReadAll(Nd->second.Path));
             if (!J.is_object()) return Fail(Nd->second.Path + ": no longer reads");
             Roots = Node10::Roots(J, -1);
             Keys.clear(); Nulls.clear();
@@ -413,6 +423,47 @@ bool Compose(Table &Store, const std::string &Path, const std::string &Me, std::
         if (It.Kind != "CIDS") return Fail(Path + ": the fold gives a " + It.Kind + " layer of " + It.From + ", which is no gen 10 node's list of files");
         // (a copy the fold provides again while leaving places of it to what is below: Combine's ExceptFor)
         if (!It.Except.empty()) return Fail(Path + ": " + It.From + " is taken again over a node that changed it (it would leave " + It.Except.front() + " as below): not resolved by the builder yet");
+        if (It.Files.contains("MEMBERS") && It.Files["MEMBERS"].is_object())
+        {   // members taken out of a container of another node, placed as files (spec 25.2): the members that node's
+            // file lists under the address, as a launch lists them (ManifestModel::MakeVfsSpecLayer), each at the
+            // address a node would list it at (its names escaped as a node writes them)
+            const json &Mm = It.Files["MEMBERS"];
+            std::string TFile = Mm.value("FILE", std::string());
+            if (const auto Tn = Nodes.find(Mm.value("NODE", std::string())); TFile.empty() && Tn != Nodes.end()) TFile = Tn->second.Path;   // (read here, with no folder given to the fold)
+            if (TFile.empty()) return Fail(Path + ": takes members of " + Mm.value("NODE", std::string()) + ", a node that is not among those read");
+            if (It.Target.find("%%") != std::string::npos) return Fail(Path + ": members are placed at a path with a percent sign in it (" + It.Target + ")");
+            // (a layer of its own, as a launch lays it: what came before is laid first, and the node's own removals and
+            // files, which come after its takes, are laid over it. In one batch with them a removal of the node's would
+            // spare a taken file that a launch removes)
+            if (!Lay()) return Fail(Path + ": " + AErr);
+            std::vector<std::pair<std::string, std::string>> Takes;
+            if (Mm.contains("TAKES") && Mm["TAKES"].is_array())
+                for (const auto &Tk : Mm["TAKES"]) if (Tk.is_array() && Tk.size() == 2 && Tk[0].is_string() && Tk[1].is_string()) Takes.emplace_back(Tk[0].get<std::string>(), Tk[1].get<std::string>());
+            std::vector<std::string> Leave;
+            if (Mm.contains("LEAVE") && Mm["LEAVE"].is_array()) for (const auto &Lv : Mm["LEAVE"]) if (Lv.is_string()) Leave.push_back(Lv.get<std::string>());
+            const auto Escaped = [](const std::string &P) {
+                std::string O;
+                for (char C : P) { if (C == '%') O += "%25"; else if (C == '#') O += "%23"; else if (C == ':') O += "%3A"; else O += C; }
+                return O; };
+            std::ifstream In(TFile, std::ios::binary);
+            std::string RErr, NoName;
+            std::vector<bool> Gave(Takes.size(), false);
+            std::map<std::string, std::pair<size_t, json>> Placed;       // (the later take's file where two place one path)
+            if (!In || !Node10::MembersTaken(In, Takes, Leave, [&](const std::string &P, uint64_t Size, const std::string &C, const std::string &, size_t Tk) {
+                    Gave[Tk] = true;
+                    if (P.empty()) { NoName = Takes[Tk].first; return; }
+                    auto [Pl, New] = Placed.try_emplace(It.Target.empty() ? Escaped(P) : It.Target + "/" + Escaped(P), Tk, json());
+                    if (!New && Pl->second.first > Tk) return;
+                    Pl->second = { Tk, json::array({ Size, C }) };
+                }, RErr))
+                return Fail(Path + ": the node whose members it takes (" + TFile + ") does not read" + (RErr.empty() ? std::string() : ": " + RErr));
+            if (!NoName.empty()) return Fail(Path + ": takes the one member " + NoName + " to a place that names no file");
+            for (size_t Tk = 0; Tk < Takes.size(); ++Tk) if (!Gave[Tk]) return Fail(Path + ": takes " + Takes[Tk].first + ", under which the node it names lists no member");
+            for (auto &[Pp, V] : Placed) { Taken.push_back(std::move(V.second)); Ed.emplace_back(Pp, &Taken.back()); }
+            if (!Lay()) return Fail(Path + ": " + AErr);
+            Taken.clear();
+            continue;
+        }
         const int64_t Part = It.Files.value("PART", int64_t(0));
         if (It.Files.value("SUB", int64_t(-1)) != -1 || Part < 0 || static_cast<size_t>(Part) >= Roots.size() || Roots[static_cast<size_t>(Part)] != It.Own)
             return Fail(Path + ": the fold names a list " + It.From + " does not have");
@@ -454,8 +505,9 @@ bool Resolve(Table &Store, const std::string &Path, StateRoot *Out, std::string 
     if (Store.Get(NodeStateKey(Me), &Known) && ParseStateId(Known, Out)) return true;
     bool Chain = false;
     {
-        const json J = json::parse(Bytes, nullptr, false);
-        if (!Node10::Is(J) || !Node10::Check(J).empty()) { if (Error) *Error = Path + ": not a well-formed gen 10 node"; return false; }
+        std::string NWhy;
+        const json J = Node10::ParseFlat(Bytes, &NWhy);
+        if (!NWhy.empty()) { if (Error) *Error = Path + ": not a well-formed gen 10 node (" + NWhy + ")"; return false; }
         Chain = IsChain(J);
         if (Chain)
         {
@@ -490,8 +542,9 @@ bool OverComposition(Table &Store, const std::string &Path, bool *Is, std::strin
     const std::string Me = CidOfBytes(Bytes);
     std::string Known;
     if (Store.Get(KeyOf(KindNode, "nodelaid:" + Me), &Known)) { *Is = Known == "1"; return true; }
-    const json J = json::parse(Bytes, nullptr, false);
-    if (!Node10::Is(J) || !Node10::Check(J).empty()) { if (Error) *Error = Path + ": not a well-formed gen 10 node"; return false; }
+    std::string NWhy;
+    const json J = Node10::ParseFlat(Bytes, &NWhy);
+    if (!NWhy.empty()) { if (Error) *Error = Path + ": not a well-formed gen 10 node (" + NWhy + ")"; return false; }
     *Is = !IsChain(J);
     if (!*Is && J.contains("TAKE"))
     {
@@ -510,6 +563,32 @@ Key NodeStateKey(const std::string &NodeCid) { return KeyOf(KindNode, "nodestate
 bool NodeState(Table &Store, const std::string &NodePath, StateRoot *Out, std::string *Error)
 {
     return Resolve(Store, NodePath, Out, Error, 0);
+}
+
+// Whether a state the builder composed for a node is the state the proof composes for it (d3proof.h, which shares none
+// of the builder's code and lays a node's layers as a launch does): every path, each file with its size and CID.
+bool StateIsTheProofs(Table &Store, const StateRoot &PS, const std::string &NodeFile, D3::Prover *Kept, std::string *Why)
+{
+    D3::Prover Fresh;
+    D3::Prover &Proof = Kept ? *Kept : Fresh;
+    std::map<std::string, D3::Prover::Seen> Seen;
+    std::string W2;
+    if (!Proof.State(NodeFile, &Seen, W2)) { *Why = "the proof does not work out its state (" + W2 + ")"; return false; }
+    uint64_t Same = 0;
+    std::string Differs;
+    StateReader(Store, PS).ForEach([&](const StateEntry &E) {
+        std::string Root, Rel;
+        if (!Node10::ServedPath(E.Path, Root, Rel)) { Differs = E.Path + " is no address"; return false; }
+        const auto It = Seen.find(Root.empty() ? Rel : Root + "/" + Rel);
+        if (It == Seen.end()) { Differs = E.Path + " is in the builder's, not in the proof's"; return false; }
+        const D3::Prover::Seen &W = It->second;
+        if (W.Kind != (E.K == StateEntry::File ? 0 : E.K == StateEntry::Folder ? 1 : 2) || (E.K == StateEntry::File && (W.Size != E.Size || W.Cid != E.Cid)) || (E.K == StateEntry::Link && W.Target != E.Target))
+        { Differs = E.Path + " is " + (E.K == StateEntry::File ? E.Cid : std::string("a folder or a link")) + " in the builder's, " + (W.Kind == 0 ? W.Cid : std::string("a folder or a link")) + " in the proof's"; return false; }
+        ++Same;
+        return true; });
+    if (Differs.empty() && Same != Seen.size()) Differs = "the proof's has " + std::to_string(Seen.size()) + " paths, the builder's " + std::to_string(Same);
+    if (!Differs.empty()) { *Why = "the builder's state of it is not the proof's (" + Differs + ")"; return false; }
+    return true;
 }
 
 bool DiffFromParent(Table &Store, const std::string &ParentFile, const json &Files, std::string *ParentCid, json *Diff, std::string *Error, D3::Prover *Kept)
@@ -542,25 +621,8 @@ bool DiffFromParent(Table &Store, const std::string &ParentFile, const StateRoot
         // does not work out is refused, since the node's own proof could then not hold its state.
         // (the caller's prover, kept for its run: the next node of a chain then costs its parent's own lines, not the
         // chain and the composition under it again)
-        D3::Prover Fresh;
-        D3::Prover &Proof = Kept ? *Kept : Fresh;
-        std::map<std::string, D3::Prover::Seen> Seen;
-        std::string Why;
-        if (!Proof.State(ParentFile, &Seen, Why)) return Fail(ParentFile + ": the proof does not work out its state (" + Why + "), so a node written as a diff from it could not be proven");
-        uint64_t Same = 0;
-        std::string Differs;
-        StateReader(Store, PS).ForEach([&](const StateEntry &E) {
-            std::string Root, Rel;
-            if (!Node10::ServedPath(E.Path, Root, Rel)) { Differs = E.Path + " is no address"; return false; }
-            const auto It = Seen.find(Root.empty() ? Rel : Root + "/" + Rel);
-            if (It == Seen.end()) { Differs = E.Path + " is in the builder's, not in the proof's"; return false; }
-            const D3::Prover::Seen &W = It->second;
-            if (W.Kind != (E.K == StateEntry::File ? 0 : E.K == StateEntry::Folder ? 1 : 2) || (E.K == StateEntry::File && (W.Size != E.Size || W.Cid != E.Cid)) || (E.K == StateEntry::Link && W.Target != E.Target))
-            { Differs = E.Path + " is " + (E.K == StateEntry::File ? E.Cid : std::string("a folder or a link")) + " in the builder's, " + (W.Kind == 0 ? W.Cid : std::string("a folder or a link")) + " in the proof's"; return false; }
-            ++Same;
-            return true; });
-        if (Differs.empty() && Same != Seen.size()) Differs = "the proof's has " + std::to_string(Seen.size()) + " paths, the builder's " + std::to_string(Same);
-        if (!Differs.empty()) return Fail(ParentFile + ": the builder's state of it is not the proof's (" + Differs + ")");
+        std::string PWhy;
+        if (!StateIsTheProofs(Store, PS, ParentFile, Kept, &PWhy)) return Fail(ParentFile + ": " + PWhy + (PWhy.rfind("the proof does not work out", 0) == 0 ? ", so a node written as a diff from it could not be proven" : std::string()));
     }
     *ParentCid = CidOfBytes(PB);
     // (in convert10's order, as a commit writes it: by address, case folded)
@@ -573,8 +635,124 @@ bool DiffFromParent(Table &Store, const std::string &ParentFile, const StateRoot
     return true;
 }
 
-bool RepackParents(const std::vector<RepackNode> &Nodes, const std::map<std::string, std::string> &Links, bool DiffNodes, std::vector<std::string> *Parent, std::string *Error)
+void EachNodeName(const json &Node, const std::function<void(const std::string &)> &Fn)
 {
+    const auto Text = [&](const std::string &T) {
+        for (size_t I = 0; I < T.size();)
+        {
+            size_t J = I;
+            while (J < T.size() && std::isalnum(static_cast<unsigned char>(T[J]))) ++J;
+            if (J == I) { ++I; continue; }
+            if (J - I >= 46) Fn(T.substr(I, J - I));
+            I = J;
+        }
+    };
+    std::function<void(const json &, bool)> Walk = [&](const json &V, bool Files) {
+        if (V.is_string()) { Text(V.get<std::string>()); return; }
+        if (V.is_array()) { if (!Files) for (const auto &E : V) Walk(E, false); return; }   // (a file's [size, CID] names no node)
+        if (!V.is_object()) return;
+        for (auto It = V.begin(); It != V.end(); ++It)
+        {
+            if (Files) { if (It.value().is_object()) Walk(It.value(), false); continue; }   // (in FILES: only what an edit's op says)
+            Text(It.key());
+            Walk(It.value(), It.key() == "FILES");
+        }
+    };
+    Walk(Node, false);
+}
+
+std::vector<std::string> NodeReferences(const json &Node)
+{
+    std::vector<std::string> Out;
+    const auto Cids = [&](const std::string &T) {                                   // (in a condition: what is spelled as a CID)
+        for (size_t I = 0; I < T.size();)
+        {
+            size_t J = I;
+            while (J < T.size() && std::isalnum(static_cast<unsigned char>(T[J]))) ++J;
+            if (J == I) { ++I; continue; }
+            if ((J - I == 46 && T.compare(I, 2, "Qm") == 0) || (J - I >= 59 && T.compare(I, 3, "baf") == 0)) Out.push_back(T.substr(I, J - I));
+            I = J;
+        }
+    };
+    const auto Take = [&](const json &T) {
+        if (!T.is_object()) return;
+        for (auto It = T.begin(); It != T.end(); ++It)
+        {
+            if (It.key() != ".") Out.push_back(It.key().substr(0, It.key().find('/')));
+            const auto When = [&](const json &E) { if (E.is_object() && E.contains("WHEN") && E["WHEN"].is_string()) Cids(E["WHEN"].get<std::string>()); };
+            if (It.value().is_array()) { for (const auto &E : It.value()) When(E); } else When(It.value());
+        }
+    };
+    const auto Ops = [&](const json &F) {
+        if (!F.is_object()) return;
+        for (auto It = F.begin(); It != F.end(); ++It) if (It.value().is_object() && It.value().contains("WHEN") && It.value()["WHEN"].is_string()) Cids(It.value()["WHEN"].get<std::string>());
+    };
+    if (!Node.is_object()) return Out;
+    if (Node.contains("TAKE")) Take(Node["TAKE"]);
+    if (Node.contains("FILES")) Ops(Node["FILES"]);
+    if (Node.contains("INTO"))
+    {
+        std::function<void(const json &)> In = [&](const json &V) { if (V.is_string()) Out.push_back(V.get<std::string>()); else if (V.is_array()) for (const auto &E : V) In(E); };
+        In(Node["INTO"]);
+    }
+    if (Node.contains("WHEN") && Node["WHEN"].is_object())
+        for (auto It = Node["WHEN"].begin(); It != Node["WHEN"].end(); ++It)
+        {
+            Cids(It.key());
+            if (It.value().is_object() && It.value().contains("TAKE")) Take(It.value()["TAKE"]);
+            if (It.value().is_object() && It.value().contains("FILES")) Ops(It.value()["FILES"]);
+        }
+    return Out;
+}
+
+std::string PointText(const std::string &S2, const std::map<std::string, std::string> &Renamed)
+{
+    if (Renamed.empty() || S2.size() < 46) return S2;
+    std::string Out2;
+    bool Any = false;
+    for (size_t I2 = 0; I2 < S2.size();)
+    {
+        size_t J2 = I2;
+        while (J2 < S2.size() && std::isalnum(static_cast<unsigned char>(S2[J2]))) ++J2;
+        if (J2 == I2) { Out2 += S2[I2++]; continue; }
+        const auto R2 = J2 - I2 >= 46 ? Renamed.find(S2.substr(I2, J2 - I2)) : Renamed.end();
+        if (R2 != Renamed.end()) { Out2 += R2->second; Any = true; } else Out2.append(S2, I2, J2 - I2);
+        I2 = J2;
+    }
+    return Any ? Out2 : S2;
+}
+
+json PointNode(json Node, const std::map<std::string, std::string> &Renamed)
+{
+    if (Renamed.empty() || !Node.is_object()) return Node;
+    std::function<json(const json &)> Point = [&](const json &V) -> json {
+        if (V.is_string()) return json(PointText(V.get<std::string>(), Renamed));
+        if (V.is_array()) { json O2 = json::array(); for (const auto &E2 : V) O2.push_back(Point(E2)); return O2; }
+        if (!V.is_object()) return V;
+        json::object_t O2;                                     // (filled without a search for each key)
+        O2.reserve(V.size());
+        for (auto It = V.begin(); It != V.end(); ++It) O2.emplace_back(PointText(It.key(), Renamed), Point(It.value()));
+        return json(std::move(O2));
+    };
+    // (its files name no node: left as they are, a list of a hundred thousand is not copied for nothing)
+    json Files;
+    const bool HasFiles = Node.contains("FILES");
+    if (HasFiles) { Files = std::move(Node["FILES"]); Node["FILES"] = nullptr; }
+    Node = Point(Node);
+    if (HasFiles)
+    {   // (but an edit's op, which may hold a condition naming a node)
+        if (Files.is_object())
+            for (auto It = Files.begin(); It != Files.end(); ++It)
+                if (It.value().is_object() && !It.value().empty()) It.value() = Point(It.value());
+        Node["FILES"] = std::move(Files);
+    }
+    return Node;
+}
+
+bool RepackParents(const std::vector<RepackNode> &Nodes, const std::map<std::string, std::string> &Links, bool DiffNodes, std::vector<std::string> *Parent, std::string *Error,
+                   std::vector<std::string> *Source)
+{
+    if (Source) Source->assign(Nodes.size(), std::string());
     auto Fail = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
     std::map<std::string, size_t> ByStem, ByCid;
     for (size_t I = 0; I < Nodes.size(); ++I) { ByStem[Nodes[I].Stem] = I; ByCid[Nodes[I].Cid] = I; }
@@ -593,6 +771,8 @@ bool RepackParents(const std::vector<RepackNode> &Nodes, const std::map<std::str
         const RepackNode &Up = Nodes[Lp->second];
         if (const json *T = TakeOf(I); T && !(T->contains(Up.Cid) && (*T)[Up.Cid].is_boolean() && (*T)[Up.Cid].get<bool>()))
         {
+            // (not built over that node; what it lists of that node's members may be taken from it)
+            if (Source && DiffNodes && Nodes[I].Lists) { (*Source)[I] = Up.Stem; continue; }
             std::string What;
             for (auto K = T->begin(); K != T->end(); ++K)
             {
@@ -622,7 +802,8 @@ bool RepackParents(const std::vector<RepackNode> &Nodes, const std::map<std::str
             Todo.pop_back();
             if (!Seen.insert(I).second) continue;
             std::string LErr;
-            const json Lowered = Node10::Lower(Nodes[I].Node, Nodes[I].Stem + ".json", LErr);
+            json Tree = Nodes[I].Node;                           // (read as flat lists; lowered as the tree it is on disk)
+            const json Lowered = Node10::NestNode(Tree, LErr) ? Node10::Lower(Tree, Nodes[I].Stem + ".json", LErr) : json();
             std::vector<std::string> Takes;
             if (Lowered.is_null()) Why = "'" + Nodes[I].Stem + "' is not a well-formed gen 10 node (" + LErr + ")";
             else if (const std::string Shape = ShapeRefused(Lowered["LAYERS"], &Takes); !Shape.empty()) Why = "'" + Nodes[I].Stem + "': " + Shape;

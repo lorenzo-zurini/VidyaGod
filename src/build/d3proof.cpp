@@ -7,12 +7,15 @@
 #include "fold.h"
 #include "treelayer.h"
 #include "node10.h"
+#include "plan.h"
 #include "nodegraph.h"
 #include "nodelower.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -205,9 +208,11 @@ std::shared_ptr<Prover::NodeFiles> Prover::filesOf(const std::string &Delta, std
     std::error_code Ec;
     if (!fs::exists(NodeFile, Ec)) NodeFile = (D.parent_path() / ("." + D.stem().string() + ".json")).string();
     const std::string Bytes = ReadFile(NodeFile);
-    const nlohmann::ordered_json J = nlohmann::ordered_json::parse(Bytes, nullptr, false);   // (in its written order: a WHEN branch's number is its place)
-    if (Bytes.empty() || !J.is_object()) { Err = NodeFile + ": the node of " + Delta + " does not read"; return nullptr; }
     auto N = std::make_shared<NodeFiles>();
+    // (its members are passed over here: the proof of a node reads them for that node alone, Prover::Node)
+    const nlohmann::ordered_json J = Node10::ParseFlat(Bytes);
+    // (its files by address, in its written order: a WHEN branch's number is its place)
+    if (Bytes.empty() || !J.is_object()) { Err = NodeFile + ": the node of " + Delta + " does not read"; return nullptr; }
     N->Cid = CidOfBytes(Bytes);
     N->File = NodeFile;
     if (J.contains("TAKE") && J["TAKE"].is_object()) for (auto It = J["TAKE"].begin(); It != J["TAKE"].end(); ++It) N->Takes.emplace_back(It.key(), It.value().is_boolean() && It.value().get<bool>() && It.key().find('/') == std::string::npos);   // (a part of a node, "<CID>/FILES/<folder>", is not the node taken whole)
@@ -285,6 +290,11 @@ std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, s
             const std::string Kind = Fold::TypeOf(L);
             if (L.contains("WHEN")) return No(T.Name + " holds something under a condition (WHEN): a launch decides it by its options");
             if (Kind == "INTO") return No(T.Name + " is a part (INTO): a launch applies it onto what it goes into");
+            if (Kind == "CIDS" && L.contains("MEMBERS") && L["MEMBERS"].is_object() && L["MEMBERS"].contains("NODE") && L["MEMBERS"]["NODE"].is_string())
+            {   // (members taken out of a container of another node: that node is read, for the members it lists)
+                Todo.push_back(L["MEMBERS"]["NODE"].get<std::string>());
+                continue;
+            }
             if (Kind != "NODE") continue;
             const std::string Ref = L["NODE"].get<std::string>();
             if (L.contains("TAKE")) return No(T.Name + " takes an address of " + Ref + " on its own, not the node whole");
@@ -331,7 +341,7 @@ std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, s
         if (It.From != Cur)
         {
             Cur = It.From;
-            J = OJ::parse(ReadFile(T.File), nullptr, false);
+            J = Node10::ParseFlat(ReadFile(T.File));                    // (its files by address: FILES is a tree on disk)
             if (!J.is_object()) return No(T.Name + " no longer reads");
             Roots = Node10::Roots(J, -1);
             Nulls.clear();
@@ -370,6 +380,37 @@ std::shared_ptr<const Prover::StateMap> Prover::composedOf(const NodeFiles &N, s
                 Hide.insert(X); HideFolded.insert(Folded(X));
             }
         if (At.find("%%") != std::string::npos) return No(T.Name + " is mounted at a path with a percent sign in it (" + At + ")");
+        if (It.Files.contains("MEMBERS") && It.Files["MEMBERS"].is_object())
+        {   // members taken out of a container of another node, placed as files (spec 25.2): the members that node's
+            // file lists under the address, as a launch lists them (ManifestModel::MakeVfsSpecLayer)
+            const OJ &Mm = It.Files["MEMBERS"];
+            std::string TFile = Mm.value("FILE", std::string());
+            if (const auto Tn = Ns.find(Mm.value("NODE", std::string())); TFile.empty() && Tn != Ns.end()) TFile = Tn->second.File;   // (read here, with no folder given to the fold)
+            if (TFile.empty()) return No(T.Name + " takes members of " + Mm.value("NODE", std::string()) + ", a node that is not among those read");
+            std::vector<std::pair<std::string, std::string>> Takes;
+            if (Mm.contains("TAKES") && Mm["TAKES"].is_array())
+                for (const auto &Tk : Mm["TAKES"]) if (Tk.is_array() && Tk.size() == 2 && Tk[0].is_string() && Tk[1].is_string()) Takes.emplace_back(Tk[0].get<std::string>(), Tk[1].get<std::string>());
+            std::vector<std::string> Leave;
+            if (Mm.contains("LEAVE") && Mm["LEAVE"].is_array()) for (const auto &Lv : Mm["LEAVE"]) if (Lv.is_string()) Leave.push_back(Lv.get<std::string>());
+            std::ifstream In(TFile, std::ios::binary);
+            std::string RErr, NoName;
+            std::vector<bool> Gave(Takes.size(), false);
+            std::map<std::string, std::pair<size_t, Row>> Placed;              // (the later take's file where two place one path)
+            if (!In || !Node10::MembersTaken(In, Takes, Leave, [&](const std::string &P, uint64_t Size, const std::string &C, const std::string &, size_t Tk) {
+                    Gave[Tk] = true;
+                    if (P.empty()) { NoName = Takes[Tk].first; return; }
+                    const std::string Path = At.empty() ? P : At + "/" + P;
+                    auto [Pl, New] = Placed.try_emplace(Path, Tk, Row());
+                    if (!New && Pl->second.first > Tk) return;
+                    Row R; R.Kind = 0; R.Size = Size; R.Cid = C;
+                    Pl->second = { Tk, std::move(R) };
+                }, RErr))
+                return No(T.Name + ": the node whose members it takes (" + TFile + ") does not read" + (RErr.empty() ? std::string() : ": " + RErr));
+            if (!NoName.empty()) return No(T.Name + " takes the one member " + NoName + " to a place that names no file");
+            for (size_t Tk = 0; Tk < Takes.size(); ++Tk) if (!Gave[Tk]) return No(T.Name + " takes " + Takes[Tk].first + ", under which the node it names lists no member");
+            for (auto &[Path, V] : Placed) if (!Covers(Hide, Path)) (*S)[Path] = std::move(V.second);
+            continue;
+        }
         const int64_t Part = It.Files.value("PART", int64_t(0));
         if (It.Files.value("SUB", int64_t(-1)) != -1 || Part < 0 || static_cast<size_t>(Part) >= Roots.size()) return No("the fold names a list " + T.Name + " does not have");
         for (auto F = J["FILES"].begin(); F != J["FILES"].end(); ++F)
@@ -586,8 +627,59 @@ bool Prover::Node(const std::string &NodeFile, Result *Out, std::string &Err)
     // every file the node lists (under a WHEN branch too), at its address
     for (const NodeFiles::F &F : Me->Listed) Jobs.push_back({ F.Path, F.Cid, F.Size, true });
     // every other entry its record makes (a container's content, its members, what lies between them), by the CID its line names
-    for (const delta3::Entry &E : Rec->entries)
-        if (E.kind == 0 && !E.listed) Jobs.push_back({ E.path, E.cid, E.size, false });
+    // A member is the node's (since 31 December 2026): its line in the record names no size and no CID, the node lists
+    // both. The two are held to each other both ways: every member the record makes is one the node lists, and is made
+    // and hashed against the node's CID; every member the node lists has its line; a member the record removes is null
+    // in the node exactly where the builder's walk lists it (GoneWalk: not under a file or a member that is gone
+    // itself), and a null of the node is a removal of the record. A member's line that still carries a size and a CID
+    // of its own is refused: nothing would hold the node's word on that member.
+    {
+        struct M { std::string Cid; uint64_t Size = 0; };
+        std::unordered_map<std::string, M> Members;
+        std::unordered_set<std::string> GoneMembers;
+        {
+            std::ifstream Nf(Me->File, std::ios::binary);
+            std::string RErr;
+            if (!Nf || !Node10::Read(Nf, nullptr, [&](const std::string &A, bool Gone, uint64_t Size, const std::string &C) {
+                    if (Gone) GoneMembers.insert(A); else Members[A] = { C, Size };
+                    return true; }, RErr))
+            { Err = Me->File + ": its members do not read" + (RErr.empty() ? std::string() : " (" + RErr + ")"); return false; }
+        }
+        size_t MembersMade = 0, MembersGone = 0;
+        GoneWalk Removed;
+        for (const delta3::Entry &E : Rec->entries)
+        {
+            if (E.kind == 3)
+            {
+                if (!Removed.Lists(E.path)) continue;
+                if (!GoneMembers.count(E.path)) { Err = Delta + ": its record removes the member " + E.path + ", which its node does not list as gone"; return false; }
+                ++MembersGone;
+                continue;
+            }
+            if (E.kind != 0) continue;
+            const bool Member = Node10::IsMemberAddress(E.path);
+            if (!E.listed)
+            {
+                if (Member) { Err = Delta + ": its record gives the member " + E.path + " a size and a CID of its own: a member's are its node's"; return false; }
+                Jobs.push_back({ E.path, E.cid, E.size, false });
+                continue;
+            }
+            if (!Member) continue;
+            const auto Mb = Members.find(E.path);
+            if (Mb == Members.end()) { Err = Delta + ": its record makes " + E.path + ", a member its node does not list"; return false; }
+            Jobs.push_back({ E.path, Mb->second.Cid, Mb->second.Size, false });
+            ++MembersMade;
+        }
+        if (MembersMade != Members.size())
+            for (const auto &[A, Mb] : Members)
+                if (const auto At = Rec->at.find(A); At == Rec->at.end() || Rec->entries[At->second].kind != 0)
+                { Err = Delta + ": its node lists the member " + A + ", which its record does not make"; return false; }
+        if (MembersGone != GoneMembers.size())
+            for (const std::string &A : GoneMembers)
+                if (const auto At = Rec->at.find(A); At == Rec->at.end() || Rec->entries[At->second].kind != 3)
+                { Err = Delta + ": its node lists the member " + A + " as gone, and its record does not say so"; return false; }
+        if (MembersGone != GoneMembers.size()) { Err = Delta + ": its node lists a member as gone that lies under something gone itself"; return false; }
+    }
     // the node's state, worked out again from the node files; the map's listing must be exactly it.
     // A node that takes other than one node whole: its state is a composition, a fold of every node it reaches, and no
     // record stands for it. Nothing here would be held to it, so it is not made (the ends of a long chain would each

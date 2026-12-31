@@ -85,6 +85,8 @@ public:
     ~AnchorWriter();
     AnchorWriter(const AnchorWriter &) = delete;
     bool Add(std::string_view Addr, std::string_view Cid, uint64_t Size, bool Laid);
+    // (the node's CID is known only once its members are: it is written with them, after the record's walk)
+    void SetNode(std::string NodeCid) { Node = std::move(NodeCid); }
     bool Finish(std::string *Error);
 
 private:

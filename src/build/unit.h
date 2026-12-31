@@ -80,6 +80,12 @@ private:
 bool WriteDelta(const std::string &Out, const std::string &RecordText, const std::vector<vgdelta::Span> &New, uint64_t NewN,
                 int Level, unsigned Threads, std::string *Error = nullptr, uint64_t MaxText = 0);
 
+// A delta written anew: another record, and the new bytes of an existing delta copied as they are (their member, byte
+// for byte: nothing is decompressed). The same file WriteDelta gives for that record and those new bytes.
+bool RewriteDelta(const std::string &Out, const std::string &RecordText, const std::string &OldDelta, std::string *Error = nullptr);
+// A delta's record written out as its text (a file), without holding it.
+bool ReadDeltaRecord(const std::string &Delta, const std::string &TextOut, std::string *Error = nullptr);
+
 // The CRC-32 (zip's, IEEE 802.3) of N bytes continuing from Crc (start at 0).
 uint32_t Crc32(uint32_t Crc, const void *Data, size_t N);
 

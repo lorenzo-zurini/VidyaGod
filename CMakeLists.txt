@@ -297,6 +297,7 @@ set(SHARED_SOURCES
     src/format/nodelower.h
     src/format/nodelower.cpp
     src/format/node10.cpp
+    src/format/node10tree.cpp
     src/base/sha256x8.cpp       # eight SHA-256 lanes at once (the builder and Cid::OfContent)
     src/build/hasher.cpp        # the builder: bytes to their CID, piece by piece
     src/build/store.cpp         # the builder: the content store, sorted runs on disk
@@ -314,6 +315,8 @@ set(SHARED_SOURCES
     src/build/d3proof.cpp       # the builder: a version 3 delta proven from the package folder alone
     src/build/state.cpp         # the builder: a node's state, a Prolly tree in the store
     src/build/resolve.cpp       # the builder: a node's resolved state, and diffs between states
+    src/build/takemembers.cpp   # the builder: a node's files taken from the members of another node's containers
+    src/build/renode.cpp        # the builder: a package written before members were listed in nodes, written as it is now
     src/build/source.cpp        # the builder: what a commit is made from (a folder; adapters elsewhere)
     src/build/viewsource.cpp    # the builder: a mounted view of any node as a source (the engine's ops, VidyaGodFS in-process)
     src/build/storedsource.cpp  # the builder: the files a gen 10 node names, made by a package's storage (a repack)
@@ -600,6 +603,9 @@ add_executable(vg_tests
     tests/test_pkgdoc.cpp
     tests/test_nodefiles.cpp
     tests/test_node10.cpp
+    tests/test_node10tree.cpp
+    tests/test_membertake.cpp
+    tests/test_renode.cpp
     tests/test_cidcache.cpp
     tests/test_delta3.cpp
     tests/test_optionreadback.cpp
@@ -618,6 +624,7 @@ add_executable(vg_tests
     src/format/nodegraph.cpp   # the gigagraph's PURE transforms (freeze/topo/gather/landing checks) — no IPFS/Qt
     src/format/nodelower.cpp
     src/format/node10.cpp
+    src/format/node10tree.cpp
     src/format/contentfile.cpp
     src/format/nodefiles.cpp
     src/format/varsubst.cpp
@@ -649,6 +656,8 @@ add_executable(vg_tests
     src/build/d3proof.cpp
     src/build/state.cpp
     src/build/resolve.cpp
+    src/build/takemembers.cpp
+    src/build/renode.cpp
     src/build/source.cpp
     src/build/viewsource.cpp
     src/build/storedsource.cpp

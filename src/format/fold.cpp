@@ -738,6 +738,7 @@ public:
                 const std::string T = TypeOf(L);
                 if (L.contains("WHEN")) return false;
                 if (T == "NODE" && !L.contains("TAKE") && !L.contains("TARGET")) continue;
+                if (T == "CIDS" && L.contains("MEMBERS")) return false;      // (members taken out of another node's container: no record of this chain holds them)
                 if (T == "CIDS" && !(L.contains("SUB") && L["SUB"].is_number_integer() && L["SUB"].get<int64_t>() >= 0)) continue;
                 if (T == "EDIT" && L["EDIT"].is_array() && L["EDIT"].size() == 1 && L["EDIT"][0].is_object() && L["EDIT"][0].size() == 1 && L["EDIT"][0].value("MODE", std::string()) == "Delete"
                     && L.contains("TARGET") && L["TARGET"].is_string() && L["TARGET"].get<std::string>().rfind("FILES/", 0) == 0) continue;
@@ -1280,6 +1281,16 @@ static Plan ResolveImpl(const Library &Lib, const std::string &Root, const Vars 
             if ((S.Kind == "DELTA" || S.Kind == "CODED" || S.Kind == "VIEW" || S.Kind == "TREE") && L.contains("BASE_SOURCES")) It.BaseSources = L["BASE_SOURCES"];
             if ((S.Kind == "CODED" || S.Kind == "VIEW") && L.contains("SIDES")) It.Sides = L["SIDES"];
             if (S.Kind == "CIDS") It.Files = { {"SUB", L.value("SUB", -1)}, {"PART", L.value("PART", 0)} };   // gen 10: which list of its node's file
+            if (S.Kind == "CIDS" && L.contains("MEMBERS") && L["MEMBERS"].is_object())
+            {   // members taken out of a container of another node: that node's file is where they are listed
+                It.Files["MEMBERS"] = L["MEMBERS"];
+                if (const Library::Entry *Te = Lib.Find(Str(L["MEMBERS"].value("NODE", json()))); Te && Te->Node && Te->Node->contains("GEN10"))
+                {
+                    const json &G = (*Te->Node)["GEN10"];
+                    if (G.contains("PATH") && G["PATH"].is_string()) It.Files["MEMBERS"]["FILE"] = G["PATH"];
+                    else if (G.contains("FILE") && !Te->Dir.empty()) It.Files["MEMBERS"]["FILE"] = Te->Dir + "/" + Str(G["FILE"]);
+                }
+            }
             if (S.Kind == "MAP") It.Files = { {"PART", L.value("PART", 0)} };   // gen 10: which root of its node's map
             if (S.Kind == "MAP" && L.contains("REMOVES"))                      // what its chain removes, placed as an EDIT is
                 for (const auto &R : L["REMOVES"])

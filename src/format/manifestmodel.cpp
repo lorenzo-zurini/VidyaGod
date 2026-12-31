@@ -753,8 +753,8 @@ nlohmann::ordered_json Node10Listing(const std::string &File, const std::string 
     std::string Bytes((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
     if (Cid::OfContent([&, At = size_t(0)](char *B, size_t N) mutable { const size_t K = std::min(N, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, K); At += K; return K; }) != NodeCid)
     { Why = "the node file changed since the library was read (it is no longer " + NodeCid + ")"; return nlohmann::ordered_json::object(); }
-    const nlohmann::ordered_json J = nlohmann::ordered_json::parse(Bytes, nullptr, false);
-    if (!Node10::Is(J)) { Why = "not a gen 10 node"; return nlohmann::ordered_json::object(); }
+    nlohmann::ordered_json J;                                        // (its files; its containers' members are passed over)
+    if (!Node10::Read(Bytes, &J, nullptr, Why) || !Node10::Is(J)) { Why = "not a gen 10 node"; return nlohmann::ordered_json::object(); }
     nlohmann::ordered_json L;
     const std::map<std::string, uint64_t> Numbers = Numbered ? Node10::EntryNumbers(J) : std::map<std::string, uint64_t>();
     if (!Node10::Listing(J, Sub, Part, L, Why, Numbered ? &Numbers : nullptr)) return nlohmann::ordered_json::object();
@@ -829,10 +829,73 @@ nlohmann::ordered_json MakeVfsSpecLayer(const nlohmann::ordered_json &Sub, const
         std::string Stem = std::filesystem::path(Source).stem().string();
         while (!Stem.empty() && Stem.front() == '.') Stem.erase(0, 1);
         const std::string Delta = (std::filesystem::path(Source).parent_path() / ((Stem.empty() ? std::string("unit") : Stem) + ".vgtz")).string();
-        const bool D3 = delta3::IsDelta(Delta);
-        const nlohmann::ordered_json List = Node10Listing(Source, Sel.value("NODE", std::string()), Sel.value("SUB", -1), Sel.value("PART", 0), Why, D3);
+        bool D3 = delta3::IsDelta(Delta);
+        nlohmann::ordered_json List = nlohmann::ordered_json::object();
+        if (Sel.contains("MEMBERS") && Sel["MEMBERS"].is_object())
+        {
+            //Members taken out of a container of another node (spec 25.2: a take of an address inside a container): the
+            //files are the members that node lists under the address, each read from that node's delta at its address.
+            const nlohmann::ordered_json &M = Sel["MEMBERS"];
+            const std::string Taken = M.value("NODE", std::string());
+            std::vector<std::pair<std::string, std::string>> Takes;         // each address taken, and the name it is placed under
+            if (M.contains("TAKES") && M["TAKES"].is_array())
+                for (const auto &Tk : M["TAKES"]) if (Tk.is_array() && Tk.size() == 2 && Tk[0].is_string() && Tk[1].is_string()) Takes.emplace_back(Tk[0].get<std::string>(), Tk[1].get<std::string>());
+            std::string TFile = M.value("FILE", std::string());
+            const auto CidOfFile = [](const std::string &F) {
+                std::ifstream In(F, std::ios::binary);
+                if (!In) return std::string();
+                return Cid::OfContent([&](char *B, size_t N) { In.read(B, static_cast<std::streamsize>(N)); return static_cast<size_t>(In.gcount()); });
+            };
+            if (TFile.empty())
+            {   // (not found by the fold: looked for beside this node, then in the composition's folders)
+                std::vector<std::string> Dirs{ std::filesystem::path(Source).parent_path().string() };
+                if (Sel.contains("FOLDERS") && Sel["FOLDERS"].is_array()) for (const auto &Dn : Sel["FOLDERS"]) if (Dn.is_string()) Dirs.push_back(Dn.get<std::string>());
+                std::error_code Ec;
+                for (const std::string &Dn : Dirs)
+                {
+                    for (const auto &X : std::filesystem::directory_iterator(Dn, Ec))
+                        if (X.path().extension() == ".json" && CidOfFile(X.path().string()) == Taken) { TFile = X.path().string(); break; }
+                    if (!TFile.empty()) break;
+                }
+            }
+            if (TFile.empty() || CidOfFile(TFile) != Taken) Why = "the node " + Taken + ", whose members are taken, is not found (or its file changed)";
+            else
+            {
+                std::string TStem = std::filesystem::path(TFile).stem().string();
+                while (!TStem.empty() && TStem.front() == '.') TStem.erase(0, 1);
+                const std::string TDelta = (std::filesystem::path(TFile).parent_path() / ((TStem.empty() ? std::string("unit") : TStem) + ".vgtz")).string();
+                if (!delta3::IsDelta(TDelta)) Why = "the node " + Taken + " has no delta beside it";
+                else
+                {
+                    std::vector<std::string> Leave;
+                    if (M.contains("LEAVE") && M["LEAVE"].is_array()) for (const auto &Lv : M["LEAVE"]) if (Lv.is_string()) Leave.push_back(Lv.get<std::string>());
+                    std::ifstream In(TFile, std::ios::binary);
+                    std::string RErr;
+                    //(where two takes place a file at one path, the later take's is the file: 25.1, later wins)
+                    std::map<std::string, std::pair<size_t, nlohmann::ordered_json>> Placed;
+                    std::vector<bool> Gave(Takes.size(), false);
+                    const bool Read = Node10::MembersTaken(In, Takes, Leave, [&](const std::string &P, uint64_t Size, const std::string &C, const std::string &A, size_t Tk) {
+                        Gave[Tk] = true;
+                        if (P.empty()) { if (Why.empty()) Why = Takes[Tk].first + " is one member, and its place names no file"; return; }
+                        auto [It, New] = Placed.try_emplace(P, Tk, nlohmann::ordered_json());
+                        if (!New && It->second.first > Tk) return;
+                        It->second = { Tk, nlohmann::ordered_json::array({ P, Size, C, 0, A }) };
+                    }, RErr);
+                    if (!Read && Why.empty()) Why = "the node " + Taken + " does not read: " + RErr;
+                    for (size_t Tk = 0; Tk < Takes.size() && Why.empty(); ++Tk) if (!Gave[Tk]) Why = "the node " + Taken + " lists no member under " + Takes[Tk].first;
+                    for (auto &[P, V] : Placed) F.push_back(std::move(V.second));
+                    J["delta"] = TDelta; J["deltaNode"] = Taken;
+                }
+            }
+            D3 = false;                                                // (the files are listed: nothing below reads the node's own list)
+            if (!Why.empty()) LogErr("ManifestModel::MakeVfsSpecLayer", "the members taken by " + Source + " do not list: " + Why);
+        }
+        else
+        {
+        List = Node10Listing(Source, Sel.value("NODE", std::string()), Sel.value("SUB", -1), Sel.value("PART", 0), Why, D3);
         if (!Why.empty()) LogErr("ManifestModel::MakeVfsSpecLayer", "the files of " + Source + " do not list: " + Why);
         if (D3) { J["delta"] = Delta; J["deltaNode"] = Sel.value("NODE", std::string()); }
+        }
         for (const auto &[P, V] : List.items())
         {
             if (D3 && V.is_array() && V.size() >= 4 && V.back().is_string() && V[V.size() - 2].is_number_unsigned()) F.push_back({ P, V[0], V[1], V[V.size() - 2], V.back() });

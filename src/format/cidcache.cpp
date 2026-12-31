@@ -932,7 +932,7 @@ struct Pkg
         if (P == NodePath.end()) { Err = "no node " + Node + " in the folder"; return nullptr; }
         if (Depth > 4096) { Err = "a TAKE chain over 4096 deep"; return nullptr; }
         std::ifstream In(P->second, std::ios::binary);
-        const json J = json::parse(std::string(std::istreambuf_iterator<char>(In), {}), nullptr, false);
+        const json J = Node10::ParseFlat(std::string(std::istreambuf_iterator<char>(In), {}));   // (its files by address)
         if (!J.is_object()) { Err = P->second + ": not a node"; return nullptr; }
         std::map<std::string, std::string> M;
         if (J.contains("TAKE") && J["TAKE"].is_object())

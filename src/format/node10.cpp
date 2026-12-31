@@ -96,16 +96,50 @@ bool IsFileValue(const ordered_json &V)
     return true;
 }
 
-std::string CheckFiles(const ordered_json &F, const std::string &Where)
+//A container's contents (25.3): members [size, CID], folders of members, inner containers' contents, null
+std::string CheckMembers(const ordered_json &T, const std::string &At)
 {
-    if (!F.is_object()) return Where + "FILES is an object";
-    for (const auto &[K, V] : F.items())
+    std::string Last;                                                  // (in the order of their addresses, each once: 25.3)
+    for (const auto &[K, V] : T.items())
     {
+        if (const std::string Why = MemberKeyFault(K); !Why.empty()) return "'" + At + "': '" + K + "': " + Why;
+        const bool Inner = K.find('#') != std::string::npos;
+        const std::string Sorts = V.is_object() ? K + (Inner ? ':' : '/') : K;
+        if (!Last.empty() && !(Last < Sorts)) return "'" + At + "': '" + K + "': a container's members are written in the order of their addresses, each once";
+        if (V.is_object() && !Inner && Last == K) return "'" + At + "': '" + K + "': a member and a folder of members of one name";
+        Last = Sorts;
+        if (V.is_object()) { if (const std::string Why = CheckMembers(V, At + (At.back() != ':' ? "/" : "") + K + (Inner ? ":" : "")); !Why.empty()) return Why; continue; }
+        if (Inner) return "'" + At + "': '" + K + "': a container's contents are a tree";
+        if (V.is_null()) continue;
+        if (!V.is_array() || V.size() != 2 || !V[0].is_number_unsigned() || !V[1].is_string() || V[1].get<std::string>().empty())
+            return "'" + At + "': '" + K + "': a member is [size, CID], a folder of members, or null";
+    }
+    return std::string();
+}
+
+//FILES is a tree (25.3): At is the address of the folder T is ("" the root)
+std::string CheckTree(const ordered_json &T, const std::string &At, const std::string &Where)
+{
+    for (const auto &[K, V] : T.items())
+    {
+        const std::string A = At.empty() ? K : At + "/" + K;
+        if (K == ".")
+        {
+            if (At.empty() || !V.is_null()) return Where + "FILES '" + A + "': \".\" is null, inside a folder (what the parents gave there is removed first)";
+            continue;
+        }
         const size_t H = K.find('#');
-        const std::string Path = K.substr(0, H);
-        if (const std::string Why = PathFault(Path); !Why.empty()) return Where + "FILES '" + K + "': " + Why;
+        const std::string Name = K.substr(0, H);
+        if (Name.find('/') != std::string::npos) return Where + "FILES '" + A + "': a key is one name (FILES is a tree of folders, 25.3)";
+        if (const std::string Why = PathFault(Name); !Why.empty()) return Where + "FILES '" + A + "': " + Why;
         std::string Plain;
-        if (!Unescape(Path, Plain)) return Where + "FILES '" + K + "': a bad escape, or a '/' inside a name";
+        if (!Unescape(Name, Plain)) return Where + "FILES '" + A + "': a bad escape, or a '/' inside a name";
+        if (H != std::string::npos && IsContents(K))
+        {
+            if (!V.is_object()) return Where + "FILES '" + A + "': a container's contents are a tree of its members";
+            if (const std::string Why = CheckMembers(V, A + ":"); !Why.empty()) return Where + "FILES " + Why;
+            continue;
+        }
         if (H != std::string::npos)
         {
             const std::string U = K.substr(H + 1);
@@ -113,17 +147,28 @@ std::string CheckFiles(const ordered_json &F, const std::string &Where)
             const std::string Enc = U.substr(0, C);
             bool EncOk = !Enc.empty();
             for (char X : Enc) if (!((X >= 'A' && X <= 'Z') || (X >= '0' && X <= '9') || X == '_')) EncOk = false;
-            if (!EncOk) return Where + "FILES '" + K + "': an encoding is [A-Z0-9_]+";
-            if (U.find('#') != std::string::npos) return Where + "FILES '" + K + "': an address inside a member is not built yet";
-            if (!V.is_object() || !V.contains("MODE") || !V["MODE"].is_string()) return Where + "FILES '" + K + "': an edit is its op (with its MODE)";
+            if (!EncOk) return Where + "FILES '" + A + "': an encoding is [A-Z0-9_]+";
+            if (U.find('#') != std::string::npos) return Where + "FILES '" + A + "': an address inside a member is not built yet";
+            if (!V.is_object() || !V.contains("MODE") || !V["MODE"].is_string()) return Where + "FILES '" + A + "': an edit is its op (with its MODE)";
             continue;
         }
         if (V.is_null() || IsFileValue(V)) continue;
         if (V.is_object() && V.empty()) continue;                                  // a folder that exists empty
-        if (V.is_object() && V.size() == 1 && V.contains("LINK") && V["LINK"].is_string() && !V["LINK"].get<std::string>().empty()) continue;
-        return Where + "FILES '" + K + "': a file is [size, CID] (or [size, CID, mode]), null, {} or {\"LINK\": target}";
+        if (V.is_object() && V.size() == 1 && V.contains("LINK") && V["LINK"].is_string())
+        {
+            if (V["LINK"].get<std::string>().empty()) return Where + "FILES '" + A + "': a link names its target";
+            continue;
+        }
+        if (V.is_object()) { if (const std::string Why = CheckTree(V, A, Where); !Why.empty()) return Why; continue; }
+        return Where + "FILES '" + A + "': a file is [size, CID] (or [size, CID, mode]), null, a folder {…}, {} or {\"LINK\": target}";
     }
     return std::string();
+}
+
+std::string CheckFiles(const ordered_json &F, const std::string &Where)
+{
+    if (!F.is_object()) return Where + "FILES is an object";
+    return CheckTree(F, std::string(), Where);
 }
 
 std::string CheckTake(const ordered_json &T, const std::string &Where)
@@ -158,7 +203,7 @@ std::string CheckTake(const ordered_json &T, const std::string &Where)
             //a false is a path as any other: it becomes a NODE layer's LEAVE and a mount's hidden place
             if (!V.get<bool>() && S != std::string::npos && K.compare(S + 1, 6, "FILES/") == 0)
             {
-                const std::string P = K.substr(S + 7);
+                const std::string P = K.substr(S + 7).substr(0, K.substr(S + 7).find('#'));   // (what is inside a container is its members' names)
                 if (const std::string Why = PathFault(P); !Why.empty()) return Where + "TAKE '" + K + "': " + Why;
                 std::string U; if (!Unescape(P, U)) return Where + "TAKE '" + K + "': a bad escape";
             }
@@ -322,6 +367,7 @@ bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, cons
             if (V.is_array()) { bool First = true; for (const auto &E : V) { Entries.push_back({ K, &E }); Fresh.push_back(!First); First = false; } }
             else { Entries.push_back({ K, &V }); Fresh.push_back(false); }
         }
+        bool MemberRun = false;                                          // (the last layer written is a list of members still being added to)
         for (size_t Ei = 0; Ei < Entries.size(); ++Ei)
         {
             const std::string &K = Entries[Ei].first; const ordered_json &V = *Entries[Ei].second;
@@ -333,6 +379,47 @@ bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, cons
             const std::string Addr = S == std::string::npos ? std::string() : K.substr(S + 1);
             const std::string W = V.is_object() ? Str(V["WHEN"]) : std::string();
             const std::string At = V.is_string() ? V.get<std::string>() : V.is_object() ? Str(V.value("AT", ordered_json())) : std::string();
+            //An address inside a container (25.4; USER 31 December 2026: "the next node takes that and places it at a
+            //path", "taking a directory takes all inside it"): the members under it, placed as files. A list of this
+            //node's own: which members it holds is read from the taken node's file at launch, their bytes from that
+            //node's delta. What the same TAKE leaves out below the address (false) is its LEAVE.
+            if (Addr.rfind("FILES/", 0) == 0 && Addr.find('#') != std::string::npos)
+            {
+                Flush();
+                if (At != "FILES" && At.rfind("FILES/", 0) != 0) { Err = "TAKE '" + K + "': what is taken out of a container is placed at a path (\"FILES/…\")"; return false; }
+                std::string Q;
+                if (!Unescape(At.size() > 6 ? At.substr(6) : std::string(), Q)) { Err = "TAKE '" + K + "': a bad escape in its place"; return false; }
+                size_t Cut = 0;                                              // (the place's root: up to its last part holding a variable)
+                for (size_t A = 0, B; A < Q.size(); A = B + 1)
+                {
+                    B = Q.find('/', A);
+                    if (B == std::string::npos) B = Q.size();
+                    if (HasVar(Q.substr(A, B - A))) Cut = B;
+                }
+                const std::string Root = Q.substr(0, Cut), Rel = Cut >= Q.size() ? std::string() : Q.substr(Cut ? Cut + 1 : 0);
+                const std::string Target2 = Root.empty() ? std::string("FILES") : "FILES/" + Root;
+                const std::string When2 = !W.empty() ? (When.empty() ? W : "(" + When + ")&&(" + W + ")") : When;
+                //(a run of takes out of one node's containers into one root, under one condition, is one list: a launch
+                //then reads that node's file once for all of them)
+                const bool Joins = !Out.empty() && Out.back().contains("MEMBERS") && Out.back()["MEMBERS"].value("NODE", std::string()) == C
+                                   && Out.back().value("TARGET", std::string()) == Target2 && Out.back().value("WHEN", std::string()) == When2 && MemberRun;
+                if (!Joins)
+                {
+                    ordered_json M = { {"NODE", C}, {"TAKES", ordered_json::array()} };
+                    ordered_json Leave = ordered_json::array();
+                    if (const auto Fs = Falses.find(C); Fs != Falses.end())
+                        for (const std::string &A : Fs->second) if (A.rfind("FILES/", 0) == 0 && A.find('#') != std::string::npos) Leave.push_back(A.substr(6));
+                    if (!Leave.empty()) M["LEAVE"] = std::move(Leave);
+                    ordered_json L = { {"CIDS", File}, {"SUB", Sub}, {"PART", 0}, {"MEMBERS", std::move(M)} };
+                    L["TARGET"] = Target2;
+                    if (!When2.empty()) L["WHEN"] = When2;
+                    Out.push_back(std::move(L));
+                }
+                Out.back()["MEMBERS"]["TAKES"].push_back(ordered_json::array({ Addr.substr(6), Served(Rel) }));
+                MemberRun = true;
+                continue;
+            }
+            MemberRun = false;
             //an address taken inside what the same node's TAKE leaves out (the most specific entry decides) is a layer
             //of its own: the run around it leaves the outer address out, and this brings it back
             const auto F = Falses.find(C);
@@ -374,18 +461,19 @@ bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, cons
     //file's own). A null file that its own edits write whole is not removed first.
     if (J.contains("FILES"))
     {
+        const FlatList Files = FlatFiles(J["FILES"]);                       // (its addresses: every rule below is by address)
         std::set<std::string> Edited;
-        for (const auto &[K, V] : J["FILES"].items()) if (K.find('#') != std::string::npos) Edited.insert(K.substr(0, K.find('#')));
+        for (const auto &[K, V] : Files) if (K.find('#') != std::string::npos) Edited.insert(K.substr(0, K.find('#')));
         std::string Run; ordered_json Ops = ordered_json::array();
         const auto FlushEdits = [&]() { if (!Run.empty()) Push({ {"EDIT", Ops}, {"TARGET", "FILES/" + Run} }); Run.clear(); Ops = ordered_json::array(); };
-        for (const auto &[K, V] : J["FILES"].items())
+        for (const auto &[K, V] : Files)
         {
             if (K.find('#') != std::string::npos || !V.is_null() || Edited.count(K)) continue;
             std::string P; Unescape(K, P);
             Push({ {"EDIT", ordered_json::array({ { {"MODE", "Delete"} } })}, {"TARGET", "FILES/" + P} });
         }
         std::vector<std::string> Roots; std::set<std::string> Seen;
-        for (const auto &[K, V] : J["FILES"].items())
+        for (const auto &[K, V] : Files)
         {
             if (K.find('#') != std::string::npos || V.is_null()) continue;
             std::string P; Unescape(K, P);
@@ -402,7 +490,7 @@ bool LowerBranches(const ordered_json &J, const std::string &When, int Sub, cons
             L["TARGET"] = R.empty() ? std::string("FILES") : "FILES/" + R;
             Push(std::move(L));
         }
-        for (const auto &[K, V] : J["FILES"].items())
+        for (const auto &[K, V] : Files)
         {
             const size_t H = K.find('#');
             if (H == std::string::npos) continue;
@@ -530,7 +618,13 @@ std::string Check(const ordered_json &J)
                 for (const auto &[K2, V2] : T->items())
                 {
                     if (V2 == false || K2 == "." || K2.substr(0, K2.find('/')) != C) continue;
-                    if (K2.find('/') != std::string::npos) { Covered = Covered || Below(A, K2.substr(S + 1)); continue; }
+                    if (K2.find('/') != std::string::npos)
+                    {
+                        const std::string O2 = K2.substr(S + 1);                    // (inside a container: its names as written)
+                        const bool Member = O2.find('#') != std::string::npos && Under(A, O2);
+                        Covered = Covered || Member || Below(A, O2);
+                        continue;
+                    }
                     bool Here = false;                                          // a whole take where the node's files go
                     if (V2.is_array()) { for (const auto &E : V2) Here |= AtRoot(E); } else Here = AtRoot(V2);
                     Covered = Covered || Here;
@@ -546,7 +640,8 @@ std::string Check(const ordered_json &J)
                 if (S == std::string::npos || V == false) continue;            // a leave-out is no take (25.2)
                 if (Whole.count(K.substr(0, S))) return "TAKE '" + K + "': a node taken whole and an address of it too is not built yet";
                 const std::string At = V.is_string() ? V.get<std::string>() : V.is_object() && V.contains("AT") ? V["AT"].get<std::string>() : std::string();
-                if (At == "FILES") return "TAKE '" + K + "': an address is placed at a path under FILES, not FILES itself";
+                if (At == "FILES" && K.find('#') == std::string::npos) return "TAKE '" + K + "': an address is placed at a path under FILES, not FILES itself";
+                if (K.find('#') != std::string::npos && K.compare(S + 1, 6, "FILES/") == 0 && At.empty()) return "TAKE '" + K + "': what is taken out of a container is placed at a path (it has none of its own)";
             }
     }
     if (J.contains("NOTES"))
@@ -609,7 +704,7 @@ std::vector<std::string> Roots(const ordered_json &J, int Sub)
     std::vector<std::string> Out; std::set<std::string> Seen;
     const ordered_json *F = FilesOf(J, Sub);
     if (!F) return Out;
-    for (const auto &[K, V] : F->items())
+    for (const auto &[K, V] : FlatFiles(*F))
     {
         if (K.find('#') != std::string::npos || V.is_null()) continue;
         std::string P; Unescape(K, P);
@@ -626,7 +721,7 @@ std::map<std::string, uint64_t> EntryNumbers(const ordered_json &J)
     std::map<std::string, uint64_t> Out;
     auto Add = [&](const ordered_json *F, int Sub) {
         if (!F) return;
-        for (const auto &[K, V] : F->items())
+        for (const auto &[K, V] : FlatFiles(*F))
             if (V.is_array() && V.size() >= 2 && V[0].is_number_integer() && V[1].is_string()) Out.emplace(FileAddress(Sub, K), 0);
     };
     Add(FilesOf(J, -1), -1);
@@ -643,7 +738,7 @@ bool Listing(const ordered_json &J, int Sub, int Part, ordered_json &Out, std::s
     const auto Rs = Roots(J, Sub);
     if (!F || Part < 0 || static_cast<size_t>(Part) >= Rs.size()) { Err = "the node has no list " + std::to_string(Sub) + "/" + std::to_string(Part); return false; }
     const std::string &Root = Rs[static_cast<size_t>(Part)];
-    for (const auto &[K, V] : F->items())
+    for (const auto &[K, V] : FlatFiles(*F))
     {
         if (K.find('#') != std::string::npos || V.is_null()) continue;
         std::string P; if (!Unescape(K, P)) continue;

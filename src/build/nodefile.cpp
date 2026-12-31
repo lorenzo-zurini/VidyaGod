@@ -11,6 +11,9 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <cstdlib>
+#include <map>
+#include <fstream>
 
 // THE NODE of a commit: given whole (a repack: every CID it names must be made), or built from the source: its state
 // (every entry by its gen 10 address), what it lists (all of it, or the diff from its parent) and its facts. And what
@@ -39,7 +42,7 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
     std::string &Bytes = Out->Bytes;
     if (!O.NodeBytes.empty())
     {
-        const ojson Given = ojson::parse(O.NodeBytes, nullptr, false);
+        const ojson Given = Node10::ParseFlat(O.NodeBytes);
         if (Given.is_discarded() || !Node10::Is(Given)) return Fail(Label + ": the node given is not a gen 10 node");
         std::unordered_set<std::string_view> Made;
         for (const Part &X : P.Parts) if (!X.Dropped) Made.insert(X.Cid);
@@ -120,6 +123,8 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
             if (Facts.contains(K)) Node[K] = Facts[K];
         for (const char *K : { "VARIANT", "COMMENT", "SECTION" })                  // (these sit before FILES: rebuilt in order)
             if (Facts.contains(K)) { ojson N2; N2["LABEL"] = Node["LABEL"]; N2[K] = Facts[K]; for (auto It = Node.begin(); It != Node.end(); ++It) if (It.key() != "LABEL") N2[It.key()] = It.value(); Node = std::move(N2); }
+        std::string NestWhy;                                               // (its files a tree, as a node is written)
+        if (!Node10::NestNode(Node, NestWhy)) return Fail("the node is not valid gen 10: " + NestWhy);
         if (const std::string Why = Node10::Check(Node); !Why.empty()) return Fail("the node is not valid gen 10: " + Why);
         Bytes = Node10::Canonical(Node);
     }
@@ -127,7 +132,7 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
 
     // ---- what it lists, each at its address (Node10::FileAddress): its own FILES, and each WHEN branch's. The node as
     // written (its order: a branch's number is its place).
-    const ojson NO = ojson::parse(Bytes, nullptr, false);
+    const ojson NO = Node10::ParseFlat(Bytes);
     {
         auto Add = [&](const ojson &Fs, int Sub) {
             if (!Fs.is_object()) return;
@@ -224,6 +229,105 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
         else Store->Put(KeyOf(KindNode, PackageKey(Package, "plain3", T)), "1");
     }
     Out->Plain = Plain;
+    return true;
+}
+
+
+// The node as it is written to the package: the node MakeNode made (its files; no member) with, under each container
+// the commit opened, the members the record's walk found (USER 31 December 2026: "the members describe the state so
+// they should be in the node"). The list is in address order, so each container's members are one stretch of it, and
+// they are written from the list to the node's file as they are read: neither is ever held whole.
+bool FinishNode(NodeOf *Node, const std::string &Members, const std::string &Work, std::string *Error)
+{
+    auto Fail = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
+    ojson Tree;
+    std::string Err;
+    if (!Node10::Read(Node->Bytes, &Tree, nullptr, Err)) return Fail("the node does not read: " + Err);
+    if (!Node10::NestNode(Tree, Err)) return Fail("the node: " + Err);
+    // ---- each container's stretch of the list, by its contents' address ("<file>#<ENC>")
+    struct Run { uint64_t At = 0, End = 0; bool Used = false; };
+    std::map<std::string, Run> Runs;
+    {
+        std::ifstream In(Members, std::ios::binary);
+        if (!In) return Fail(Members + ": cannot be read back");
+        std::string L, Cur;
+        Run *R = nullptr;
+        uint64_t Pos = 0;
+        while (std::getline(In, L))
+        {
+            const size_t H = L.find('#');
+            const size_t C = H == std::string::npos ? H : L.find(':', H);
+            if (C == std::string::npos || L.find('\t') < C) return Fail("the list of members holds a line that is none: " + L.substr(0, 200));
+            if (!R || Cur.size() != C || L.compare(0, C, Cur) != 0)
+            {
+                Cur = L.substr(0, C);
+                const auto [It, New] = Runs.try_emplace(Cur);
+                if (!New) return Fail(Cur + ": its members are not together in the record's order");
+                R = &It->second;
+                R->At = Pos;
+            }
+            Pos += L.size() + 1;
+            R->End = Pos;
+        }
+    }
+    for (const auto &[A, R] : Runs) if (!Node10::AddContents(Tree, A, Err)) return Fail("the node: " + Err);
+    // ---- written
+    const std::string Path = Work + "/node.json";
+    {
+        std::ofstream Out(Path, std::ios::binary | std::ios::trunc);
+        std::ifstream In(Members, std::ios::binary);
+        if (!Out || !In) return Fail(Path + ": cannot be written");
+        struct From : Node10::ContentsSource
+        {
+            std::map<std::string, Run> &Runs;
+            std::ifstream &In;
+            const std::string &Members;
+            From(std::map<std::string, Run> &R, std::ifstream &I, const std::string &M) : Runs(R), In(I), Members(M) {}
+            std::vector<std::string> Of(const std::string &File) override
+            {
+                std::vector<std::string> Encs;
+                for (auto It = Runs.lower_bound(File + "#"); It != Runs.end() && It->first.size() > File.size() && It->first.compare(0, File.size(), File) == 0 && It->first[File.size()] == '#'; ++It)
+                    Encs.push_back(It->first.substr(File.size() + 1));
+                return Encs;
+            }
+            bool Write(const std::string &Address, std::ostream &O, std::string &E) override
+            {
+                const auto It = Runs.find(Address);
+                if (It == Runs.end()) { E = Address + ": the node lists contents the commit did not make"; return false; }
+                It->second.Used = true;
+                In.clear();
+                In.seekg(static_cast<std::streamoff>(It->second.At));
+                Node10::MemberTree T(O);
+                std::string L;
+                for (uint64_t Pos = It->second.At; Pos < It->second.End; Pos += L.size() + 1)
+                {
+                    if (!std::getline(In, L)) { E = Members + ": cut short"; return false; }
+                    const size_t T1 = L.find('\t'), T2 = T1 == std::string::npos ? T1 : L.find('\t', T1 + 1);
+                    if (T1 == std::string::npos || T1 <= Address.size()) { E = "the list of members holds a line that is none"; return false; }
+                    const std::string Member = L.substr(Address.size() + 1, T1 - Address.size() - 1);
+                    std::string Why;
+                    const bool Ok = T2 == std::string::npos ? T.Add(Member, true, 0, std::string(), Why)
+                                                            : T.Add(Member, false, std::strtoull(L.c_str() + T1 + 1, nullptr, 10), L.substr(T2 + 1), Why);
+                    if (!Ok) { E = Address + ": " + Why; return false; }
+                }
+                T.Finish();
+                return true;
+            }
+        } Contents(Runs, In, Members);
+        if (!Node10::Write(Out, Tree, &Contents, Err)) return Fail("the node: " + Err);
+        Out.flush();
+        if (!Out) return Fail(Path + ": the disk is full or failing");
+    }
+    for (const auto &[A, R] : Runs) if (!R.Used) return Fail(A + ": the commit made its members, and the node has no place for them");
+    // ---- its CID: of the file's bytes, read once more
+    {
+        std::ifstream In(Path, std::ios::binary);
+        if (!In) return Fail(Path + ": cannot be read back");
+        Node->Cid = Cid::OfContent([&](char *B, size_t N) { In.read(B, static_cast<std::streamsize>(N)); return static_cast<size_t>(In.gcount()); });
+    }
+    if (Node->Cid.empty()) return Fail(Path + ": no CID could be taken of it");
+    Node->File = Path;
+    Node->Bytes.clear();
     return true;
 }
 

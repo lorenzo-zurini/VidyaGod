@@ -1,6 +1,7 @@
 #include "plan.h"
 
 #include "delta3.h"
+#include "node10.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -45,7 +46,9 @@ void Push(std::vector<delta3::Piece> &Out, delta3::Piece &&X)
 
 } // namespace
 
-bool WriteRecord(const Plan &P, const BaseOf &Base, const NodeOf &Node, const Stream &S, const std::string &Work, std::string *Text,
+bool GoneWalk::Node10IsMember(std::string_view Addr) { return Node10::IsMemberAddress(Addr); }
+
+bool WriteRecord(const Plan &P, const BaseOf &Base, NodeOf &Node, const Stream &S, const std::string &Work, std::string *Text,
                  AnchorWriter &Index, std::map<std::string, std::pair<uint8_t, std::string>> *Kinds, std::vector<LaidAt> *Laid,
                  CommitResult &, std::string *Error, uint64_t MaxPieces)
 {
@@ -148,10 +151,25 @@ bool WriteRecord(const Plan &P, const BaseOf &Base, const NodeOf &Node, const St
         }
 
     // ---- the walk
-    const std::string TextPath = Work + "/RECORD.txt";
-    TextOut Out(TextPath);
-    if (Out.Bad) return Fail(TextPath + ": cannot be written");
-    Out.T = delta3::RecordHead(Head);
+    // (the entries first, in a file of their own: the head names the node by its CID, and the node lists the members
+    // this walk finds, so its CID is known only at the end)
+    const std::string TextPath = Work + "/RECORD.txt", BodyPath = Work + "/RECORD.body", MembersPath = Work + "/members.txt";
+    TextOut Out(BodyPath);
+    if (Out.Bad) return Fail(BodyPath + ": cannot be written");
+    TextOut Mem(MembersPath);
+    if (Mem.Bad) return Fail(MembersPath + ": cannot be written");
+    // a member of the node: one the record makes (its size and CID are the node's from here on), or one that is gone
+    // while its container stays (under a file or a member that is gone itself, it goes without saying)
+    GoneWalk Removed;
+    auto MemberMade = [&](std::string_view Addr, uint64_t Size, std::string_view Cid) {
+        Mem.T.append(Addr); Mem.T += '\t'; Mem.T += std::to_string(Size); Mem.T += '\t'; Mem.T.append(Cid); Mem.T += '\n';
+        if (Mem.T.size() >= (4u << 20)) Mem.Flush();
+    };
+    auto Gone = [&](std::string_view Addr) {
+        if (!Removed.Lists(Addr)) return;
+        Mem.T.append(Addr); Mem.T += "\t-\n";
+        if (Mem.T.size() >= (4u << 20)) Mem.Flush();
+    };
     auto KL = KindLines.begin();
     size_t Fi = 0, Si = 0;                                   // (the node's listed files; its state's lines)
     std::string Err;
@@ -212,7 +230,10 @@ bool WriteRecord(const Plan &P, const BaseOf &Base, const NodeOf &Node, const St
     };
     auto Entry = [&](const Part &X, bool Listed) -> bool {
         delta3::Entry E;
-        E.path = X.Addr; E.size = X.Size; E.cid = X.Cid; E.listed = Listed;
+        // (a member is listed by the node as a file is: FinishNode writes it there, with its size and CID)
+        const bool Member = !Listed && Node10::IsMemberAddress(X.Addr);
+        E.path = X.Addr; E.size = X.Size; E.cid = X.Cid; E.listed = Listed || Member;
+        if (Member) MemberMade(X.Addr, X.Size, X.Cid);
         std::vector<Piece> &Ps = E.m.pieces;
         switch (X.How)
         {
@@ -304,7 +325,7 @@ bool WriteRecord(const Plan &P, const BaseOf &Base, const NodeOf &Node, const St
                 else
                 {
                     Ok = Kinds_(Be.Addr, true);
-                    if (Ok) { delta3::Entry E; E.path.assign(Be.Addr); E.kind = 3; Out.Line(E); }
+                    if (Ok) { delta3::Entry E; E.path.assign(Be.Addr); E.kind = 3; Out.Line(E); Gone(Be.Addr); }
                 }
             }
             else
@@ -339,8 +360,26 @@ bool WriteRecord(const Plan &P, const BaseOf &Base, const NodeOf &Node, const St
         for (; Ok && Si < Node.State.size(); ++Si) if (Node.WantState && Node.State[Si].Kind == 0) { Err = Node.State[Si].Path + ": the node's state has it, its anchor does not"; Ok = false; }
     }
     if (!Ok) return Fail(Err.empty() ? std::string("the anchor index could not be written") : Err);
-    if (!Out.Close()) return Fail(TextPath + ": the disk is full or failing");
+    if (!Out.Close() || !Mem.Close()) return Fail(BodyPath + ": the disk is full or failing");
+    // ---- the node, with its members; then the record: its head, which names the node, and the entries
     std::string WErr;
+    if (!FinishNode(&Node, MembersPath, Work, &WErr)) return Fail(WErr);
+    Head.node = Node.Cid;
+    Index.SetNode(Node.Cid);
+    {
+        TextOut Whole(TextPath);
+        if (Whole.Bad) return Fail(TextPath + ": cannot be written");
+        Whole.T = delta3::RecordHead(Head);
+        std::FILE *Bf = std::fopen(BodyPath.c_str(), "rb");
+        if (!Bf) return Fail(BodyPath + ": cannot be read back");
+        std::string Buf(4u << 20, '\0');
+        for (size_t N; (N = std::fread(Buf.data(), 1, Buf.size(), Bf)) > 0;) { Whole.T.append(Buf.data(), N); Whole.Flush(); }
+        const bool ReadBad = std::ferror(Bf) != 0;
+        std::fclose(Bf);
+        if (ReadBad || !Whole.Close()) return Fail(TextPath + ": the disk is full or failing");
+    }
+    std::remove(BodyPath.c_str());
+    std::remove(MembersPath.c_str());
     if (!Index.Finish(&WErr)) return Fail(WErr);
     *Text = TextPath;
     return true;

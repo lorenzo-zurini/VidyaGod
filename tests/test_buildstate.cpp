@@ -209,7 +209,7 @@ TEST(a_child_commit_lists_only_what_its_build_changed)
     CHECK(Node10::Check(Node).empty());
     CHECK(Node["TAKE"].size() == 1 && Node["TAKE"].begin().key() == A.NodeCid);
     CHECK(Node["FILES"]["old.cfg"].is_null());
-    CHECK(Node["FILES"]["data/f7.txt"].size() == 3);
+    CHECK(Node["FILES"]["data"]["f7.txt"].size() == 3);
 
     // resolved, the child is exactly the folder: the same state a whole commit of v2 gets
     CHECK(Build::CommitFolder(V2, R + "/whole", "Game 1.1", S.get(), &Whole, &Err));

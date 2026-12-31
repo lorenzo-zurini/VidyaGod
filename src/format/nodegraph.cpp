@@ -65,16 +65,23 @@ bool DenseLikeANode(const std::string &S)
     return Values <= S.size() / 8 + 4096;
 }
 
+//How deep a gen 10 node may nest: its files are a tree of folders, and a container's members a tree inside it (the
+//readers of a node go down it by recursion; 64, the bound of everything else, is less than a deep folder).
+constexpr int kNode10Depth = 1024;
+
 //The gen 10 checks over bytes whose CID was checked: nesting, density, one parse, a gen 10 node in its canonical form.
 bool Gen10Checks(const std::string &Bytes, nlohmann::ordered_json &J, std::string *Error)
 {
     const auto No = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
-    if (!JsonDepthWithinLimit(Bytes, 64)) return No("nested too deep");
+    if (!JsonDepthWithinLimit(Bytes, kNode10Depth)) return No("nested too deep");
     if (!DenseLikeANode(Bytes)) return No("denser than any node (a value every few bytes)");
-    J = nlohmann::ordered_json::parse(Bytes, nullptr, false);
-    if (J.is_discarded() || !J.is_object()) return No("not a JSON object");
+    // (one pass, its members checked as they go by and never held: J is the node without its containers' contents)
+    std::string RErr;
+    bool Canonical = false;
+    if (!Node10::Read(Bytes, &J, nullptr, RErr, &Canonical)) return No("not a well-formed node: " + RErr);
+    if (!J.is_object()) return No("not a JSON object");
     if (!Node10::Is(J)) return No("not a gen 10 node");
-    if (Node10::Canonical(J) != Bytes) return No("not in canonical form (compact, its keys as written)");
+    if (!Canonical) return No("not in canonical form (compact, its keys as written)");
     if (const std::string Why = Node10::Check(J); !Why.empty()) return No("not a well-formed node: " + Why);
     return true;
 }
@@ -169,16 +176,28 @@ static std::vector<std::string> IntraTreeDeps(const nlohmann::ordered_json &Node
 
 nlohmann::ordered_json ReadNodeBytes(const std::string &Bytes, const std::string &FileName, const std::string &Path)
 {
-    nlohmann::ordered_json J = ParseBounded(Bytes);
-    if (J.is_discarded() || !J.is_object()) return J;
-    if (J.contains("LAYERS")) { J.erase("GEN10"); return J; }       // gen 9: a marker only the reader below writes
-    if (!Node10::Is(J)) return J;
+    //A gen 10 node is read in one pass that never holds its containers' members (FILES is a tree since 31 December 2026:
+    //a node of a million members is its few hundred files to a launch). Anything else is read as it always was.
+    nlohmann::ordered_json J;
+    bool Canonical = false;
+    std::string RErr;
+    if (!JsonDepthWithinLimit(Bytes, kNode10Depth) || !Node10::Read(Bytes, &J, nullptr, RErr, &Canonical) || !Node10::Is(J))
+    {
+        // (what the one pass refused is parsed whole only when it is small: a node of any other generation is; a gen 10
+        // node of a million members that the pass refused is not held whole to be told so again)
+        if (Bytes.size() > (64u << 20)) return nlohmann::ordered_json(nlohmann::ordered_json::value_t::discarded);
+        J = ParseBounded(Bytes);
+        if (J.is_discarded() || !J.is_object()) return J;
+        if (J.contains("LAYERS")) { J.erase("GEN10"); return J; }   // gen 9: a marker only the reader below writes
+        if (!Node10::Is(J)) return J;
+        Canonical = Node10::Canonical(J) == Bytes;
+    }
     //Gen 10: its CID is its bytes' (as written, which must be its canonical form); lowered to gen 9 layers here, so
     //nothing downstream holds its file list (its CIDS layers name this file instead), the CID kept as its handle.
     const std::string Cid = Cid::OfContent([&, At = size_t(0)](char *B, size_t N) mutable {
         const size_t K = std::min(N, Bytes.size() - At); std::memcpy(B, Bytes.data() + At, K); At += K; return K; });
     std::string Err;
-    if (Node10::Canonical(J) != Bytes) Err = "not in canonical form (compact, its keys as written)";
+    if (!Canonical) Err = "not in canonical form (compact, its keys as written)";
     nlohmann::ordered_json L = Err.empty() ? Node10::Lower(J, FileName, Err) : nlohmann::ordered_json();
     if (L.is_null()) { L = { {"LAYERS", nlohmann::ordered_json::array()} }; if (J.contains("LABEL") && J["LABEL"].is_string()) L["LABEL"] = J["LABEL"]; }
     nlohmann::ordered_json M = { {"CID", Cid}, {"FILE", FileName} };

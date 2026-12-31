@@ -177,7 +177,7 @@ std::string CheckLayer(const ordered_json &L)
         {"DELTA", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"DIR",   {"TARGET"}},
         {"CODED", {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "NAME", "SIDES", "DECODED"}},
         {"VIEW",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES", "DESCRIPTION", "SIDES"}},
-        {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"CIDS", {"TARGET", "SUB", "PART"}}, {"MAP", {"TARGET", "PART"}},
+        {"TREE",  {"SOURCE", "SIZE", "TARGET", "BASE_SOURCES"}}, {"CIDS", {"TARGET", "SUB", "PART", "MEMBERS"}}, {"MAP", {"TARGET", "PART"}},
         {"NODE",  {"TAKE", "TARGET", "LEAVE"}}, {"EDIT", {"TARGET"}}, {"REG", {"ARCH", "KEY"}},
         {"VARS", {}}, {"ENV", {}}, {"DLL", {}}, {"EXEC", {}}, {"KEEP", {}}, {"INTO", {"TAKE", "RECOMMENDED"}},
     };
@@ -728,6 +728,7 @@ nlohmann::ordered_json LowerNode(const nlohmann::ordered_json &J, const std::str
                                     L.value("DESCRIPTION", ordered_json()), Str(L.value("NAME", ordered_json())), ordered_json(),
                                     L.contains("DECODED") && L["DECODED"].is_boolean() && L["DECODED"].get<bool>()));
             if (T == "CIDS") Ops.back()["CIDS"] = { {"SUB", L.value("SUB", -1)}, {"PART", L.value("PART", 0)}, {"NODE", NodeId} };
+            if (T == "CIDS" && L.contains("MEMBERS")) Ops.back()["CIDS"]["MEMBERS"] = L["MEMBERS"];   // (members taken out of a container of another node)
             if (T == "MAP") Ops.back()["MAP"] = { {"PART", L.value("PART", 0)}, {"NODE", NodeId} };
         }
         else if (T == "EDIT")

@@ -215,20 +215,31 @@ TEST(a_delta3_of_another_node_or_with_a_delta_gone_is_refused_and_says_which)
 // ---------------------------------------------------------------------------------------------------------------
 // The builder's last steps (plan.h): a version's parts resolved, and its record and anchor index written from them.
 #include "plan.h"
+#include "cid.h"
+#include <cstring>
 #include <fstream>
 #include <zstd.h>
 
 namespace {
+//The CID of a node file's bytes, as the library takes it (Cid::OfContent): what a record's "node" line must name.
+std::string Cid3(const std::string &B)
+{
+    size_t At = 0;
+    return Cid::OfContent([&](char *O, size_t N) { const size_t K = std::min(N, B.size() - At); std::memcpy(O, B.data() + At, K); At += K; return K; });
+}
 std::string Unz3(const std::string &Z)
 {
     std::string O(static_cast<size_t>(ZSTD_getFrameContentSize(Z.data(), Z.size())), '\0');
     ZSTD_decompress(O.data(), O.size(), Z.data(), Z.size());
     return O;
 }
-// One version made with the builder's own steps: its parts named, resolved over its base, the stored ones given the
-// pieces the stream step would give them, then the record and the index written.
+// One version made with the builder's own steps: its node as the commit made it (NodeBytes: without the members of its
+// containers), its parts named, resolved over its base, the stored ones given the pieces the stream step would give
+// them, then the record and the index written. The record's walk finds the members and FinishNode writes the node with
+// them (NodeFile), whose CID (Node.Cid) the record's head and the index name: a node's CID is never given, it is taken.
 struct V3
 {
+    std::string NodeBytes, NodeFile;
     Build::Plan P;
     Build::BaseOf Base;
     Build::NodeOf Node;
@@ -237,9 +248,8 @@ struct V3
     std::string RecordZ, Ix, Err;
     std::vector<Build::LaidAt> Laid;
     uint64_t MaxPieces = 0;
-    explicit V3(const fs::path &D, const std::string &NodeCid, const std::string &BaseIx = std::string()) : Dir(D)
+    explicit V3(const fs::path &D, const std::string &Bytes, const std::string &BaseIx = std::string()) : NodeBytes(Bytes), Dir(D)
     {
-        Node.Cid = NodeCid;
         if (!BaseIx.empty()) Base.Ix = Build::Anchor::Open(BaseIx, &Err);
     }
     uint32_t Part(const std::string &Addr, const std::string &Cid, uint64_t Size)
@@ -256,6 +266,7 @@ struct V3
         for (uint32_t I : P.Order) if (P.Parts[I].How == Build::Part::Stored && P.Parts[I].Size) { S.Parts.push_back(I); S.At.push_back(At); At += P.Parts[I].Size; }
         S.At.push_back(At);
         Ix = (Dir / (Name + ".idx")).string();
+        Node.Bytes = NodeBytes; Node.Cid.clear(); Node.File.clear(); NodeFile.clear();   // (as MakeNode leaves it: no CID yet)
         Build::AnchorWriter W(Ix, Node.Cid);
         std::string TextPath;
         std::map<std::string, std::pair<uint8_t, std::string>> Kinds;
@@ -266,6 +277,7 @@ struct V3
         for (uint32_t I : P.Order) if (P.Parts[I].How == Build::Part::Stored && P.Parts[I].Size) { S.Parts.push_back(I); S.At.push_back(At); At += P.Parts[I].Size; }
         S.At.push_back(At);
         if (!Build::WriteRecord(P, Base, Node, S, Dir.string(), &TextPath, W, &Kinds, &Laid, R, &Err, MaxPieces)) return false;
+        { std::ifstream Nf(Node.File, std::ios::binary); NodeFile.assign((std::istreambuf_iterator<char>(Nf)), {}); }
         std::ifstream F(TextPath, std::ios::binary);
         const std::string Text((std::istreambuf_iterator<char>(F)), {});
         RecordZ.assign(ZSTD_compressBound(Text.size()), '\0');     // (as a delta holds it: one frame that says its size)
@@ -278,7 +290,11 @@ struct V3
 struct Built3
 {
     fs::path Dir = Fresh3("built-steps");
-    V3 Root{ Dir, "bafkreiroot" };
+    //the two nodes, as their files must be (neither has a member: written as the commit made them), and their CIDs
+    const std::string RootNode = R"({"LABEL":"root","FILES":{"a.txt":[5,"cidA"],"b.txt":[5,"cidB"]}})", RootCid = Cid3(RootNode);
+    const std::string ChildNode = R"({"LABEL":"child","TAKE":{")" + RootCid + R"(":true},"FILES":{"a.txt":[6,"cidA2"],"b.txt":null,"c.txt":[5,"cidB"],"d.txt":[6,"cidA2"]}})";
+    const std::string ChildCid = Cid3(ChildNode);
+    V3 Root{ Dir, RootNode };
     std::unique_ptr<V3> Child;
     std::string Err;
     bool Ok = false;
@@ -290,7 +306,7 @@ struct Built3
         Root.P.SetPieces(A, { { Build::Piece::New, 0, 0, 5 } });
         Root.P.SetPieces(B, { { Build::Piece::New, 0, 5, 10 } });
         if (!Root.Write("v0")) { Err = Root.Err; return; }
-        Child = std::make_unique<V3>(Dir, "bafkreichild", Root.Ix);
+        Child = std::make_unique<V3>(Dir, ChildNode, Root.Ix);
         const uint32_t A2 = Child->Part("a.txt", "cidA2", 6);
         Child->Part("c.txt", "cidB", 5);
         Child->Part("d.txt", "cidA2", 6);
@@ -311,7 +327,10 @@ TEST(a_commit_becomes_a_delta3_whose_record_names_only_new_bytes_and_its_base_by
     CHECK(B.Ok);
     CHECK_EQ(B.Err, std::string());
     if (!B.Ok) return;
-    CHECK_EQ(Unz3(B.Root.RecordZ), std::string("VGDELTA 3\nnode\tbafkreiroot\nroot\n\na.txt\t=\tnew\t0..5\nb.txt\t=\tnew\t5..10\n"));
+    // each node's file is the node the commit made (no member to add), and its CID is its bytes': the record names it
+    CHECK_EQ(B.Root.NodeFile, B.RootNode); CHECK_EQ(B.Root.Node.Cid, B.RootCid);
+    CHECK_EQ(B.Child->NodeFile, B.ChildNode); CHECK_EQ(B.Child->Node.Cid, B.ChildCid);
+    CHECK_EQ(Unz3(B.Root.RecordZ), std::string("VGDELTA 3\nnode\t" + B.RootCid + "\nroot\n\na.txt\t=\tnew\t0..5\nb.txt\t=\tnew\t5..10\n"));
     // how each part is made was decided by address: the changed file is stored, the renamed one is the base's, the
     // second copy is the first's
     CHECK(B.Child->P.Parts[0].How == Build::Part::Stored);
@@ -319,7 +338,7 @@ TEST(a_commit_becomes_a_delta3_whose_record_names_only_new_bytes_and_its_base_by
     CHECK(B.Child->P.Parts[2].How == Build::Part::Copy);
     // a changed file is bytes of the base's file and new bytes; a renamed file is the base's file under its old name; a
     // second copy is the first, by its path. No CID of anything stored, no offset into everything.
-    CHECK_EQ(Unz3(B.Child->RecordZ), std::string("VGDELTA 3\nnode\tbafkreichild\nbase\tnode\tbafkreiroot\nroot\n\n"
+    CHECK_EQ(Unz3(B.Child->RecordZ), std::string("VGDELTA 3\nnode\t" + B.ChildCid + "\nbase\tnode\t" + B.RootCid + "\nroot\n\n"
                                                  "a.txt\t=\t/a.txt\t0..2\tnew\t0..4\nb.txt\t-\nc.txt\t=\t/b.txt\t0..5\nd.txt\t=\t./a.txt\t0..6\n"));   // (and what is gone is said gone)
     // the index a child's build starts from: every entry by its address, with its CID and size, and where the flat
     // anchor has the ones laid in it (what was stored here, and what the base laid that is still held)
@@ -327,8 +346,8 @@ TEST(a_commit_becomes_a_delta3_whose_record_names_only_new_bytes_and_its_base_by
     const auto X = Build::Anchor::Open(B.Child->Ix, &Err);
     CHECK(X != nullptr);
     if (!X) return;
-    CHECK_EQ(std::string(X->Node()), std::string("bafkreichild"));
-    CHECK_EQ(Build::AnchorText(*X), std::string("VGANCHOR 4\nnode\tbafkreichild\na.txt\tcidA2\t6\tL\nc.txt\tcidB\t5\tL\nd.txt\tcidA2\t6\t-\n"));
+    CHECK_EQ(std::string(X->Node()), B.ChildCid);
+    CHECK_EQ(Build::AnchorText(*X), std::string("VGANCHOR 4\nnode\t" + B.ChildCid + "\na.txt\tcidA2\t6\tL\nc.txt\tcidB\t5\tL\nd.txt\tcidA2\t6\t-\n"));
     CHECK_EQ(X->Find("b.txt"), Build::Anchor::None);                         // (gone from the state: gone from the index)
     CHECK_EQ(X->FlatSize(), uint64_t(11));
     CHECK_EQ(X->FindCid("cidA2"), X->Find("a.txt"));                         // (a CID's first address, in order)
@@ -343,7 +362,7 @@ TEST(a_record_that_does_not_add_up_or_reads_outside_is_refused_by_the_builder)
     if (!B.Ok) return;
     // a stored part whose pieces are not its size
     {
-        V3 C(B.Dir, "bafkreix", B.Root.Ix);
+        V3 C(B.Dir, R"({"LABEL":"x","FILES":{"x.txt":[3,"cidX"]}})", B.Root.Ix);
         const uint32_t X = C.Part("x.txt", "cidX", 3);
         CHECK(C.Resolve());
         C.P.SetPieces(X, { { Build::Piece::New, 0, 0, 2 } });
@@ -352,7 +371,7 @@ TEST(a_record_that_does_not_add_up_or_reads_outside_is_refused_by_the_builder)
     }
     // a copy from past the end of the base's flat anchor (10 bytes)
     {
-        V3 C(B.Dir, "bafkreix", B.Root.Ix);
+        V3 C(B.Dir, R"({"LABEL":"x","FILES":{"x.txt":[3,"cidX"]}})", B.Root.Ix);
         const uint32_t X = C.Part("x.txt", "cidX", 3);
         CHECK(C.Resolve());
         C.P.SetPieces(X, { { Build::Piece::Flat, 0, 8, 11 } });
@@ -361,7 +380,7 @@ TEST(a_record_that_does_not_add_up_or_reads_outside_is_refused_by_the_builder)
     }
     // bytes of another part past its end
     {
-        V3 C(B.Dir, "bafkreix", B.Root.Ix);
+        V3 C(B.Dir, R"({"LABEL":"x","FILES":{"x.txt":[3,"cidX"],"y.txt":[2,"cidY"]}})", B.Root.Ix);
         const uint32_t X = C.Part("x.txt", "cidX", 3), Y = C.Part("y.txt", "cidY", 2);
         CHECK(C.Resolve());
         C.P.SetPieces(X, { { Build::Piece::New, 0, 0, 3 } });
@@ -371,7 +390,7 @@ TEST(a_record_that_does_not_add_up_or_reads_outside_is_refused_by_the_builder)
     }
     // more pieces than a reader takes (the limit given here, to try it: a reader's own is sixteen million)
     {
-        V3 C(B.Dir, "bafkreix", B.Root.Ix);
+        V3 C(B.Dir, R"({"LABEL":"x","FILES":{"x.txt":[3,"cidX"]}})", B.Root.Ix);
         const uint32_t X = C.Part("x.txt", "cidX", 3);
         CHECK(C.Resolve());
         C.P.SetPieces(X, { { Build::Piece::New, 0, 0, 1 }, { Build::Piece::New, 0, 5, 6 }, { Build::Piece::New, 0, 9, 10 } });
@@ -383,7 +402,7 @@ TEST(a_record_that_does_not_add_up_or_reads_outside_is_refused_by_the_builder)
     }
     // a file the node lists that the commit has no entry for
     {
-        V3 C(B.Dir, "bafkreix", B.Root.Ix);
+        V3 C(B.Dir, R"({"LABEL":"x","FILES":{"nowhere.txt":[1,"cidZ"]}})", B.Root.Ix);
         C.Node.Files.push_back({ "nowhere.txt", "cidZ", 1 });
         CHECK(C.Resolve());
         CHECK(!C.Write("x4"));
@@ -401,7 +420,7 @@ TEST(a_commits_delta3_reads_back_through_its_map_and_through_its_records)
     Zip3(Dir / "v1.vgtz", { { delta3::kRecord, B.Child->RecordZ }, { delta3::kNew, delta3::Seekable({ "LLO!" }) } });
     std::vector<delta3::Listed> Ls;
     std::string Err;
-    CHECK(delta3::List((Dir / "v1.vgtz").string(), "bafkreichild", Ls, Err));
+    CHECK(delta3::List((Dir / "v1.vgtz").string(), B.ChildCid, Ls, Err));
     CHECK_EQ(Err, std::string());
     CHECK_EQ(Ls.size(), size_t(3));
     delta3::Reader Rd;
@@ -409,10 +428,10 @@ TEST(a_commits_delta3_reads_back_through_its_map_and_through_its_records)
     for (size_t I = 0; I < Ls.size() && I < 3; ++I)
     {
         CHECK_EQ(All(Rd.openListed(Ls[I], Err)), Want[I]);
-        CHECK_EQ(All(Rd.openByRecord((Dir / "v1.vgtz").string(), Ls[I].path, Err, "bafkreichild")), Want[I]);
+        CHECK_EQ(All(Rd.openByRecord((Dir / "v1.vgtz").string(), Ls[I].path, Err, B.ChildCid)), Want[I]);
     }
     std::string Why;
-    CHECK(delta3::Complete((Dir / "v1.vgtz").string(), "bafkreichild", Why));
+    CHECK(delta3::Complete((Dir / "v1.vgtz").string(), B.ChildCid, Why));
 }
 
 // Oblivion.esm, decoded, is 1.17 million records: its content is that many pieces. The reader took a million, so the
@@ -420,7 +439,8 @@ TEST(a_commits_delta3_reads_back_through_its_map_and_through_its_records)
 TEST(a_file_of_over_a_million_pieces_is_written_and_reads_back)
 {
     const fs::path Dir = Fresh3("million");
-    V3 C(Dir, "bafkreimillion");
+    const std::string MillionNode = R"({"LABEL":"million","FILES":{"big.esm":[1200000,"cidBig"]}})", MillionCid = Cid3(MillionNode);
+    V3 C(Dir, MillionNode);
     const uint64_t N = 1200000;
     const uint32_t X = C.Part("big.esm", "cidBig", N);
     C.Node.WantState = true; C.Node.State = { { "big.esm", "", 0, N } };
@@ -438,16 +458,17 @@ TEST(a_file_of_over_a_million_pieces_is_written_and_reads_back)
     C.P.SetPieces(X, Ps);
     CHECK(C.Write("v0"));
     CHECK_EQ(C.Err, std::string());
+    CHECK_EQ(C.Node.Cid, MillionCid);
     Zip3(Dir / "v0.vgtz", { { delta3::kRecord, C.RecordZ }, { delta3::kNew, delta3::Seekable({ "abcdefghijklmnopqrstuvwxyz{|" }) } });
     std::vector<delta3::Listed> Ls;
     std::string Err;
-    CHECK(delta3::List((Dir / "v0.vgtz").string(), "bafkreimillion", Ls, Err));
+    CHECK(delta3::List((Dir / "v0.vgtz").string(), MillionCid, Ls, Err));
     CHECK_EQ(Err, std::string());
     CHECK_EQ(Ls.size(), size_t(1));
     if (Ls.size() != 1) return;
     delta3::Reader Rd;
     CHECK(All(Rd.openListed(Ls[0], Err)) == Want);
-    CHECK(All(Rd.openByRecord((Dir / "v0.vgtz").string(), "big.esm", Err, "bafkreimillion")) == Want);
+    CHECK(All(Rd.openByRecord((Dir / "v0.vgtz").string(), "big.esm", Err, MillionCid)) == Want);
     CHECK_EQ(Err, std::string());
 }
 
@@ -1035,23 +1056,31 @@ TEST(a_delta3_that_would_crash_or_hang_the_reader_is_refused)
 TEST(a_listed_file_unchanged_from_the_base_keeps_its_number)
 {
     const fs::path Dir = Fresh3("listed-stays");
-    V3 Root(Dir, "bafkreiroot");
+    //(k.cfg is the file of the node's first WHEN branch: its address there is "%WHEN1%/k.cfg")
+    const std::string RootNode = R"({"LABEL":"root","FILES":{"a.txt":[5,"cidA"]},"WHEN":{"%k%==1":{"FILES":{"k.cfg":[3,"cidK"]}}}})", RootCid = Cid3(RootNode);
+    V3 Root(Dir, RootNode);
     const uint32_t K = Root.Part("%WHEN1%/k.cfg", "cidK", 3), A = Root.Part("a.txt", "cidA", 5);
     CHECK(Root.Resolve());
     Root.P.SetPieces(K, { { Build::Piece::New, 0, 0, 3 } });
     Root.P.SetPieces(A, { { Build::Piece::New, 0, 3, 8 } });
     CHECK(Root.Write("v0"));
+    CHECK_EQ(Root.Err, std::string());
+    CHECK_EQ(Root.Node.Cid, RootCid);
     // the child changes a.txt and lists the same WHEN block again; the commit looked at both files
-    V3 Child(Dir, "bafkreichild", Root.Ix);
+    const std::string ChildNode = R"({"LABEL":"child","TAKE":{")" + RootCid + R"(":true},"FILES":{"a.txt":[2,"cidA2"]},"WHEN":{"%k%==1":{"FILES":{"k.cfg":[3,"cidK"]}}}})";
+    V3 Child(Dir, ChildNode, Root.Ix);
     const uint32_t K2 = Child.Part("%WHEN1%/k.cfg", "cidK", 3), A2 = Child.Part("a.txt", "cidA2", 2);
     CHECK(Child.Resolve());
     CHECK(Child.P.Parts[K2].How == Build::Part::Stays);
     Child.P.SetPieces(A2, { { Build::Piece::New, 0, 0, 2 } });
     CHECK(Child.Write("v1"));
     CHECK_EQ(Child.Err, std::string());
-    CHECK_EQ(Unz3(Child.RecordZ), std::string("VGDELTA 3\nnode\tbafkreichild\nbase\tnode\tbafkreiroot\n\n%WHEN1%/k.cfg\t=\t/%WHEN1%/k.cfg\t0..3\na.txt\t=\tnew\t0..2\n"));
+    CHECK_EQ(Child.NodeFile, ChildNode);
+    CHECK_EQ(Unz3(Child.RecordZ), std::string("VGDELTA 3\nnode\t" + Cid3(ChildNode) + "\nbase\tnode\t" + RootCid + "\n\n%WHEN1%/k.cfg\t=\t/%WHEN1%/k.cfg\t0..3\na.txt\t=\tnew\t0..2\n"));
     // a folder the node removes: everything under it leaves the index (a child may not copy from what its base lost)
-    V3 Gone(Dir, "bafkreigone", Root.Ix);
+    //(the fixture's own removal of everything at "%WHEN1%": no node says that of a branch, so its node only lists a.txt)
+    const std::string GoneNode = R"({"LABEL":"gone","TAKE":{")" + RootCid + R"(":true},"FILES":{"a.txt":[2,"cidA2"]}})";
+    V3 Gone(Dir, GoneNode, Root.Ix);
     const uint32_t A3 = Gone.Part("a.txt", "cidA2", 2);
     Gone.Node.Gone = { "%WHEN1%" };
     CHECK(Gone.Resolve());
@@ -1061,7 +1090,7 @@ TEST(a_listed_file_unchanged_from_the_base_keeps_its_number)
     const auto X = Build::Anchor::Open(Gone.Ix, &Err);
     CHECK(X != nullptr);
     if (X) CHECK_EQ(X->Find("%WHEN1%/k.cfg"), Build::Anchor::None);
-    CHECK_EQ(Unz3(Gone.RecordZ), std::string("VGDELTA 3\nnode\tbafkreigone\nbase\tnode\tbafkreiroot\n\n%WHEN1%/k.cfg\t-\na.txt\t=\tnew\t0..2\n"));
+    CHECK_EQ(Unz3(Gone.RecordZ), std::string("VGDELTA 3\nnode\t" + Cid3(GoneNode) + "\nbase\tnode\t" + RootCid + "\n\n%WHEN1%/k.cfg\t-\na.txt\t=\tnew\t0..2\n"));
 }
 
 // Teeth: a record written an entry at a time, to a file, then compressed from that file, is the frame of its whole
@@ -1196,7 +1225,7 @@ TEST(an_anchor_index_reads_back_and_one_that_does_not_add_up_is_refused)
 TEST(a_copy_that_would_close_a_ring_is_stored_instead)
 {
     const fs::path D = Fresh3("ring");
-    V3 C(D, "bafkreiring");
+    V3 C(D, R"({"LABEL":"ring","FILES":{"k.pak":[8,"cidK"],"other.bin":[8,"cidK"]}})");
     Build::Part K; K.Addr = "k.pak"; K.Cid = "cidK"; K.Size = 8; K.TopLen = 5;
     const uint32_t Ki = C.P.Add(std::move(K), Build::NoPart);
     Build::Part M; M.Addr = "k.pak#PAK:k.pak"; M.Cid = "cidK"; M.Size = 8; M.TopLen = 5; M.What = Build::Part::Member;
@@ -1215,7 +1244,14 @@ TEST(a_copy_that_would_close_a_ring_is_stored_instead)
     CHECK_EQ(C.Err, std::string());
     const std::string T = Unz3(C.RecordZ);
     CHECK(T.find("k.pak\t=\t./k.pak#PAK:k.pak\t0..8\n") != std::string::npos);
-    CHECK(T.find("k.pak#PAK:k.pak\t8\tcidK\t=\tnew\t0..8\n") != std::string::npos);
+    // the member is named by the record without its size and CID, which the node lists beside its container (25.3)
+    CHECK(T.find("\nk.pak#PAK:k.pak\t=\tnew\t0..8\n") != std::string::npos);
+    CHECK(T.find("\tcidK") == std::string::npos);
+    // (the copy's too: a copy of a container has the container's parts under it, each the first's by its path)
+    CHECK(T.find("\nother.bin#PAK:k.pak\t=\t./k.pak#PAK:k.pak\t0..8\n") != std::string::npos);
+    const std::string RingNode = R"({"LABEL":"ring","FILES":{"k.pak":[8,"cidK"],"k.pak#PAK":{"k.pak":[8,"cidK"]},"other.bin":[8,"cidK"],"other.bin#PAK":{"k.pak":[8,"cidK"]}}})";
+    CHECK_EQ(C.NodeFile, RingNode);
+    CHECK(T.rfind("VGDELTA 3\nnode\t" + Cid3(RingNode) + "\n", 0) == 0);
     CHECK(T.find("other.bin\t=\t./k.pak\t0..8\n") != std::string::npos);
     fs::remove_all(D);
 }
@@ -1225,7 +1261,7 @@ TEST(a_copy_that_would_close_a_ring_is_stored_instead)
 TEST(a_copy_inside_the_part_it_copies_brings_nothing_under_itself)
 {
     const fs::path D = Fresh3("copy-inside");
-    V3 C(D, "bafkreiinside");
+    V3 C(D, R"({"LABEL":"inside","FILES":{"disc.img":[8,"cidK"]}})");
     Build::Part K; K.Addr = "disc.img"; K.Cid = "cidK"; K.Size = 8; K.TopLen = 8;
     const uint32_t Ki = C.P.Add(std::move(K), Build::NoPart);
     Build::Part M; M.Addr = "disc.img#IMG:track 1"; M.Cid = "cidK"; M.Size = 8; M.TopLen = 8; M.What = Build::Part::Member;
@@ -1236,7 +1272,13 @@ TEST(a_copy_inside_the_part_it_copies_brings_nothing_under_itself)
     CHECK(C.P.Parts[Ki].How == Build::Part::Stored && C.P.Parts[Mi].How == Build::Part::Copy);
     C.P.SetPieces(Ki, { { Build::Piece::New, 0, 0, 8 } });
     CHECK(C.Write("inside"));
-    CHECK(Unz3(C.RecordZ).find("disc.img#IMG:track 1\t8\tcidK\t=\t./disc.img\t0..8\n") != std::string::npos);
+    CHECK_EQ(C.Err, std::string());
+    // (the member's line names it without its size and CID: the node lists them, in its container's contents)
+    CHECK(Unz3(C.RecordZ).find("\ndisc.img#IMG:track 1\t=\t./disc.img\t0..8\n") != std::string::npos);
+    CHECK(Unz3(C.RecordZ).find("\tcidK") == std::string::npos);
+    const std::string InsideNode = R"({"LABEL":"inside","FILES":{"disc.img":[8,"cidK"],"disc.img#IMG":{"track 1":[8,"cidK"]}}})";
+    CHECK_EQ(C.NodeFile, InsideNode);
+    CHECK(Unz3(C.RecordZ).rfind("VGDELTA 3\nnode\t" + Cid3(InsideNode) + "\n", 0) == 0);
     fs::remove_all(D);
 }
 

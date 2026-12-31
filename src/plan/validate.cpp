@@ -2,6 +2,7 @@
 // resolved (its content, deltas and edits against the real files, the runner chain, what a variable needs), and the
 // shelf; and the fix for content whose names collide by case across layers. Reads the content (zips, delta chains)
 // but never changes anything but what FixCaseConflicts is asked to fix.
+#include "node10.h"
 #include "validate.h"
 #include "cidcache.h"     // gen 10 completeness: what a package's storage makes
 #include "manifestmodel.h"
@@ -1500,7 +1501,7 @@ void Completeness(const NodeIndex &Idx, const std::filesystem::path &CacheDir, s
             const std::string Name = (*N->Json)["GEN10"].value("FILE", N->Cid);
             std::string Bytes, Why;
             if (!NodeGraph::Gen10Bytes(*N->Json, Bytes, &Why)) { Errors.push_back(Dir.filename().string() + ": " + Name + ": " + Why); continue; }
-            const nlohmann::ordered_json J = NodeGraph::ParseBounded(Bytes);
+            const nlohmann::ordered_json J = Node10::ParseFlat(Bytes);     // (its files by address)
             const auto Collect = [&](const nlohmann::ordered_json &F) {
                 if (!F.is_object()) return;
                 for (const auto &[P, V] : F.items())

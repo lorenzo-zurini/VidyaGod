@@ -38,12 +38,15 @@ std::string Write(const fs::path &P, const json &J) { const std::string B = J.du
 
 } // namespace
 
-//Fields come in 25.1's order, every branch of its shape; anything else is refused. Teeth: accept a field out of order,
-//an unknown field, a leading '/', an escape of a '/' inside a name, or REG without its ARCH; refuse a leave-out (false).
+//Fields come in 25.1's order, every branch of its shape; anything else is refused. FILES is a tree (25.3): a key is one
+//name. Teeth: accept a field out of order, an unknown field, a key that is a path (a flat list's, or one with a leading
+//'/'), an empty name, an escape of a '/' inside a name, or REG without its ARCH; refuse a leave-out (false).
 TEST(node10_a_node_is_refused_what_25_does_not_allow)
 {
-    const json Ok = json::parse(R"J({"LABEL":"a","TAKE":{"bafyX":true},"FILES":{"%GameDir%/a.exe":[3,"bafyA"]}})J");
+    const json Ok = json::parse(R"J({"LABEL":"a","TAKE":{"bafyX":true},"FILES":{"%GameDir%":{"a.exe":[3,"bafyA"]}}})J");
     CHECK(Node10::Check(Ok).empty());
+    CHECK(!Node10::Check(json::parse(R"J({"LABEL":"a","TAKE":{"bafyX":true},"FILES":{"%GameDir%/a.exe":[3,"bafyA"]}})J")).empty());   // a flat list
+    CHECK(!Node10::Check(json::parse(R"J({"FILES":{"":{"a":[1,"bafyA"]}}})J")).empty());             // the tree of "/a"
     CHECK(!Node10::Check(json::parse(R"J({"FILES":{},"LABEL":"a"})J")).empty());
     CHECK(!Node10::Check(json::parse(R"J({"LABEL":"a","LAYER":[]})J")).empty());
     CHECK(!Node10::Check(json::parse(R"J({"FILES":{"/a":[1,"bafyA"]}})J")).empty());
@@ -54,7 +57,7 @@ TEST(node10_a_node_is_refused_what_25_does_not_allow)
     CHECK(Node10::Check(json::parse(R"J({"TAKE":{"bafyX":true,"bafyX/FILES/a":false}})J")).empty());   // a leave-out (25.2)
     CHECK(!Node10::Check(json::parse(R"J({"WHEN":{"%v%==1":{"FILES":{},"TAKE":{}}}})J")).empty());   // a subtree's order too
     CHECK(!Node10::Check(json::parse(R"J({"FILES":{"a:b":[1,"bafyA"]}})J")).empty());                // ':' is %3A
-    CHECK(Node10::Check(json::parse(R"J({"FILES":{"a%3Ab":[1,"bafyA"],"%up_res:dword%/x":[1,"bafyA"]}})J")).empty());
+    CHECK(Node10::Check(json::parse(R"J({"FILES":{"a%3Ab":[1,"bafyA"],"%up_res:dword%":{"x":[1,"bafyA"]}}})J")).empty());
     CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":true,"bafyX/FILES/a":"FILES/b"}})J")).empty());   // whole and an address
     CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX/FILES/a":"FILES"}})J")).empty());
     CHECK(!Node10::Check(json::parse(R"J({"TAKE":{"bafyX":true},"WHEN":{"%v%==1":{"TAKE":{"bafyX/FILES/a":true}}}})J")).empty());   // across subtrees
@@ -154,12 +157,12 @@ TEST(node10_a_node_lowers_to_the_gen9_layers_it_means)
 {
     const json N = json::parse(R"J({"LABEL":"Patch","VARIANT":"P","INTO":["bafyEnd"],"RECOMMENDED":true,
       "TAKE":{"bafyBase":true,"bafyLib/FILES/codecs/a.dll":true,"bafyLib/FILES/codecs/b.dll":"FILES/%SysDir32%/b.dll","bafyLib/REG/32/HKLM\\D":true},
-      "FILES":{"%GameDir%/x.exe":[4,"bafyX"],"%GameDir%/%sub%/d/y.dat":[2,"bafyY"],"%GameDir%/old.txt":null,
-               "%GameDir%/c.ini":null,"%GameDir%/c.ini#TEXT":{"MODE":"Overwrite","VALUE":"k=1"},
-               "%GameDir%/x.exe#BYTES:0x10":{"MODE":"Replace","OFFSET":"0x10","EXPECT":"00","REPLACE":"01"},"readme.txt":[1,"bafyR"]},
+      "FILES":{"%GameDir%":{"x.exe":[4,"bafyX"],"%sub%":{"d":{"y.dat":[2,"bafyY"]}},"old.txt":null,
+               "c.ini":null,"c.ini#TEXT":{"MODE":"Overwrite","VALUE":"k=1"},
+               "x.exe#BYTES:0x10":{"MODE":"Replace","OFFSET":"0x10","EXPECT":"00","REPLACE":"01"}},"readme.txt":[1,"bafyR"]},
       "REG":{"32":{"HKLM\\G":{"V":"1"}}},
       "EXEC":{"Game v1":{"HOST":"win32","EXE":"%GameDir%/x.exe"}},
-      "WHEN":{"%m%==1":{"FILES":{"%GameDir%/m.dat":[1,"bafyM"]},"VARS":{"m2":{"DEFAULT":"1"}}}}})J");
+      "WHEN":{"%m%==1":{"FILES":{"%GameDir%":{"m.dat":[1,"bafyM"]}},"VARS":{"m2":{"DEFAULT":"1"}}}}})J");
     std::string Err;
     const json L = Node10::Lower(N, "Patch.json", Err);
     CHECK(Err.empty());
@@ -198,10 +201,10 @@ TEST(node10_a_node_lowers_to_the_gen9_layers_it_means)
 TEST(node10_a_library_of_gen10_nodes_folds_and_mounts_by_cid)
 {
     const fs::path D = Fresh("lib");
-    const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/a.exe":[3,"bafyA1"],"%GameDir%/b.dat":[5,"bafyB"]},"EXEC":{"Game":{"HOST":"win32","EXE":"%GameDir%/a.exe"}}})J");
+    const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%":{"a.exe":[3,"bafyA1"],"b.dat":[5,"bafyB"]}},"EXEC":{"Game":{"HOST":"win32","EXE":"%GameDir%/a.exe"}}})J");
     const std::string BB = Write(D / "Base.json", Base);
     const std::string BaseCid = CidOf(BB);
-    const json Patch = { {"LABEL", "Patch"}, {"TAKE", { {BaseCid, true} }}, {"FILES", { {"%GameDir%/a.exe", json::array({ 4, "bafyA2" })} }} };
+    const json Patch = { {"LABEL", "Patch"}, {"TAKE", { {BaseCid, true} }}, {"FILES", { {"%GameDir%", { {"a.exe", json::array({ 4, "bafyA2" })} }} }} };
     const std::string PB = Write(D / "Patch.json", Patch);
     const std::string PatchCid = CidOf(PB);
     json LB, LP;
@@ -239,17 +242,18 @@ TEST(node10_a_library_of_gen10_nodes_folds_and_mounts_by_cid)
     CHECK_EQ(S0["files"], json::parse(R"J([["a.exe",3,"bafyA1"],["b.dat",5,"bafyB"]])J"));
     CHECK_EQ(S1["files"], json::parse(R"J([["a.exe",4,"bafyA2"]])J"));
     //the node file changed since the library was read: its list is refused, not served
-    { json Changed = Patch; Changed["FILES"]["%GameDir%/a.exe"][0] = 9; Write(D / "Patch.json", Changed);
+    { json Changed = Patch; Changed["FILES"]["%GameDir%"]["a.exe"][0] = 9; Write(D / "Patch.json", Changed);
       const json S2 = ManifestModel::MakeVfsSpecLayer(O1, (D / "Patch.json").string(), "G");
       CHECK(S2["files"].empty()); CHECK(S2.contains("error")); }
     fs::remove_all(D);
 }
 
-//A removed folder and a file the node adds inside it: the removal is of what the parents gave, so the added file stays
-//(the Delete comes before the node's own files). Teeth: lower removals after the listings.
+//A removed folder and a file the node adds inside it (the folder's ".": null beside the file, 25.3): the removal is of
+//what the parents gave, so the added file stays (the Delete comes before the node's own files). Teeth: lower removals
+//after the listings; pass over a folder's ".".
 TEST(node10_a_removed_folder_keeps_what_the_node_adds_inside_it)
 {
-    const json N = json::parse(R"J({"FILES":{"%GameDir%/Data":null,"%GameDir%/Data/new.txt":[3,"bafyN"]}})J");
+    const json N = json::parse(R"J({"FILES":{"%GameDir%":{"Data":{".":null,"new.txt":[3,"bafyN"]}}}})J");
     std::string Err;
     const json L = Node10::Lower(N, "n.json", Err);
     CHECK(Err.empty());
@@ -384,13 +388,13 @@ const json *OpOf(const std::vector<std::pair<size_t, json>> &Ops, const Fold::Pl
 TEST(node10_a_left_out_address_is_out_of_the_fold_and_hidden_in_the_mount)
 {
     Lib10 L("leave");
-    const std::string Base = L.Add("Base", json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/a.exe":[3,"bafyA"],"%SysDir32%/q.dll":[1,"bafyQ"],
-        "%GameDir%/RESOURCE/V/V.txt":[5,"bafyV"],"%GameDir%/RESOURCE/V/V.txt#TEXT":{"MODE":"Overwrite","VALUE":"k=1"},"%GameDir%/RESOURCE/V/keep.txt":[4,"bafyK"],
-        "%GameDir%/d/x.txt":[1,"bafyX"],"%GameDir%/d/y.txt":[2,"bafyY"]},
+    const std::string Base = L.Add("Base", json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%":{"a.exe":[3,"bafyA"],
+        "RESOURCE":{"V":{"V.txt":[5,"bafyV"],"V.txt#TEXT":{"MODE":"Overwrite","VALUE":"k=1"},"keep.txt":[4,"bafyK"]}},
+        "d":{"x.txt":[1,"bafyX"],"y.txt":[2,"bafyY"]}},"%SysDir32%":{"q.dll":[1,"bafyQ"]}},
         "REG":{"32":{"HKLM\\K":{"a":"1"}},"64":{"HKLM\\K":{"a":"1"}}},"VARS":{"o":{"DEFAULT":"1"},"p":{"DEFAULT":"2"}},
         "KEEP":{"FILES/%GameDir%/RESOURCE/V/":true,"FILES/%GameDir%/RESOURCE/V/V.txt":true},
         "EXEC":{"Game":{"HOST":"win32","EXE":"%GameDir%/a.exe","ARGS":["-x"]}}})J"));
-    const std::string Mid = L.Add("Mid", { {"LABEL", "Mid"}, {"TAKE", { {Base, true} }}, {"FILES", { {"%GameDir%/pr1.txt", json::array({ 1, "bafyP" })} }} });
+    const std::string Mid = L.Add("Mid", { {"LABEL", "Mid"}, {"TAKE", { {Base, true} }}, {"FILES", { {"%GameDir%", { {"pr1.txt", json::array({ 1, "bafyP" })} }} }} });
     const std::string End = L.Add("End", { {"LABEL", "End"}, {"TAKE", { {Mid, true}, {Mid + "/FILES/%GameDir%/RESOURCE/V/V.txt", false}, {Mid + "/FILES/%GameDir%/d", false}, {Mid + "/FILES/%SysDir32%", false},
         {Mid + "/REG/32/HKLM\\K", false}, {Mid + "/VARS/o", false}, {Mid + "/EXEC/Game/ARGS", false} }} });
     const Fold::Plan P = Fold::Resolve(L.Lib, End);
@@ -470,8 +474,8 @@ TEST(node10_a_left_out_address_is_out_of_the_fold_and_hidden_in_the_mount)
 TEST(node10_a_take_false_matches_file_and_dll_names_in_any_case)
 {
     Lib10 L("leavecase");
-    const std::string Base = L.Add("Base", json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/Data/v.txt":[1,"bafyV"],"%GameDir%/Data/v.txt#TEXT":{"MODE":"Overwrite","VALUE":"k=1"},
-        "%GameDir%/Data/w.txt":[1,"bafyW"],"%GameDir%/a.exe":[1,"bafyA"]},"DLL":{"D3D9":"native"},"KEEP":{"FILES/%GameDir%/Data/v.txt":true}})J"));
+    const std::string Base = L.Add("Base", json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%":{"Data":{"v.txt":[1,"bafyV"],"v.txt#TEXT":{"MODE":"Overwrite","VALUE":"k=1"},
+        "w.txt":[1,"bafyW"]},"a.exe":[1,"bafyA"]}},"DLL":{"D3D9":"native"},"KEEP":{"FILES/%GameDir%/Data/v.txt":true}})J"));
     const std::string End = L.Add("End", { {"LABEL", "End"}, {"TAKE", { {Base, true}, {Base + "/FILES/%GameDir%/data/v.txt", false}, {Base + "/DLL/d3d9", false} }} });
     const Fold::Plan P = Fold::Resolve(L.Lib, End);
     for (const auto &I : P.Seq) CHECK(I.Kind != "EDIT");
@@ -501,15 +505,16 @@ TEST(node10_a_take_false_matches_file_and_dll_names_in_any_case)
 TEST(node10_validate_reads_a_left_out_file_as_the_mount_does)
 {
     const fs::path D = Fresh("leaveval");
-    const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/f.txt":[1,"bafyF"],"%GameDir%/g.txt":[1,"bafyG"],"%GameDir%/Saves/s.sav":[1,"bafyS"],
-        "%GameDir%/d/x.txt":[1,"bafyX"],"%GameDir%/d/y.txt":[1,"bafyY"]},"VARS":{"o":{"DEFAULT":"1"},"lang":{"DEFAULT":"en","UI":{"CONTROL":"enum","VALUES":["en","de"]}}},
-        "KEEP":{"FILES/%GameDir%/Saves/":true},"WHEN":{"%lang%==de":{"FILES":{"%GameDir%/de.txt":[1,"bafyDe"]},"VARS":{"de_only":{"DEFAULT":"1"}}}}})J");
+    const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%":{"f.txt":[1,"bafyF"],"g.txt":[1,"bafyG"],"Saves":{"s.sav":[1,"bafyS"]},
+        "d":{"x.txt":[1,"bafyX"],"y.txt":[1,"bafyY"]}}},"VARS":{"o":{"DEFAULT":"1"},"lang":{"DEFAULT":"en","UI":{"CONTROL":"enum","VALUES":["en","de"]}}},
+        "KEEP":{"FILES/%GameDir%/Saves/":true},"WHEN":{"%lang%==de":{"FILES":{"%GameDir%":{"de.txt":[1,"bafyDe"]}},"VARS":{"de_only":{"DEFAULT":"1"}}}}})J");
     const std::string BaseCid = CidOf(Write(D / "Base.json", Base));
     std::map<std::string, std::string> Cids;
     const auto End = [&](const std::string &Name, json Take, const std::string &Edit) {
         json N = { {"LABEL", Name}, {"VARIANT", "1"}, {"TAKE", std::move(Take)} };
         if (!Edit.empty()) N["FILES"] = { {Edit + "#TEXT", { {"MODE", "Overwrite"}, {"VALUE", "x"} }} };
         N["EXEC"] = { {Name + " v1", { {"HOST", "win32"}, {"EXE", "%GameDir%/g.txt"} }} };
+        std::string Why; CHECK(Node10::NestNode(N, Why)); CHECK(Node10::Check(N).empty());   // (the edit's address as its place in the tree)
         Cids[Name] = CidOf(Write(D / (Name + ".json"), N));
     };
     const auto T = [&](std::initializer_list<std::pair<std::string, json>> E) { json J = json::object(); for (const auto &[K, V] : E) J[K] = V; return J; };
@@ -550,7 +555,7 @@ TEST(node10_validate_reads_a_left_out_file_as_the_mount_does)
 TEST(node10_validate_takes_a_removal_under_keep_for_the_mounts_and_refuses_an_options_delete_there)
 {
     const fs::path D = Fresh("keepremove");
-    const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%/g.txt":[1,"bafyG"],"%GameDir%/h.txt":[1,"bafyH"],"%GameDir%/Saves/s.sav":[1,"bafyS"]},
+    const json Base = json::parse(R"J({"LABEL":"Base","FILES":{"%GameDir%":{"g.txt":[1,"bafyG"],"h.txt":[1,"bafyH"],"Saves":{"s.sav":[1,"bafyS"]}}},
         "VARS":{"clean":{"DEFAULT":"0"}},"KEEP":{"FILES/%GameDir%/Saves/":true}})J");
     const std::string BaseCid = CidOf(Write(D / "Base.json", Base));
     std::map<std::string, std::string> Cids;
@@ -559,6 +564,7 @@ TEST(node10_validate_takes_a_removal_under_keep_for_the_mounts_and_refuses_an_op
         N["FILES"] = json::object();
         N["FILES"][Key] = Value;
         N["EXEC"] = { {Name + " v1", { {"HOST", "win32"}, {"EXE", "%GameDir%/g.txt"} }} };
+        std::string Why; CHECK(Node10::NestNode(N, Why)); CHECK(Node10::Check(N).empty());   // (the address as its place in the tree)
         Cids[Name] = CidOf(Write(D / (Name + ".json"), N));
     };
     End("Null", "%GameDir%/Saves/s.sav", nullptr);
@@ -590,10 +596,10 @@ TEST(node10_validate_takes_a_removal_under_keep_for_the_mounts_and_refuses_an_op
 TEST(node10_a_layer_when_reads_the_final_variables_a_graft_sets)
 {
     Lib10 L("whenfinal");
-    const std::string End = L.Add("End", json::parse(R"J({"LABEL":"End","VARIANT":"English","FILES":{"%GameDir%/Heroes3.exe":[4,"bafyH"]},
+    const std::string End = L.Add("End", json::parse(R"J({"LABEL":"End","VARIANT":"English","FILES":{"%GameDir%":{"Heroes3.exe":[4,"bafyH"]}},
         "VARS":{"h3_ddraw_redirect":{"DEFAULT":"1"},"h3_game":{"DEFAULT":"complete"}},
         "EXEC":{"End v1":{"HOST":"win32","EXE":"%GameDir%/Heroes3.exe"}},
-        "WHEN":{"%h3_ddraw_redirect%==1":{"FILES":{"%GameDir%/Heroes3.exe#BYTES:0x10":{"MODE":"Replace","OFFSET":"0x10","EXPECT":"00","REPLACE":"01"}},
+        "WHEN":{"%h3_ddraw_redirect%==1":{"FILES":{"%GameDir%":{"Heroes3.exe#BYTES:0x10":{"MODE":"Replace","OFFSET":"0x10","EXPECT":"00","REPLACE":"01"}}},
                                            "EXEC":{"Redirect check":{"HOST":"win32","EXE":"%GameDir%/Heroes3.exe"}}}}})J"));
     const std::string Hd = L.Add("HD", { {"LABEL", "HD"}, {"INTO", json::array({ End })},
         {"WHEN", { {"%h3_game%==complete", { {"VARS", { {"h3_ddraw_redirect", { {"DEFAULT", "0"} }} }} }} }} });

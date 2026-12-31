@@ -448,4 +448,140 @@ bool WriteDelta(const std::string &Out, const std::string &RecordText, const std
     return true;
 }
 
+namespace {
+// The members of a delta this builder wrote, as they lie in its file: local header after local header from its start.
+struct OldMember { std::string Name; uint64_t DataAt = 0, Size = 0; uint32_t Crc = 0; bool Z64 = false; };
+bool OldMembers(int Fd, std::vector<OldMember> *Out)
+{
+    uint64_t At = 0;
+    for (;;)
+    {
+        unsigned char H[30];
+        const ssize_t K = ::pread(Fd, H, sizeof H, static_cast<off_t>(At));
+        if (K < 4) return false;
+        const auto U = [&](size_t O, int N) { uint64_t V = 0; for (int I = 0; I < N; ++I) V |= static_cast<uint64_t>(H[O + static_cast<size_t>(I)]) << (8 * I); return V; };
+        if (U(0, 4) != 0x04034b50) return !Out->empty();              // (the central directory: the members are over)
+        if (K < static_cast<ssize_t>(sizeof H) || U(8, 2) != 0) return false;   // (stored, as a delta's members are)
+        OldMember M;
+        M.Crc = static_cast<uint32_t>(U(14, 4));
+        M.Size = U(18, 4);
+        const uint64_t NameLen = U(26, 2), ExtraLen = U(28, 2);
+        M.Name.assign(NameLen, '\0');
+        if (::pread(Fd, M.Name.data(), NameLen, static_cast<off_t>(At + 30)) != static_cast<ssize_t>(NameLen)) return false;
+        if (M.Size == 0xFFFFFFFFu)
+        {
+            unsigned char X[20];
+            if (ExtraLen != 20 || ::pread(Fd, X, 20, static_cast<off_t>(At + 30 + NameLen)) != 20 || X[0] != 1 || X[1] != 0) return false;
+            M.Size = 0;
+            for (int I = 0; I < 8; ++I) M.Size |= static_cast<uint64_t>(X[4 + I]) << (8 * I);
+            M.Z64 = true;
+        }
+        M.DataAt = At + 30 + NameLen + ExtraLen;
+        At = M.DataAt + M.Size;
+        Out->push_back(std::move(M));
+    }
+}
+} // namespace
+
+bool ReadDeltaRecord(const std::string &Delta, const std::string &TextOut, std::string *Error)
+{
+    auto Fail = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
+    const int Fd = ::open(Delta.c_str(), O_RDONLY | O_CLOEXEC);
+    if (Fd < 0) return Fail(Delta + ": " + std::strerror(errno));
+    std::vector<OldMember> Ms;
+    const OldMember *Rec = nullptr;
+    if (OldMembers(Fd, &Ms)) for (const OldMember &M : Ms) if (M.Name == delta3::kRecord) Rec = &M;
+    if (!Rec) { ::close(Fd); return Fail(Delta + ": no delta this builder wrote (its record is not found)"); }
+    const int Out = ::open(TextOut.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    ZSTD_DCtx *Dc = ZSTD_createDCtx();
+    bool Ok = Out >= 0 && Dc != nullptr;
+    std::vector<char> Ib(ZSTD_DStreamInSize()), Ob(ZSTD_DStreamOutSize());
+    size_t Last = 1;
+    for (uint64_t Done = 0; Ok && Done < Rec->Size;)
+    {
+        const size_t Want = static_cast<size_t>(std::min<uint64_t>(Ib.size(), Rec->Size - Done));
+        if (::pread(Fd, Ib.data(), Want, static_cast<off_t>(Rec->DataAt + Done)) != static_cast<ssize_t>(Want)) { Ok = false; break; }
+        Done += Want;
+        ZSTD_inBuffer In{ Ib.data(), Want, 0 };
+        while (Ok && In.pos < In.size)
+        {
+            ZSTD_outBuffer Ot{ Ob.data(), Ob.size(), 0 };
+            Last = ZSTD_decompressStream(Dc, &Ot, &In);
+            Ok = !ZSTD_isError(Last) && WriteAll(Out, Ob.data(), Ot.pos);
+        }
+    }
+    Ok = Ok && Last == 0;                                             // (one whole frame)
+    if (Dc) ZSTD_freeDCtx(Dc);
+    if (Out >= 0) ::close(Out);
+    ::close(Fd);
+    return Ok ? true : Fail(Delta + ": its record does not decompress");
+}
+
+bool RewriteDelta(const std::string &Out, const std::string &RecordText, const std::string &OldDelta, std::string *Error)
+{
+    auto Fail = [&](const std::string &Why) { if (Error) *Error = Why; return false; };
+    if (Error) Error->clear();
+    {
+        struct stat Rs{};
+        if (::stat(RecordText.c_str(), &Rs) == 0 && static_cast<uint64_t>(Rs.st_size) > delta3::kMaxText)
+            return Fail(Out + ": its record is " + std::to_string(Rs.st_size >> 20) + " MiB of text, and a reader takes " + std::to_string(delta3::kMaxText >> 20) + " MiB at most");
+    }
+    const int Old = ::open(OldDelta.c_str(), O_RDONLY | O_CLOEXEC);
+    if (Old < 0) return Fail(OldDelta + ": " + std::strerror(errno));
+    std::vector<OldMember> Ms;
+    if (!OldMembers(Old, &Ms)) { ::close(Old); return Fail(OldDelta + ": no delta this builder wrote"); }
+    const OldMember *New = nullptr;
+    for (const OldMember &M : Ms)
+    {
+        if (M.Name == delta3::kNew) New = &M;
+        else if (M.Name != delta3::kRecord) { ::close(Old); return Fail(OldDelta + ": holds " + M.Name + ", which a delta written anew would lose"); }
+    }
+    const std::string Tmp = Out + ".tmp";
+    const int Fd = ::open(Tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (Fd < 0) { ::close(Old); return Fail(Tmp + ": " + std::strerror(errno)); }
+    std::vector<ZEntry> Dir;
+    uint64_t At = 0;
+    std::string Why;
+    auto Member = [&](const std::string &Name, bool Z64, const std::function<bool(uint32_t *, uint64_t *)> &Make) {
+        ZEntry E; E.Name = Name; E.Offset = At; E.Z64 = Z64;
+        const std::string Room(LocalHeader(Name, 0, 0, Z64).size(), '\0');
+        if (!WriteAll(Fd, Room.data(), Room.size())) { Why = Tmp + ": the disk is full or failing"; return false; }
+        if (!Make(&E.Crc, &E.Size)) { if (Why.empty()) Why = Tmp + ": " + Name + " could not be written"; return false; }
+        if (!Z64 && E.Size >= 0xFFFFFFFFu) { Why = Name + ": larger than its bound"; return false; }
+        const std::string H = LocalHeader(Name, E.Size, E.Crc, Z64);
+        if (::pwrite(Fd, H.data(), H.size(), static_cast<off_t>(At)) != static_cast<ssize_t>(H.size())) { Why = Tmp + ": the disk is full or failing"; return false; }
+        At += H.size() + E.Size;
+        Dir.push_back(std::move(E));
+        return true;
+    };
+    bool Ok = Member(delta3::kRecord, false, [&](uint32_t *Crc, uint64_t *Size) { return CompressTextTo(RecordText, Fd, Crc, Size); });
+    if (Ok && New)
+        Ok = Member(delta3::kNew, New->Z64, [&](uint32_t *Crc, uint64_t *Size) {
+            std::vector<char> Buf(4u << 20);
+            uint32_t C = 0;
+            for (uint64_t Done = 0; Done < New->Size;)
+            {
+                const size_t Want = static_cast<size_t>(std::min<uint64_t>(Buf.size(), New->Size - Done));
+                if (::pread(Old, Buf.data(), Want, static_cast<off_t>(New->DataAt + Done)) != static_cast<ssize_t>(Want)) { Why = OldDelta + ": cut short"; return false; }
+                if (!WriteAll(Fd, Buf.data(), Want)) { Why = Tmp + ": the disk is full or failing"; return false; }
+                C = Crc32(C, Buf.data(), Want);
+                Done += Want;
+            }
+            if (C != New->Crc) { Why = OldDelta + ": its new bytes are not the ones its own header counted (damaged)"; return false; }
+            *Crc = C; *Size = New->Size;
+            return true; });
+    if (Ok)
+    {
+        const std::string End = ZipEnd(Dir, At);
+        Ok = WriteAll(Fd, End.data(), End.size()) && ::fsync(Fd) == 0;
+        if (!Ok) Why = Tmp + ": the disk is full or failing";
+    }
+    ::close(Fd);
+    ::close(Old);
+    if (!Ok || ::rename(Tmp.c_str(), Out.c_str()) != 0) { ::unlink(Tmp.c_str()); return Fail(Why.empty() ? Out + ": cannot be written" : Why); }
+    const int D = ::open(fs::path(Out).parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (D >= 0) { ::fsync(D); ::close(D); }
+    return true;
+}
+
 } // namespace Build

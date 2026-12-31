@@ -3,6 +3,7 @@
 
 #include "state.h"
 
+#include <functional>
 #include <nlohmann/json.hpp>
 
 #include <map>
@@ -94,8 +95,56 @@ struct RepackNode { std::string Stem, Cid; std::set<std::string> Takes; nlohmann
 //     condition (WHEN), is a part (INTO), takes an address of a node on its own, or a node at several places (the
 //     refusals NodeState makes for a shape, by the same rule). What only the written parent can say, the proof's
 //     verdict on its state, is DiffFromParent's, when the parent is there.
+// Every CID-shaped word a node (its FILES flat) holds where a node may be named: anywhere but in its files' own
+// [size, CID]. For the order nodes are written in: a node after every node of its package it names.
+void EachNodeName(const nlohmann::ordered_json &Node, const std::function<void(const std::string &)> &Fn);
+// The nodes a node certainly names: its TAKE keys (its WHEN branches' too), its INTO, and what is spelled as a CID in a
+// condition (a WHEN branch's, a take's, an edit's). Each must be a node that was written: one that is not is a name of
+// nothing.
+std::vector<std::string> NodeReferences(const nlohmann::ordered_json &Node);
+
+// A CID wherever it stands in a text (whole, before a '/', inside a condition), given as the CID its node was written
+// with; and a node (its FILES flat, which name no node and are left as they are) with every such name pointed anew.
+std::string PointText(const std::string &Text, const std::map<std::string, std::string> &Renamed);
+nlohmann::ordered_json PointNode(nlohmann::ordered_json Node, const std::map<std::string, std::string> &Renamed);
+
+// Whether a state the builder composed for a node (NodeFile, in a folder with the nodes it reaches) is the state the
+// proof composes for it: the proof shares none of the builder's code and lays a node's layers as a launch does.
+bool StateIsTheProofs(Table &Store, const StateRoot &State, const std::string &NodeFile, D3::Prover *Kept, std::string *Why);
+
+// A package of the final format as written before 31 December 2026 (files as full paths, members only in the records)
+// written as it is now, into an empty folder: nodes as trees with their members, records naming members without size
+// and CID, every name of a node pointed at its new CID. Nothing is decoded; each delta's new bytes are copied as they
+// are. Renamed: the nodes written before (other packages' too), by old CID; this package's are added.
+struct RenodeResult
+{
+    size_t Nodes = 0;
+    uint64_t Members = 0, NodeBytesBefore = 0, NodeBytesAfter = 0, UnitBytesBefore = 0, UnitBytesAfter = 0;
+    std::vector<std::pair<std::string, std::string>> Renamed;   // (this package's: old CID, new CID, in the order written)
+};
+// Also: CIDs that stand for a node of this package by its file's name (a staged node's CID, which a take of an address
+// written before 31 December still names: the repack of then pointed only whole takes at the node it wrote). Each is
+// pointed at that node's new CID, and that node is written first.
+bool Renode(const std::string &Old, const std::string &Into, std::map<std::string, std::string> *Renamed, RenodeResult *Res, std::string *Error = nullptr,
+            const std::map<std::string, std::string> &Also = {});
+
+// Source (when given, with DiffNodes): a link whose child has a TAKE that does not take the linked parent whole is no
+// longer refused: the child is not built over that node, but the files it lists that are members of that node's
+// containers may be taken from it (TakeMembers), so (*Source)[i] names it and (*Parent)[i] stays empty.
 bool RepackParents(const std::vector<RepackNode> &Nodes, const std::map<std::string, std::string> &Links, bool DiffNodes,
-                   std::vector<std::string> *Parent, std::string *Error = nullptr);
+                   std::vector<std::string> *Parent, std::string *Error = nullptr, std::vector<std::string> *Source = nullptr);
+
+// The files of a node that are members of the containers another node lists, as takes of them (spec 25.2: an address
+// inside a container, placed at a path). Take: the TAKE entries to write, in order (an address of ParentFile's node and
+// its place, or false: left out). Rest: the FILES that stay the node's own. Bytes, Files: what the takes give.
+// A proposal: whoever writes the node holds its state to the listing it came from.
+struct MemberTakes
+{
+    std::vector<std::pair<std::string, nlohmann::ordered_json>> Take;
+    nlohmann::ordered_json Rest;
+    uint64_t Bytes = 0, Files = 0;
+};
+bool TakeMembers(const std::string &ParentFile, const nlohmann::ordered_json &Files, std::string *ParentCid, MemberTakes *Out, std::string *Error = nullptr);
 
 // A FILES value (gen 10, 25.1) as a state entry, and back.
 bool EntryOfValue(const std::string &Path, const nlohmann::ordered_json &V, StateEntry *E);

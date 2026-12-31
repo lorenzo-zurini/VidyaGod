@@ -69,6 +69,51 @@ std::string Noise(size_t N, unsigned Seed)
 
 std::string Read(const std::string &P) { std::ifstream I(P, std::ios::binary); return std::string(std::istreambuf_iterator<char>(I), {}); }
 
+std::string CidOfBytes(const std::string &X) { return Build::HashBytes(reinterpret_cast<const unsigned char *>(X.data()), X.size(), 1).Cid; }
+
+// FILES is a tree (25.3). A node's own FILES by address (25.4: the names from the root joined by '/'), as a walk of the
+// tree gives them: files, empty folders, links, removals (a folder's ".": null at the folder's address) and edits.
+std::map<std::string, nlohmann::ordered_json> ByAddress(const nlohmann::ordered_json &Node)
+{
+    std::map<std::string, nlohmann::ordered_json> Out;
+    if (Node.is_object() && Node.contains("FILES")) for (auto &[A, V] : Node10::FlatFiles(Node["FILES"])) { CHECK(!Out.count(A)); Out[A] = V; }
+    return Out;
+}
+
+// The members of the containers a node file lists (25.3: under "<file>#<ENC>" beside the file, a tree), each by its
+// address, the one its storage record names it by: its size and CID, or Gone (listed null). The record never repeats
+// a member's size or CID (26): the node is where they are said.
+struct MemberOf { bool Gone = false; uint64_t Size = 0; std::string Cid; };
+std::map<std::string, MemberOf> NodeMembers(const std::string &NodeFile)
+{
+    std::map<std::string, MemberOf> Out;
+    std::string Err;
+    CHECK(Node10::Read(Read(NodeFile), nullptr, [&](const std::string &A, bool Gone, uint64_t Size, const std::string &Cid) {
+        CHECK(!Out.count(A));
+        Out[A] = { Gone, Size, Cid };
+        return true; }, Err));
+    if (!Err.empty()) std::fprintf(stderr, "    members of %s: %s\n", NodeFile.c_str(), Err.c_str());
+    return Out;
+}
+// Whether the node lists the member at Address with this size (and this CID, when one is given).
+bool NodeListsMember(const std::string &NodeFile, const std::string &Address, uint64_t Size, const std::string &Cid = std::string())
+{
+    const auto Ms = NodeMembers(NodeFile);
+    const auto It = Ms.find(Address);
+    const bool Ok = It != Ms.end() && !It->second.Gone && It->second.Size == Size && !It->second.Cid.empty() && (Cid.empty() || It->second.Cid == Cid);
+    if (!Ok) std::fprintf(stderr, "    the node lists %s %s\n", Address.c_str(), It == Ms.end() ? "not at all" : It->second.Gone ? "as gone" : (std::to_string(It->second.Size) + " " + It->second.Cid).c_str());
+    return Ok;
+}
+// A record's line for Address, after the address and its tab ("=\t<pieces>" for a member or a listed file: no size, no
+// CID); "<none>" when the record has no line that begins with the address.
+std::string LineOf(const std::string &Record, const std::string &Address)
+{
+    const size_t At = Record.find("\n" + Address + "\t");
+    if (At == std::string::npos) return "<none>";
+    const size_t From = At + Address.size() + 2, End = Record.find('\n', From);
+    return Record.substr(From, End == std::string::npos ? End : End - From);
+}
+
 std::string MakeFolder(const std::string &R)
 {
     const std::string F = R + "/src";
@@ -151,11 +196,13 @@ TEST(commit_folder_makes_every_file_the_engine_can_produce_and_check)
     CHECK(Node10::Check(Node).empty());
     CHECK(Node10::Canonical(Node) == Bytes);
     const auto &Files = Node["FILES"];
-    CHECK(Files["odd/a%23b%3Ac%25d.txt"].is_array());
-    CHECK(Files["bin/run.sh"].size() == 3 && Files["bin/run.sh"][2] == "755");
-    CHECK(Files["saves"].is_object() && Files["saves"].empty());
-    CHECK(Files["data/readme-link"]["LINK"] == "../readme.txt");
-    CHECK(Files["data/big.bin"][1] == Cid::OfFile(F + "/data/big.bin"));
+    // (a tree: a folder holds its children by name, each name with its escapes)
+    CHECK(Files.contains("odd") && Files["odd"].contains("a%23b%3Ac%25d.txt") && Files["odd"]["a%23b%3Ac%25d.txt"].is_array());
+    CHECK(Files.contains("bin") && Files["bin"].contains("run.sh") && Files["bin"]["run.sh"].size() == 3 && Files["bin"]["run.sh"][2] == "755");
+    CHECK(Files.contains("saves") && Files["saves"].is_object() && Files["saves"].empty());
+    CHECK(Files.contains("data") && Files["data"].contains("readme-link") && Files["data"]["readme-link"].contains("LINK") && Files["data"]["readme-link"]["LINK"] == "../readme.txt");
+    CHECK(Files.contains("data") && Files["data"].contains("big.bin") && Files["data"]["big.bin"][1] == Cid::OfFile(F + "/data/big.bin"));
+    for (auto It = Files.begin(); It != Files.end(); ++It) CHECK(It.key().find('/') == std::string::npos);   // (no key is a path)
 
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache"));
 
@@ -313,6 +360,8 @@ void MakeZip(const std::string &Path, const std::map<std::string, std::string> &
 // Teeth: a container stored whole instead of decoded (its members compressed inside, never deduped or patched), a
 // coded line the engine cannot make back, a content whose pieces miss a member or a gap, or a member made by nothing:
 // each fails here, the engine's cache (which makes every coded line through the plugin, and hashes it) being the judge.
+// And a member the node does not list in its container's contents (with its size and CID), or one whose record line
+// repeats them (USER 31 December 2026: the members are the node's to list, the record names them and how they are made).
 TEST(a_container_is_decoded_proven_and_its_members_stored_as_files)
 {
     const std::string R = Root("decode");
@@ -340,9 +389,22 @@ TEST(a_container_is_decoded_proven_and_its_members_stored_as_files)
     CHECK(Tree.find("\nplugin\t") == std::string::npos && Tree.find("\nenc\t") == std::string::npos);
     CHECK(Tree.find("\ngame.pk3#ZIP\t") != std::string::npos && Tree.find("\t./game.pk3#ZIP#gap\t0..") != std::string::npos && Tree.find("\t./game.pk3#ZIP:data/level3.txt\t0..") != std::string::npos);
     CHECK(Tree.find("\ngame.pk3#ZIP:data/level3.txt\t") != std::string::npos);
-    CHECK(Tree.find("\ngame.pk3#ZIP:maps/a%23b.txt\t5000\t") != std::string::npos);
+    // a member's line names it and how it is made, without its size or CID: the node lists them, in the zip's contents
+    // beside the zip ("game.pk3#ZIP": a tree, the member's name escaped)
+    CHECK(LineOf(Tree, "game.pk3#ZIP:maps/a%23b.txt").rfind("=\tnew\t", 0) == 0);
+    CHECK(NodeListsMember(Res.Node, "game.pk3#ZIP:maps/a%23b.txt", 5000, CidOfBytes(Files["maps/a#b.txt"])));
+    {
+        const auto NJ = nlohmann::ordered_json::parse(Read(Res.Node), nullptr, false);
+        const bool There = NJ.is_object() && NJ.contains("FILES") && NJ["FILES"].contains("game.pk3") && NJ["FILES"].contains("game.pk3#ZIP") && NJ["FILES"]["game.pk3#ZIP"].contains("maps")
+                           && NJ["FILES"]["game.pk3#ZIP"]["maps"].contains("a%23b.txt");
+        CHECK(There);
+        if (There) CHECK(NJ["FILES"]["game.pk3#ZIP"]["maps"]["a%23b.txt"] == nlohmann::ordered_json::array({ 5000, CidOfBytes(Files["maps/a#b.txt"]) }));
+        if (There) CHECK(NJ["FILES"]["game.pk3#ZIP"].contains("readme.txt") && NJ["FILES"]["game.pk3#ZIP"]["readme.txt"] == nlohmann::ordered_json::array({ 10, CidOfBytes("hello zip\n") }));
+    }
+    CHECK(NodeMembers(Res.Node).size() == 2 * Files.size());       // (each zip's eight, and nothing that is no member: no gap, no content)
     CHECK(Tree.find("\nzcopy.pk3\t=\t./game.pk3\t0..") != std::string::npos);
-    CHECK(Tree.find("\nzcopy.pk3#ZIP:readme.txt\t10\t") != std::string::npos && Tree.find("\t=\t./game.pk3#ZIP:readme.txt\t0..10\n") != std::string::npos);
+    CHECK(LineOf(Tree, "zcopy.pk3#ZIP:readme.txt") == "=\t./game.pk3#ZIP:readme.txt\t0..10");
+    CHECK(NodeListsMember(Res.Node, "zcopy.pk3#ZIP:readme.txt", 10, CidOfBytes("hello zip\n")));
     // the reader makes both zips back, bit for bit, from what the delta holds (through its map, and through its record)
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
@@ -518,22 +580,29 @@ TEST(a_container_reads_its_side_input_and_its_line_names_it)
     }
     CHECK(Tree.find("\t" + HPck.Cid) == std::string::npos);                 // (the pack's CID is its node's to say)
     (void)HTab; (void)HBhd;
-    {   // every member a range of the pack, each made by the reader from the delta alone and hashed to the CID its line says
+    {   // every member a range of the pack, each made by the reader from the delta alone and hashed to the CID the node
+        // lists it with (its line names it and its range, and says neither its size nor its CID)
         size_t N = 0;
         delta3::Reader Rd;
+        const auto Listed = NodeMembers(Res.Node);
         for (size_t At = Tree.find("\nunits/XCOM.PCK#XCOMPCK:"); At != std::string::npos; At = Tree.find("\nunits/XCOM.PCK#XCOMPCK:", At + 1))
         {
             const size_t E = Tree.find('\n', At + 1);
             const std::string L = Tree.substr(At + 1, E - At - 1);
-            const size_t T1 = L.find('\t'), T2 = L.find('\t', T1 + 1), T3 = L.find('\t', T2 + 1);
-            CHECK(L.find("\t=\t./units/XCOM.PCK\t", T3) == T3);
+            const size_t T1 = L.find('\t');
+            CHECK(L.find("\t=\t./units/XCOM.PCK\t", T1) == T1);
+            const auto Me = Listed.find(L.substr(0, T1));
+            CHECK(Me != Listed.end() && !Me->second.Gone && !Me->second.Cid.empty());
             std::string OErr;
             const auto S = Rd.openByRecord(Res.Unit, L.substr(0, T1), OErr, Res.NodeCid);
             std::string B(S ? static_cast<size_t>(S->size()) : 0, '\0');
-            CHECK(S && S->preadAll(B.data(), B.size(), 0) && Build::HashBytes(reinterpret_cast<const unsigned char *>(B.data()), B.size(), 1).Cid == L.substr(T2 + 1, T3 - T2 - 1));
+            CHECK(S && S->preadAll(B.data(), B.size(), 0) && Me != Listed.end() && B.size() == Me->second.Size && Build::HashBytes(reinterpret_cast<const unsigned char *>(B.data()), B.size(), 1).Cid == Me->second.Cid);
             ++N;
         }
         CHECK(N > 100);
+        size_t InNode = 0;                                       // (and the node lists no member of the pack the record does not name)
+        for (const auto &[A, M] : Listed) InNode += A.rfind("units/XCOM.PCK#XCOMPCK:", 0) == 0;
+        CHECK_EQ(InNode, N);
     }
     CHECK(Tree.find("\nchr/c1000.tpfbdt#BXF:") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
@@ -791,7 +860,8 @@ TEST(side_files_are_tried_in_order_never_the_container_and_wildcards_stay_in_the
     CHECK(Build::CommitFolder(R + "/src", R + "/pkg", "Wild", Store.get(), &Res1, &Err, O));
     const auto Ms = Members(Read(Res1.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    CHECK(Res1.Opened == 1 && Tree.find("BIFFKEY") == std::string::npos && Tree.find("\ndata/AREA.BIF#BIFF:000000.2da\t1000\t") != std::string::npos && Tree.find("\t=\t./data/AREA.BIF\t116..1116\n") != std::string::npos);
+    CHECK(Res1.Opened == 1 && Tree.find("BIFFKEY") == std::string::npos && LineOf(Tree, "data/AREA.BIF#BIFF:000000.2da") == "=\t./data/AREA.BIF\t116..1116");
+    CHECK(NodeListsMember(Res1.Node, "data/AREA.BIF#BIFF:000000.2da", 1000, CidOf(Res[0])));   // (its size and CID: the node's to say)
     // the same key in data/ is the BIF's side input
     Put(R + "/src2/data/AREA.BIF", Bif);
     Put(R + "/src2/data/chitin.key", MakeKey(static_cast<uint32_t>(Bif.size()), Res.size()));
@@ -799,7 +869,8 @@ TEST(side_files_are_tried_in_order_never_the_container_and_wildcards_stay_in_the
     CHECK(Build::CommitFolder(R + "/src2", R + "/pkg2", "Wild", Store.get(), &Res2, &Err, O));
     const auto Ms2 = Members(Read(Res2.Unit));
     const std::string Tree2 = Ms2.empty() ? std::string() : Ms2[0].Data;
-    CHECK(Tree2.find("\ndata/AREA.BIF#BIFFKEY:RES0.2da\t1000\t") != std::string::npos && Tree2.find("#BIFF:") == std::string::npos);
+    CHECK(LineOf(Tree2, "data/AREA.BIF#BIFFKEY:RES0.2da").rfind("=\t", 0) == 0 && Tree2.find("#BIFF:") == std::string::npos);
+    CHECK(NodeListsMember(Res2.Node, "data/AREA.BIF#BIFFKEY:RES0.2da", 1000, CidOf(Res[0])));
     CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg2", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -846,15 +917,20 @@ TEST(a_probed_member_named_as_a_side_input_is_stored)
     // the provider is its base's bytes under their old name; the dictionary inside it, which the base never opened, is
     // an entry of this delta because a line reads it
     CHECK(Tree.find("\nPack/ZsDic.pack.zs\t=\t/Pack/ZsDic.pack.bin\t0.." + std::to_string(Packed.size()) + "\n") != std::string::npos);
-    CHECK(Tree.find("\nPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\t" + std::to_string(Dict.size()) + "\t" + DictCid + "\t=\tnew\t") != std::string::npos);
+    CHECK(LineOf(Tree, "Pack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic").rfind("=\tnew\t", 0) == 0);
+    CHECK(NodeListsMember(Res2.Node, "Pack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic", Dict.size(), DictCid));   // (listed by the node, inside the provider's contents)
     CHECK(Tree.find("\tPack/ZsDic.pack.zs#ZSTD:data#SARC:zs.zsdic\n") != std::string::npos);
     CHECK(EngineMakesEveryFile(Res2.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
 
-// A repack: a package whose storage keeps a zip whole (a plain file) becomes one whose zip is decoded, the node byte
-// for byte the same. Teeth: a node rewritten; a file it names left unmade; the zip kept whole; a WHEN subtree's file
-// at the same address as another missed.
+// A repack: a package whose storage keeps a zip whole (a plain file) becomes one whose zip is decoded. Its node, a
+// staged one (FILES a flat list, indented), is written in the final form and is otherwise the node it was: its fields
+// and their order, its FILES as the tree of the same addresses in the same order, each WHEN branch's too, and beside
+// the zip the members the repack found in it (25.3; before 31 December 2026 the node was kept byte for byte, its
+// members named only by the record). Teeth: a node rewritten in anything else (a field, a file, an order); the members
+// left out of it; a file it names left unmade; the zip kept whole; a WHEN subtree's file at the same address as
+// another missed.
 TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
 {
     const std::string R = Root("repack");
@@ -895,7 +971,19 @@ TEST(a_repack_decodes_the_old_storage_and_keeps_the_node)
     Build::CommitOptions O; O.CacheDir = R + "/cache"; O.NodeBytes = NodeBytes;
     CHECK(Build::Commit(*Src, R + "/new", "Game 1.0", Store.get(), &Res, &Err, O));
     CHECK(Err.empty() && Res.Decoded == 1 && Res.Members == Files.size());
-    CHECK(Read(R + "/new/Game 1.0.json") == NodeBytes);
+    {
+        nlohmann::ordered_json Want = N, Dir = nlohmann::ordered_json::object();
+        std::string NW;
+        CHECK(Node10::NestNode(Want, NW));
+        for (const auto &[K, V] : Want["FILES"]["%GameDir%"].items())
+        {
+            Dir[K] = V;
+            if (K == "game.pk3") for (const auto &[M, B] : Files) Dir["game.pk3#ZIP"]["maps"][M.substr(5)] = nlohmann::ordered_json::array({ B.size(), CidOf(B) });
+        }
+        Want["FILES"]["%GameDir%"] = Dir;
+        CHECK(Read(R + "/new/Game 1.0.json") == Want.dump());
+        CHECK(Node10::Check(Want).empty() && Dir.size() == 4);
+    }
     {   // a node file named with a leading dot keeps its name (".NET Runtime 10.0.14 (Linux x64).json")
         auto Dot = Build::StoredSource::Open(N, { R + "/old" }, R + "/cache", R + "/scratch6", ".Game", nullptr);
         Build::CommitResult Rd;
@@ -1009,7 +1097,8 @@ TEST(a_zip_with_stored_members_is_decoded_and_they_are_stored_once)
     const std::string Jar = Read(R + "/src/lib.jar");
     (void)Jar; (void)Cls;
     // the stored image: a member like the others, no range of the jar, its bytes in the unit once
-    CHECK(Tree.find("\nlib.jar#ZIP:art/logo.png\t" + std::to_string(Png.size()) + "\t" + CidOf(Png) + "\t=\t") != std::string::npos);
+    CHECK(LineOf(Tree, "lib.jar#ZIP:art/logo.png").rfind("=\t", 0) == 0);
+    CHECK(NodeListsMember(Res.Node, "lib.jar#ZIP:art/logo.png", Png.size(), CidOf(Png)));
     CHECK(Tree.find("\t=\t./lib.jar\t") == std::string::npos);
     uint64_t Stored = 0;
     for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
@@ -1017,8 +1106,10 @@ TEST(a_zip_with_stored_members_is_decoded_and_they_are_stored_once)
     // the duplicate: stored once (its deflated copy's bytes), the other the first by its path
     // (22 December: the first is whatever the version's stream found for it, new bytes or bytes the version already
     // holds; what matters is that the second costs nothing)
-    CHECK(Tree.find("\nlib.jar#ZIP:x/dup.bin\t" + std::to_string(Dup.size()) + "\t" + CidOf(Dup) + "\t=\t") != std::string::npos);
-    CHECK(Tree.find("\nlib.jar#ZIP:y/dup.bin\t" + std::to_string(Dup.size()) + "\t" + CidOf(Dup) + "\t=\t./lib.jar#ZIP:x/dup.bin\t0.." + std::to_string(Dup.size()) + "\n") != std::string::npos);
+    CHECK(LineOf(Tree, "lib.jar#ZIP:x/dup.bin").rfind("=\t", 0) == 0);
+    CHECK(NodeListsMember(Res.Node, "lib.jar#ZIP:x/dup.bin", Dup.size(), CidOf(Dup)));
+    CHECK(LineOf(Tree, "lib.jar#ZIP:y/dup.bin") == "=\t./lib.jar#ZIP:x/dup.bin\t0.." + std::to_string(Dup.size()));
+    CHECK(NodeListsMember(Res.Node, "lib.jar#ZIP:y/dup.bin", Dup.size(), CidOf(Dup)));
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -1083,7 +1174,8 @@ TEST(a_zip_of_stored_members_is_read_in_place_and_rejoined)
     // no line is a range of the zip: it is made of its members and the bytes between them, the inner zip by its closed line
     CHECK(Tree.find("\t=\t./game/res.goo\t") == std::string::npos);
     CHECK(Tree.find("\ngame/res.goo\t=\t./game/res.goo#ZIP#gap\t0..") != std::string::npos);
-    CHECK(Tree.find("\ngame/res.goo#ZIP:res/manual.zip\t" + std::to_string(Inner.size()) + "\t" + Build::HashBytes(reinterpret_cast<const unsigned char *>(Inner.data()), Inner.size(), 1).Cid + "\t=\tZIP/") != std::string::npos);
+    CHECK(LineOf(Tree, "game/res.goo#ZIP:res/manual.zip").rfind("=\tZIP/", 0) == 0);
+    CHECK(NodeListsMember(Res.Node, "game/res.goo#ZIP:res/manual.zip", Inner.size(), CidOfBytes(Inner)));
     // the inner zip's deflated bytes are nowhere in the unit: the noise, the text once, and little else
     uint64_t Stored = 0;
     for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
@@ -1116,7 +1208,8 @@ TEST(a_stored_member_of_a_closed_zip_is_a_member_of_its_content)
     // the zip is closed, and no member is a range of it: the inner zip is closed too, the stored noise a file
     CHECK(Tree.find("\ngame/data.zip\t=\tZIP/") != std::string::npos);
     CHECK(Tree.find("\t=\t./game/data.zip\t") == std::string::npos);
-    CHECK(Tree.find("\ngame/data.zip#ZIP:res/manual.zip\t" + std::to_string(Inner.size()) + "\t" + Build::HashBytes(reinterpret_cast<const unsigned char *>(Inner.data()), Inner.size(), 1).Cid + "\t=\tZIP/") != std::string::npos);
+    CHECK(LineOf(Tree, "game/data.zip#ZIP:res/manual.zip").rfind("=\tZIP/", 0) == 0);
+    CHECK(NodeListsMember(Res.Node, "game/data.zip#ZIP:res/manual.zip", Inner.size(), CidOfBytes(Inner)));
     // the inner zip's deflated bytes are nowhere in the unit
     uint64_t Stored = 0;
     for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
@@ -1179,7 +1272,9 @@ TEST(a_zip_of_stored_plain_members_is_stored_as_the_file_it_is)
     if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
     CHECK(Tree.find("\nart.zip\t=\tnew\t") != std::string::npos);
     // (its members: the zip's own stored bytes, no bytes of their own)
-    CHECK(Tree.find("\tbafkreie6qt7h4yhutwbnmivlqvpzib7ac6bsltau5gdkugaukphnujypgy\t=\tnew\t35..9035\n") != std::string::npos || Tree.find("\nart.zip#ZIP:a.png\t9000\t") != std::string::npos);
+    // (named by the record, a line with no size or CID; the node lists it with both: bafkreie6qt…, the picture's)
+    CHECK(LineOf(Tree, "art.zip#ZIP:a.png").rfind("=\t", 0) == 0);
+    CHECK(CidOfBytes(Noise(9000, 81)) == "bafkreie6qt7h4yhutwbnmivlqvpzib7ac6bsltau5gdkugaukphnujypgy" && NodeListsMember(Res.Node, "art.zip#ZIP:a.png", 9000, CidOfBytes(Noise(9000, 81))));
     uint64_t Stored = 0;
     for (size_t I = 1; I < Ms.size(); ++I) Stored += Ms[I].Data.size();
     CHECK(Stored < Zip.size() + 2000);
@@ -1318,9 +1413,8 @@ TEST(a_stored_member_after_its_deflated_twin_is_stored_once)
     const size_t G = Tree.find("\npak.zip#ZIP#gap\t");
     CHECK(G != std::string::npos && std::stoull(Tree.substr(G + 17)) < 2000);
     if (getenv("VG_SHOW_TREE")) fprintf(stderr, "%s\n", Tree.c_str());
-    const size_t U = Tree.find("\npak.zip#ZIP:u/small.txt\t20\t");
-    CHECK(U != std::string::npos);
-    if (U != std::string::npos) CHECK(Tree.substr(U, Tree.find('\n', U + 1) - U).find("\t=\t./pak.zip#ZIP:t/small.txt\t0..20") != std::string::npos);
+    CHECK(LineOf(Tree, "pak.zip#ZIP:u/small.txt").rfind("=\t./pak.zip#ZIP:t/small.txt\t0..20", 0) == 0);
+    CHECK(NodeListsMember(Res.Node, "pak.zip#ZIP:u/small.txt", 20, CidOfBytes("twenty bytes, said..")));
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -1464,7 +1558,12 @@ TEST(a_version_is_one_stream_over_its_parents_anchor_found_under_any_name)
     CHECK(A9 != std::string::npos && Tree.find("\t/data/file0.dat\t1235..20000\n", A9) < Tree.find('\n', A9 + 1) + 1);
     CHECK(Tree.find("\t/data/file0.dat\t0..1234\t") == std::string::npos);
     // (a copy from inside the parent's zip says which member it is from, not an offset into the zip's content)
-    CHECK(Tree.find("\ngame.pk3#ZIP:renamed_level0.bin\t30000\t") != std::string::npos && Tree.find("\t=\t/game.pk3#ZIP:level0.bin\t0..4321\tnew\t") != std::string::npos);
+    CHECK(LineOf(Tree, "game.pk3#ZIP:renamed_level0.bin").rfind("=\t/game.pk3#ZIP:level0.bin\t0..4321\tnew\t", 0) == 0);
+    CHECK(NodeListsMember(V1.Node, "game.pk3#ZIP:renamed_level0.bin", 30000, CidOfBytes(Zipped1["renamed_level0.bin"])));
+    {   // (and the member under its old name is gone: null in the zip's contents, "-" in the record)
+        const auto Listed = NodeMembers(V1.Node);
+        CHECK(Listed.count("game.pk3#ZIP:level0.bin") && Listed.at("game.pk3#ZIP:level0.bin").Gone && LineOf(Tree, "game.pk3#ZIP:level0.bin") == "-");
+    }
     CHECK(Tree.find("\t/game.pk3#ZIP\t") == std::string::npos);
     CHECK(Tree.find("@") == std::string::npos && Tree.find("#anchor") == std::string::npos && Tree.find("#new") == std::string::npos);
     CHECK(EngineMakesEveryFile(V0.Node, R + "/pkg", R + "/cache2"));
@@ -2439,7 +2538,8 @@ TEST(a_container_inside_containers_gives_each_level_back_as_it_is_decoded)
     CHECK(Res.ScratchHeld >= S && Res.ScratchHeld < S + 60 * M);
     const auto Ms = Members(Read(Res.Unit));
     const std::string Tree = Ms.empty() ? std::string() : Ms[0].Data;
-    CHECK(Tree.find("\ndeep.sarc#SARC:l1.sarc#SARC:l2.sarc#SARC:f.bin\t" + std::to_string(S) + "\t") != std::string::npos);
+    CHECK(LineOf(Tree, "deep.sarc#SARC:l1.sarc#SARC:l2.sarc#SARC:f.bin").rfind("=\t", 0) == 0);
+    CHECK(NodeListsMember(Res.Node, "deep.sarc#SARC:l1.sarc#SARC:l2.sarc#SARC:f.bin", S, CidOfBytes(F)));   // (each level's contents inside the one above: 25.3)
     CHECK(EngineMakesEveryFile(Res.Node, R + "/pkg", R + "/cache2"));
     fs::remove_all(R);
 }
@@ -3747,6 +3847,8 @@ struct TakePkg
         N["LABEL"] = Label;
         N["TAKE"] = Take;
         for (const auto &[P, B] : Files) N["FILES"][P] = OJ::array({ B.size(), CidOfText(B) });
+        std::string Why;                                        // (its files by address, written as their tree: 25.3)
+        CHECK(Node10::NestNode(N, Why));
         CHECK(Node10::Check(N).empty());
         Build::FolderSource S(Lay(Files));
         Build::CommitOptions O; O.NodeBytes = N.dump(); O.Parent = Parent;
@@ -3805,7 +3907,10 @@ TEST(a_child_is_built_over_a_parent_that_takes_two_nodes_whose_files_meet_at_a_p
     const OJ Node = OJ::parse(Read(C.Node), nullptr, false);
     CHECK(Node.is_object() && Node["TAKE"].size() == 1 && Node["TAKE"].begin().key() == P.NodeCid);
     CHECK_EQ(C.Listed, uint64_t(3));
-    CHECK(Node.is_object() && Node["FILES"].contains("turn.txt") && Node["FILES"].contains("new.txt") && Node["FILES"].contains("b/only.txt") && Node["FILES"]["b/only.txt"].is_null());
+    {   // (by address: the file gone lies in a folder of the node's tree)
+        const auto Fa = ByAddress(Node);
+        CHECK(Node.is_object() && Fa.count("turn.txt") && Fa.count("new.txt") && Fa.count("b/only.txt") && Fa.at("b/only.txt").is_null());
+    }
     CHECK(ProvesItsWholeState(C.Node));
     CHECK(LaunchShowsTheFolder(K.Dir, C.Node, Folder, K.Scratch()));
 }
@@ -3864,7 +3969,10 @@ TEST(a_child_is_built_over_a_parent_that_takes_a_node_into_a_place)
     const Build::CommitResult C = K.Folder("Child", Folder, P.Node);
     const OJ Node = OJ::parse(Read(C.Node), nullptr, false);
     CHECK_EQ(C.Listed, uint64_t(2));
-    CHECK(Node.is_object() && Node["FILES"].contains("%GameDir%/mods/loose.txt") && Node["FILES"].contains("%GameDir%/mods/deep/in.txt") && Node["FILES"]["%GameDir%/mods/deep/in.txt"].is_null());
+    {
+        const auto Fa = ByAddress(Node);
+        CHECK(Node.is_object() && Fa.count("%GameDir%/mods/loose.txt") && Fa.count("%GameDir%/mods/deep/in.txt") && Fa.at("%GameDir%/mods/deep/in.txt").is_null());
+    }
     CHECK(ProvesItsWholeState(C.Node));
     CHECK(LaunchShowsTheFolder(K.Dir, C.Node, Folder, K.Scratch()));
 }
@@ -3973,6 +4081,8 @@ std::string WrittenAsADiff(TakePkg &K, const std::string &Label, const FileSet &
     N["LABEL"] = Label;
     N["TAKE"][PCid] = true;
     if (!D.empty()) N["FILES"] = D;
+    // (the diff is by address; the node written holds its tree, as `build10 repack --diff-nodes` writes it)
+    if (std::string Why; !Node10::NestNode(N, Why)) return "the node written is not a gen 10 node: " + Why;
     if (!Node10::Check(N).empty()) return "the node written is not a gen 10 node: " + Node10::Check(N);
     auto Src = Build::StoredSource::Open(Whole, { Old }, K.R + "/cache", K.Scratch(), Label, &Err);
     if (!Src) return "its old storage: " + Err;
@@ -4036,8 +4146,11 @@ TEST(a_node_written_as_a_diff_from_a_parent_that_takes_two_is_proven_to_be_its_w
     const OJ Node = OJ::parse(Read(C.Node), nullptr, false);
     CHECK(Node.is_object() && Node["TAKE"].size() == 1 && Node["TAKE"].begin().key() == P.NodeCid);
     // (what differs: all.bin back to the parent's own bytes, own.txt and the library's readme gone, new.txt)
-    CHECK(Node.is_object() && Node["FILES"].size() == 4 && Node["FILES"].contains("data/all.bin") && Node["FILES"].contains("new.txt")
-          && Node["FILES"].contains("own.txt") && Node["FILES"]["own.txt"].is_null() && Node["FILES"].contains("redist/readme.txt") && Node["FILES"]["redist/readme.txt"].is_null());
+    {   // (four addresses in its tree, two of them inside folders)
+        const auto Fa = ByAddress(Node);
+        CHECK(Node.is_object() && Fa.size() == 4 && Fa.count("data/all.bin") && Fa.count("new.txt")
+              && Fa.count("own.txt") && Fa.at("own.txt").is_null() && Fa.count("redist/readme.txt") && Fa.at("redist/readme.txt").is_null());
+    }
     CHECK(ProvesItsWholeState(C.Node));
     CHECK(ProofStateIs(C.Node, Listing));
     CHECK(LaunchShowsTheFolder(K.Dir, C.Node, Listing, K.Scratch()));
@@ -4049,7 +4162,10 @@ TEST(a_node_written_as_a_diff_from_a_parent_that_takes_two_is_proven_to_be_its_w
     if (!Err2.empty()) std::fprintf(stderr, "    written as a diff: %s\n", Err2.c_str());
     CHECK(Err2.empty());
     const OJ Node2 = OJ::parse(Read(C2.Node), nullptr, false);
-    CHECK(Node2.is_object() && Node2["FILES"].size() == 2 && Node2["FILES"].contains("data/one.bin") && Node2["FILES"].contains("last.txt") && Node2["FILES"]["last.txt"].is_null());
+    {
+        const auto Fa = ByAddress(Node2);
+        CHECK(Node2.is_object() && Fa.size() == 2 && Fa.count("data/one.bin") && Fa.count("last.txt") && Fa.at("last.txt").is_null());
+    }
     CHECK(ProvesItsWholeState(C2.Node) && ProofStateIs(C2.Node, Next));
     CHECK(LaunchShowsTheFolder(K.Dir, C2.Node, Next, K.Scratch()));
 }
@@ -4132,7 +4248,12 @@ TEST(a_path_removed_and_given_again_is_written_proven_and_shown_by_a_launch)
         const Build::CommitResult P = K.Given("With an empty folder", T);
         const Build::CommitResult S = Written("First save", { { "a.txt", "A" }, { "x.txt", "x, as first shipped" }, { "e.txt", "E" }, { "saves/one.sav", "a save" } }, P.Node);
         const OJ N = OJ::parse(Read(S.Node), nullptr, false);
-        CHECK(N.is_object() && N["FILES"].contains("saves") && N["FILES"]["saves"].is_null() && N["FILES"].contains("saves/one.sav"));
+        // (by address: "saves" null and "saves/one.sav"; in the node's tree: the folder with its ".": null, what the
+        // parent gave there removed first, and the file)
+        const auto Fa = ByAddress(N);
+        CHECK(N.is_object() && Fa.count("saves") && Fa.at("saves").is_null() && Fa.count("saves/one.sav") && Fa.at("saves/one.sav").is_array());
+        CHECK(N.is_object() && N.contains("FILES") && N["FILES"].contains("saves") && N["FILES"]["saves"].is_object() && N["FILES"]["saves"].contains(".") && N["FILES"]["saves"]["."].is_null()
+              && N["FILES"]["saves"].contains("one.sav"));
     }
     {   // a removal made inside the parent's own composition, by a chain it takes first or after another node: the
         // parent's state has no such file, and a node over it gives the path again
@@ -4542,14 +4663,14 @@ TEST(a_removal_under_what_is_kept_for_the_user_is_a_removal_in_its_turn)
         CHECK(Built == Proven);
         return Built; };
     {   // a composition that keeps the folder and removes a file in it
-        OJ N; N["LABEL"] = "Keeping"; N["TAKE"][A.NodeCid] = true; N["TAKE"][B.NodeCid] = true; N["FILES"]["saves/old.sav"] = nullptr; N["KEEP"]["FILES/saves/"] = { { "NAME", "saves" } };
+        OJ N; N["LABEL"] = "Keeping"; N["TAKE"][A.NodeCid] = true; N["TAKE"][B.NodeCid] = true; N["FILES"]["saves"]["old.sav"] = nullptr; N["KEEP"]["FILES/saves/"] = { { "NAME", "saves" } };
         CHECK(Node10::Check(N).empty());
         const Build::CommitResult Kc = GivenAsWritten(K, N, {}, std::string());
         CHECK(Files(Kc) == std::set<std::string>({ "a.txt", "b.txt" }));
         CHECK(StateIsWhatALaunchShows(*K.Store, K.Dir, Kc.Node, K.Scratch()));
     }
     {   // a chain: the node that removes, and over it the end that keeps the folder
-        OJ R; R["LABEL"] = "Removing"; R["TAKE"][A.NodeCid] = true; R["FILES"]["saves/old.sav"] = nullptr;
+        OJ R; R["LABEL"] = "Removing"; R["TAKE"][A.NodeCid] = true; R["FILES"]["saves"]["old.sav"] = nullptr;
         const Build::CommitResult Rm = GivenAsWritten(K, R, {}, A.Node);
         OJ E; E["LABEL"] = "End"; E["TAKE"][Rm.NodeCid] = true; E["FILES"]["end.txt"] = OJ::array({ 3u, CidOfText("end") }); E["KEEP"]["FILES/saves/"] = { { "NAME", "saves" } };
         CHECK(Node10::Check(E).empty());
@@ -4586,6 +4707,8 @@ TEST(edits_that_leave_what_a_launch_shows_unsure_are_no_state_for_the_builder_or
         OJ N; N["LABEL"] = "Edited";
         if (Composed) { N["TAKE"][A.NodeCid] = true; N["TAKE"][B.NodeCid] = true; }
         for (const auto &[P, V] : Files) N["FILES"][P] = V;
+        std::string Why;                                        // (given by address, in this order; written as the tree of them)
+        CHECK(Node10::NestNode(N, Why));
         return N; };
     // what the builder and the proof each say of it ("": a state)
     auto Says = [&](const OJ &N, std::string *Built, std::string *Proven, std::set<std::string> *Paths) {
@@ -4618,25 +4741,27 @@ TEST(edits_that_leave_what_a_launch_shows_unsure_are_no_state_for_the_builder_or
         if (!Built.empty() || !Proven.empty()) std::fprintf(stderr, "    %s: the builder says \"%s\", the proof \"%s\"\n", Composed ? "composed" : "alone", Built.c_str(), Proven.c_str());
         CHECK(Built.empty() && Proven.empty());
         return Paths; };
+    // (an edit is one key beside its file, "<file>#<ENC>:<unit>" (25.4); A and B stand for two encodings, so that a file has
+    // two edits in a given order. A key "<file>#<ENC>" with no unit is a container's contents since 31 December 2026)
     const OJ Own = OJ::array({ 3, CidOfText("own") });
-    CHECK(Refused({ { "cfg.ini#A", Delete }, { "cfg.ini#B", Write } }, "cfg.ini is deleted by one edit and edited by another"));
-    CHECK(Refused({ { "cfg.ini#A", Write }, { "own.txt", Own }, { "cfg.ini#B", Delete } }, "cfg.ini is deleted by one edit and edited by another"));
-    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A", DeleteByOption } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
-    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A", Key } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
-    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A", WriteByOption } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
-    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A", Key }, { "cfg.ini#B", Write } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
-    CHECK(Refused({ { "own.txt", Own }, { "own.txt#A", Delete } }, "own.txt is given by the node and deleted by its own edit"));
-    CHECK(Refused({ { "dir#A", Delete }, { "stays.txt", Own }, { "dir/sub/in.txt", Own } }, "dir/sub/in.txt is given by the node and deleted by its own edit"));
+    CHECK(Refused({ { "cfg.ini#A:1", Delete }, { "cfg.ini#B:1", Write } }, "cfg.ini is deleted by one edit and edited by another"));
+    CHECK(Refused({ { "cfg.ini#A:1", Write }, { "own.txt", Own }, { "cfg.ini#B:1", Delete } }, "cfg.ini is deleted by one edit and edited by another"));
+    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A:1", DeleteByOption } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
+    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A:1", Key } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
+    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A:1", WriteByOption } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
+    CHECK(Refused({ { "cfg.ini", nullptr }, { "cfg.ini#A:1", Key }, { "cfg.ini#B:1", Write } }, "cfg.ini is listed as null and edited, and its first edit does not write it whole"));
+    CHECK(Refused({ { "own.txt", Own }, { "own.txt#A:1", Delete } }, "own.txt is given by the node and deleted by its own edit"));
+    CHECK(Refused({ { "dir#A:1", Delete }, { "stays.txt", Own }, { "dir/sub/in.txt", Own } }, "dir/sub/in.txt is given by the node and deleted by its own edit"));
     // a file listed as null that its first edit writes whole: the launch writes it, the state has no file there
-    CHECK(State(true, { { "cfg.ini", nullptr }, { "cfg.ini#A", Write }, { "cfg.ini#B", Key } }) == std::set<std::string>({ "a.txt", "b.txt" }));
-    CHECK(State(false, { { "own.txt", Own }, { "cfg.ini", nullptr }, { "cfg.ini#A", Write }, { "cfg.ini#B", Key } }) == std::set<std::string>({ "own.txt" }));
+    CHECK(State(true, { { "cfg.ini", nullptr }, { "cfg.ini#A:1", Write }, { "cfg.ini#B:1", Key } }) == std::set<std::string>({ "a.txt", "b.txt" }));
+    CHECK(State(false, { { "own.txt", Own }, { "cfg.ini", nullptr }, { "cfg.ini#A:1", Write }, { "cfg.ini#B:1", Key } }) == std::set<std::string>({ "own.txt" }));
     // each file's edits are its own: one deleted, another written and keyed, a third deleted by option and keyed
-    CHECK(State(true, { { "a.txt#A", Delete }, { "cfg.ini#A", Write }, { "cfg.ini#B", Key }, { "b.txt#A", DeleteByOption }, { "b.txt#B", Key } }) == std::set<std::string>({ "b.txt", "cfg.ini" }));
-    CHECK(State(false, { { "own.txt", Own }, { "own.txt#A", Write }, { "own.txt#B", Key }, { "dir#A", Delete }, { "dir2/in.txt", Own }, { "dir.txt", Own } }) == std::set<std::string>({ "dir.txt", "dir2/in.txt", "own.txt" }));
+    CHECK(State(true, { { "a.txt#A:1", Delete }, { "cfg.ini#A:1", Write }, { "cfg.ini#B:1", Key }, { "b.txt#A:1", DeleteByOption }, { "b.txt#B:1", Key } }) == std::set<std::string>({ "b.txt", "cfg.ini" }));
+    CHECK(State(false, { { "own.txt", Own }, { "own.txt#A:1", Write }, { "own.txt#B:1", Key }, { "dir#A:1", Delete }, { "dir2/in.txt", Own }, { "dir.txt", Own } }) == std::set<std::string>({ "dir.txt", "dir2/in.txt", "own.txt" }));
     {   // an edit that is no op at all (a number): no well-formed node for the builder; the proof, which reads a node
         // file as it is, takes it for no edit
         const std::string File = K.Dir + "/Odd.json";
-        Put(File, R"({"LABEL":"Odd","FILES":{"own.txt":[3,")" + CidOfText("own") + R"("],"own.txt#A":5}})");
+        Put(File, R"({"LABEL":"Odd","FILES":{"own.txt":[3,")" + CidOfText("own") + R"("],"own.txt#A:1":5}})");
         Build::StateRoot Rt;
         std::string Err, Why;
         CHECK(!Build::NodeState(*K.Store, File, &Rt, &Err) && Err.find("not a well-formed gen 10 node") != std::string::npos);
@@ -4645,12 +4770,12 @@ TEST(edits_that_leave_what_a_launch_shows_unsure_are_no_state_for_the_builder_or
         CHECK(Pv.State(File, &Seen, Why) && Seen.size() == 1 && Seen.count("own.txt"));
         fs::remove(File);
         // (and a listing that was never a node's, given to the builder as files: the same, no edit)
-        OJ Listing; Listing["own.txt"] = Own; Listing["own.txt#A"] = OJ::array({ 5, "five" });
+        OJ Listing; Listing["own.txt"] = Own; Listing["own.txt#A:1"] = OJ::array({ 5, "five" });
         Err.clear();
         CHECK(Build::StateReader(*K.Store, Build::ApplyFiles(*K.Store, nullptr, Listing, &Err)).Count() == 1 && Err.empty());
     }
     {   // and a commit of a node over one node with such edits is refused, by the file and the reason
-        OJ N; N["LABEL"] = "Chain edited"; N["TAKE"][A.NodeCid] = true; N["FILES"]["cfg.ini#A"] = Delete; N["FILES"]["cfg.ini#B"] = Write;
+        OJ N; N["LABEL"] = "Chain edited"; N["TAKE"][A.NodeCid] = true; N["FILES"]["cfg.ini#A:1"] = Delete; N["FILES"]["cfg.ini#B:1"] = Write;
         std::string Err;
         GivenAsWritten(K, N, {}, A.Node, &Err);
         CHECK(Err.find("its file list: cfg.ini is deleted by one edit and edited by another") != std::string::npos && !fs::exists(K.Dir + "/Chain edited.json"));

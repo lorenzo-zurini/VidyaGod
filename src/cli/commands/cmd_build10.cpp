@@ -267,7 +267,7 @@ VG_COMMANDS
             const std::string CacheDir = (AppPaths::DataRoot() / "CACHE" / "cids").string();
             auto Load = [&](const std::string &Label, std::unique_ptr<Build::StoredSource> *Src, std::vector<Build::SourceEntry> *L) {
                 std::ifstream In(Pkg / (Label + ".json"), std::ios::binary);
-                const json J = json::parse(std::string(std::istreambuf_iterator<char>(In), {}), nullptr, false);
+                const json J = Node10::ParseFlat(std::string(std::istreambuf_iterator<char>(In), {}));
                 if (J.is_discarded()) throw std::runtime_error(Label + ": no such node");
                 std::string Err;
                 *Src = Build::StoredSource::Open(J, From, CacheDir, Pkg.string() + "/.vgbuild-probe-" + std::to_string(::getpid()) + Label, Label, &Err);
@@ -626,7 +626,7 @@ VG_COMMANDS
                 for (const fs::path &F : Files)
                 {
                     std::ifstream In(F, std::ios::binary);
-                    const json J = json::parse(In, nullptr, false);
+                    const json J = Node10::ParseFlat(std::string(std::istreambuf_iterator<char>(In), {}));
                     if (!J.is_object()) continue;
                     Nd X; X.File = F.string();
                     if (J.contains("TAKE") && J["TAKE"].is_object()) for (auto It = J["TAKE"].begin(); It != J["TAKE"].end(); ++It) if (It.value().is_boolean() && It.value().get<bool>() && X.Parent.empty()) X.Parent = It.key();
@@ -844,6 +844,60 @@ VG_COMMANDS
         }, {} });
 
     Command::Register({
+        "build10 renode", "a package written before members were listed in nodes, written as it is now: nothing decoded",
+        "Until 31 December 2026 a node listed its files as full paths, and the members of an opened container stood only in "
+        "its delta's record, each with its size and CID. Now a node lists its files as a tree with the members under their "
+        "container, and a record names a member without size and CID. This writes a package of the first kind as the "
+        "second, into an empty folder: every node, every record, and each delta's new bytes copied as they are. Every "
+        "node has another CID after it, so whatever names a node (a TAKE, an INTO, a condition, a record's head) is "
+        "pointed at the new one; --renamed carries those across packages (the packages a package takes from first): it is "
+        "added to as soon as the package is written, so whoever proves the package afterwards gives a copy and keeps its "
+        "lines only when the proof holds.",
+        { AsPath(Pos("package", "the package folder to write anew")), AsPath(Opt("into", "the new package folder (must not exist yet, or be empty)", Type::String, true)),
+          AsPath(Opt("renamed", "a file of lines <CID> TAB <CID>: the nodes of packages written anew before this one, by the CID they had and the CID they have; this package's are added to it")),
+          AsPath(Opt("also", "a file of lines <CID> TAB <node file name>: other CIDs that stand for a node of this package (a staged node's, which a take of an address may still name); each is pointed at that node as written")) },
+        { "build10 renode ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/renode/[777]\\ Quake" },
+        { "Build::Renode", "Build::RewriteDelta", "Build::ReadDeltaRecord", "Build::PointNode", "Build::PointText", "Build::FinishNode", "Build::CopyFileAtomic", "Build::GoneWalk::Lists",
+          "Node10::ParseFlat", "Node10::NestNode", "Node10::Write", "Node10::MemberTree::Add", "Node10::MemberTree::Finish", "Node10::AddContents", "Node10::IsMemberAddress", "delta3::Reader::head" }, Command::Needs::Config, false,
+        [](Command::Context &, const json &A) {
+            const double T0 = Now();
+            const fs::path Old = Command::Str(A, "package"), Into = Command::Str(A, "into");
+            std::error_code Ec;
+            if (!fs::is_directory(Old, Ec)) throw Command::BadArgs(Old.string() + ": not a folder");
+            if (fs::exists(Into, Ec) && !fs::is_empty(Into, Ec)) throw Command::BadArgs(Into.string() + ": not empty");
+            std::map<std::string, std::string> Renamed;
+            if (A.contains("renamed"))
+            {
+                std::ifstream Rf(Command::Str(A, "renamed"));
+                for (std::string L; std::getline(Rf, L);)
+                    if (const size_t T = L.find('\t'); T != std::string::npos && T > 0 && T + 1 < L.size()) Renamed[L.substr(0, T)] = L.substr(T + 1);
+            }
+            std::map<std::string, std::string> Also;
+            if (A.contains("also"))
+            {
+                std::ifstream Af(Command::Str(A, "also"));
+                if (!Af) throw Command::BadArgs(Command::Str(A, "also") + ": cannot be read");
+                for (std::string L; std::getline(Af, L);)
+                    if (const size_t T = L.find('\t'); T != std::string::npos && T > 0 && T + 1 < L.size()) Also[L.substr(0, T)] = L.substr(T + 1);
+            }
+            Build::RenodeResult R;
+            std::string Err;
+            if (!Build::Renode(Old.string(), Into.string(), &Renamed, &R, &Err, Also)) throw std::runtime_error(Err);
+            if (A.contains("renamed"))
+            {
+                std::string Add;
+                for (const auto &[Was, Is] : R.Renamed) Add += Was + "\t" + Is + "\n";
+                std::ofstream Rf(Command::Str(A, "renamed"), std::ios::app | std::ios::binary);
+                Rf << Add;
+                Rf.flush();
+                if (!Rf) throw std::runtime_error(Command::Str(A, "renamed") + ": could not be written");
+            }
+            return json{ {"package", Old.string()}, {"into", Into.string()}, {"nodes", R.Nodes}, {"members", R.Members},
+                         {"node_bytes_before", R.NodeBytesBefore}, {"node_bytes_after", R.NodeBytesAfter},
+                         {"unit_bytes_before", R.UnitBytesBefore}, {"unit_bytes_after", R.UnitBytesAfter}, {"seconds", Now() - T0} };
+        }, {} });
+
+    Command::Register({
         "build10 repack", "a gen 10 package's storage made again by the builder, its nodes kept byte for byte",
         "Every node of the package, in the order its nodes take each other (then by name), is committed from the files it "
         "names, their bytes made by the old folder's storage through the engine's own recipes (no old storage format is "
@@ -861,6 +915,7 @@ VG_COMMANDS
           Opt("ahead", "how many versions after the one being committed are opened and hashed ahead, on other threads (0: none; default: half the cores, at most 8). What is written does not depend on it", Type::Int),
           Opt("nodes", "only the first N nodes in build order (a sample: the same nodes a whole run builds first)", Type::Int),
           AsPath(Opt("parents", "a file of lines <node> TAB <parent node> (labels): each node's parent, where its nodes do not TAKE it (a package's real version history)")),
+          AsPath(Opt("renamed", "a file of lines <CID> TAB <CID>: the nodes of packages built before this one, each by the CID it was staged with and the CID it was written with; a node of this package that names one is pointed at it, and this package's own nodes are added to the file when it is built")),
           Flag("diff-nodes", "write each node that lists its files whole as a diff from its parent (TAKE it, list only what changed), every other node pointed at the new nodes' CIDs; proven before written"),
           Flag("no-proof", "skip the check of the new folder"),
           Flag("no-reuse", "decode every container again, even one the old storage holds decoded by the same plugin version"),
@@ -869,6 +924,9 @@ VG_COMMANDS
         { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
           "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "Build::D3::Prover::State", "Build::DiffFromParent", "Build::RepackParents", "Build::IsPlain", "delta3::Compress", "delta3::Seekable",
           "Node10::ServedPath",
+          "Build::TakeMembers", "Build::AnchorWriter::SetNode", "Build::GoneWalk::Node10IsMember", "Node10::ContentsSource::Of", "Node10::ContentsSource::Write",
+          "Node10::FlatFiles", "Node10::FlattenNode", "Node10::IsContents", "Node10::ListOf", "Node10::MemberKeyFault", "Node10::MembersTaken", "Node10::Nest",
+          "Node10::Read", "Node10::ReadFlat", "Node10::Under", "Build::EachNodeName", "Build::NodeReferences", "Build::StateIsTheProofs",
           "Build::Source::BytesOfCid", "Build::Source::KnownDecode", "Build::StoredSource::BytesOfCid", "Build::StoredSource::KnownDecode", "Build::StoredSource::WriteInto",
           "CidCache::Lookup::Open", "CidCache::Lookup::Of", "CidCache::RecipeInputs", "cidstore::Store::coded",
           "delta3::Reader::letGo", "delta3::Reader::keepTables", "vgthreads::Limit", "vgthreads::SetLimit", "vgthreads::Slot", "vgthreads::Borrow", "vgthreads::Busy", "vgthreads::Helped", "vgthreads::Lent", "vgthreads::Return", "vgthreads::WideReads", "vgtree::SetFrameKeep", "vgtree::SetStandAloneFrameKeep" }, Command::Needs::Config, false,
@@ -887,7 +945,7 @@ VG_COMMANDS
             // JSON beside them, .decoders.json, is no gen 10 node and is left out by that test alone)
             // (only names and CIDs are kept: a node is read and parsed again when its turn comes, never held, since a
             // package of a thousand big nodes would hold gigabytes of parsed JSON)
-            struct N { std::string File, Stem, Cid; std::set<std::string> Takes; json Shape; bool Lists = false; };   // (Shape: the node but for its FILES)
+            struct N { std::string File, Stem, Cid; std::set<std::string> Takes, Names; json Shape; bool Lists = false; };   // (Shape: the node but for its FILES; Names: every node of the package it names, for the order)
             std::vector<N> Ns;
             uint64_t OldBytes = 0;
             std::vector<fs::path> Files;
@@ -896,7 +954,7 @@ VG_COMMANDS
             auto ReadNode = [&](const std::string &F, std::string *Bytes, json *J) {
                 std::ifstream In(Old / F, std::ios::binary);
                 Bytes->assign(std::istreambuf_iterator<char>(In), {});
-                *J = json::parse(*Bytes, nullptr, false);
+                *J = Node10::ParseFlat(*Bytes);
                 return !J->is_discarded() && Node10::Is(*J);
             };
             {   // (read, parsed and hashed on every core: a thousand nodes of a few hundred KB each)
@@ -936,6 +994,12 @@ VG_COMMANDS
                     for (auto It = V.begin(); It != V.end(); ++It) { if (ByCid.count(It.key()) && It.key() != X.Cid) X.Takes.insert(It.key()); Walk(It.value()); }
                 };
                 Walk(J);
+                // every node of the package it NAMES, wherever (a take of an address "<CID>/FILES/…", an INTO, a
+                // condition): each is written before it, so that the name is pointed at the CID that node was written
+                // with. (Until 31 December only whole takes ordered the build: a node taking a part of another could be
+                // written first and kept the staged CID: 203 takes in 18 packages of the migrated library.) Its FILES
+                // name no node.
+                Build::EachNodeName(J, [&](const std::string &Tok) { if (ByCid.count(Tok) && Tok != X.Cid) X.Names.insert(Tok); });
                 X.Lists = J.contains("FILES") && J["FILES"].is_object();
                 J.erase("FILES");
                 X.Shape = std::move(J);
@@ -960,11 +1024,12 @@ VG_COMMANDS
             const bool StopAtGap = Command::Bool(A, "stop-at-gap", false);
             std::string StoppedAt;                                   // the node a --stop-at-gap run stopped after
             std::vector<std::string> ParentStemOf;                         // (each node's parent in the package: its stem, "" none)
+            std::vector<std::string> SourceStemOf;                         // (a node it is linked to and not built over: its members may be taken)
             {
                 std::vector<Build::RepackNode> Rn;
                 for (const N &X : Ns) Rn.push_back({ X.Stem, X.Cid, X.Takes, X.Shape, X.Lists });
                 std::string PErr;
-                if (!Build::RepackParents(Rn, ParentOf, DiffNodes, &ParentStemOf, &PErr)) throw std::runtime_error(PErr);
+                if (!Build::RepackParents(Rn, ParentOf, DiffNodes, &ParentStemOf, &PErr, &SourceStemOf)) throw std::runtime_error(PErr);
             }
             // in order: a node after what it takes and after its parent, then by name
             std::vector<size_t> Order;
@@ -976,7 +1041,9 @@ VG_COMMANDS
                 {
                     if (Done.count(I)) continue;
                     if (std::any_of(Ns[I].Takes.begin(), Ns[I].Takes.end(), [&](const std::string &C) { return !Done.count(ByCid[C]); })) continue;
+                    if (std::any_of(Ns[I].Names.begin(), Ns[I].Names.end(), [&](const std::string &C) { return !Done.count(ByCid[C]); })) continue;
                     if (const std::string &Ps = ParentStemOf[I]; !Ps.empty() && !Done.count(ByStem[Ps])) continue;
+                    if (const std::string &Ss = SourceStemOf[I]; !Ss.empty() && !Done.count(ByStem[Ss])) continue;
                     Order.push_back(I); Done.insert(I); Any = true;
                     break;
                 }
@@ -1060,7 +1127,17 @@ VG_COMMANDS
             DiffProver.KeepTables = ProofTables();
             std::map<std::string, std::string> WrittenCid;              // a node's stem -> its CID as written (its anchor's name)
             std::map<std::string, std::string> Renamed;              // a node's CID -> its CID as written (a diff, or pointed anew)
+            // (other packages' nodes, built before this one: a runner or a library this package takes from)
+            std::set<std::string> RenamedBefore;
+            if (A.contains("renamed"))
+            {
+                std::ifstream Rf(Command::Str(A, "renamed"));
+                for (std::string L; std::getline(Rf, L);)
+                    if (const size_t T = L.find('\t'); T != std::string::npos && T > 0 && T + 1 < L.size()) { Renamed[L.substr(0, T)] = L.substr(T + 1); RenamedBefore.insert(L.substr(0, T)); }
+            }
             std::set<std::string> Diffed;                            // the nodes written as a diff from their parent: their proof must hold their whole state
+            std::vector<std::string> MembersTaken, MembersNotTaken;  // the nodes written as takes of their linked node's members; those that could not be, and why
+            uint64_t MembersTakenBytes = 0;
             uint64_t NodeBytesBefore = 0, NodeBytesAfter = 0;
             // AHEAD: the versions after the one being committed are opened, listed and hashed on other threads (the half
             // of a commit that needs nothing of the versions before it); BEHIND: each version written is proven on a
@@ -1153,36 +1230,121 @@ VG_COMMANDS
                 std::string XBytes;
                 json XJ;
                 if (!ReadNode(X.File, &XBytes, &XJ)) throw std::runtime_error(X.File + ": no longer reads as a gen 10 node");
-                const json Whole = XJ;                                // (the node as it was: the storage it needs)
+                json Whole = XJ;                                      // (the node as it was: the storage it needs)
                 NodeBytesBefore += XBytes.size();
-                const std::string ParentStem = ParentStemOf[Order[K]];
-                if (DiffNodes || !Renamed.empty())
+                std::string ParentStem = ParentStemOf[Order[K]];
+                bool AsMembers = false;                               // (written as takes of its linked node's members)
+                // Every node is written anew since 31 December 2026 (its files a tree, its containers' members listed in
+                // it), so every node has another CID than the staged one, and everything that names a node is pointed at
+                // the CID it was written with: a TAKE key (the node whole, or an address of it), an INTO, a condition.
                 {
-                    std::function<json(const json &)> Point = [&](const json &V) -> json {
-                        if (V.is_string()) { const auto R2 = Renamed.find(V.get<std::string>()); return R2 == Renamed.end() ? V : json(R2->second); }
-                        if (V.is_array()) { json O2 = json::array(); for (const auto &E2 : V) O2.push_back(Point(E2)); return O2; }
-                        if (!V.is_object()) return V;
-                        json O2 = json::object();
-                        for (auto It = V.begin(); It != V.end(); ++It) { const auto R2 = Renamed.find(It.key()); O2[R2 == Renamed.end() ? It.key() : R2->second] = Point(It.value()); }
-                        return O2;
-                    };
-                    XJ = Point(XJ);
-                    if (DiffNodes && !ParentStem.empty() && !XJ.contains("TAKE") && XJ.contains("FILES") && XJ["FILES"].is_object())
-                    {   // a node listing its files whole: the diff from its parent, proven to give them back. Refused, and
-                        // the build stops, over a parent whose state the builder or the proof does not work out, and
-                        // where a launch would lose a file the diff gives (Build::DiffFromParent says which and why)
-                        const fs::path Pp = Into / (ParentStem + ".json");
+                    XJ = Build::PointNode(std::move(XJ), Renamed);
+                    const std::string LinkStem = !ParentStem.empty() ? ParentStem : SourceStemOf[Order[K]];
+                    if (DiffNodes && !LinkStem.empty() && XJ.contains("FILES") && XJ["FILES"].is_object() && !XJ["FILES"].empty())
+                    {
+                        const fs::path Pp = Into / (LinkStem + ".json");
+                        // a node listing its files whole, linked to a parent: the diff from that parent, proven to give
+                        // them back. Refused, and the build stops, over a parent whose state the builder or the proof
+                        // does not work out, and where a launch would lose a file the diff gives (Build::DiffFromParent
+                        // says which and why)
+                        const bool CanDiff = !ParentStem.empty() && !XJ.contains("TAKE");
+                        const auto BytesOf = [](const json &Fs) { uint64_t B2 = 0; for (auto F = Fs.begin(); F != Fs.end(); ++F) if (F.value().is_array() && F.value().size() >= 2 && F.value()[0].is_number_unsigned()) B2 += F.value()[0].get<uint64_t>(); return B2; };
+                        const uint64_t Total = BytesOf(XJ["FILES"]);
+                        uint64_t Kept = 0;                            // (the bytes a diff from the parent would not list again)
                         std::string PCid, DErr;
                         json D;
-                        if (!Build::DiffFromParent(*Store, Pp.string(), XJ["FILES"], &PCid, &D, &DErr, &DiffProver)) throw std::runtime_error(X.Stem + ": its parent " + ParentStem + ": " + DErr);
-                        XJ["TAKE"] = json{ { PCid, true } };
-                        if (D.empty()) XJ.erase("FILES");
-                        else XJ["FILES"] = std::move(D);
-                        Diffed.insert(X.Stem);
+                        if (CanDiff)
+                        {
+                            if (!Build::DiffFromParent(*Store, Pp.string(), XJ["FILES"], &PCid, &D, &DErr, &DiffProver)) throw std::runtime_error(X.Stem + ": its parent " + ParentStem + ": " + DErr);
+                            const uint64_t Listed = BytesOf(D);
+                            Kept = Total > Listed ? Total - Listed : 0;
+                        }
+                        // The files that are members of the linked node's containers, taken from it (spec 25.2; USER 31
+                        // December 2026: the next node takes the members and places them at a path): where a diff is not
+                        // possible, or would still list most of the node's bytes, and the takes leave less. The node
+                        // written with them is held to the node as it was before anything is stored: both composed by
+                        // the builder's resolver from node files, and the same state.
+                        if (!CanDiff || Kept * 2 < Total)
+                        {
+                            Build::MemberTakes Mt;
+                            std::string MCid, MErr;
+                            if (!Build::TakeMembers(Pp.string(), XJ["FILES"], &MCid, &Mt, &MErr)) throw std::runtime_error(X.Stem + ": its link to " + LinkStem + ": " + MErr);
+                            if (!Mt.Take.empty() && Mt.Bytes > Kept)
+                            {
+                                json Cand = json::object();
+                                bool Clash = false;
+                                const auto Takes = [&](json &T2) { for (auto &[K2, V2] : Mt.Take) { if (T2.contains(K2)) Clash = true; T2[K2] = V2; } };
+                                for (const std::string &F2 : Node10::FieldOrder())
+                                {
+                                    if (F2 == "TAKE")
+                                    {
+                                        json T2 = json::object();
+                                        bool Put = false;
+                                        if (XJ.contains("TAKE") && XJ["TAKE"].is_object())
+                                            for (auto T3 = XJ["TAKE"].begin(); T3 != XJ["TAKE"].end(); ++T3)
+                                            {   // (before the node's own state, where it has a place among its takes)
+                                                if (T3.key() == "." && !Put) { Takes(T2); Put = true; }
+                                                T2[T3.key()] = T3.value();
+                                            }
+                                        if (!Put) Takes(T2);
+                                        Cand["TAKE"] = std::move(T2);
+                                    }
+                                    else if (F2 == "FILES") { if (!Mt.Rest.empty()) Cand["FILES"] = Mt.Rest; }
+                                    else if (XJ.contains(F2)) Cand[F2] = XJ[F2];
+                                }
+                                const auto StateOfNode = [&](const json &Flat, Build::StateRoot *St, std::string *Why, bool AndTheProofs) {
+                                    // (in a folder of its own, beside every node written so far: nothing of it is left in the package)
+                                    const fs::path Td = fs::path(ScratchRoot + "-takecheck");
+                                    std::error_code E3;
+                                    fs::remove_all(Td, E3);
+                                    fs::create_directories(Td, E3);
+                                    for (const auto &Nf : fs::directory_iterator(Into, E3))
+                                        if (Nf.path().extension() == ".json") { std::error_code E4; fs::create_hard_link(Nf.path(), Td / Nf.path().filename(), E4); if (E4) fs::copy_file(Nf.path(), Td / Nf.path().filename(), E4); }
+                                    json Tree = json::object();
+                                    for (const std::string &F3 : Node10::FieldOrder()) if (Flat.contains(F3)) Tree[F3] = Flat[F3];
+                                    bool Ok2 = Node10::NestNode(Tree, *Why);
+                                    if (Ok2) { *Why = Node10::Check(Tree); Ok2 = Why->empty(); }
+                                    if (Ok2)
+                                    {
+                                        const fs::path Nf = Td / ".takecheck.json";
+                                        { std::ofstream Of(Nf, std::ios::binary | std::ios::trunc); Of << Node10::Canonical(Tree); }
+                                        Ok2 = Build::NodeState(*Store, Nf.string(), St, Why);
+                                        // (and by the proof, which lays a node's layers as a launch does and shares none of
+                                        // the builder's code: the two must compose the same files)
+                                        if (Ok2 && AndTheProofs) Ok2 = Build::StateIsTheProofs(*Store, *St, Nf.string(), nullptr, Why);
+                                    }
+                                    fs::remove_all(Td, E3);
+                                    return Ok2;
+                                };
+                                Build::StateRoot Was{}, NowS{};
+                                std::string SErr;
+                                if (Clash) MembersNotTaken.push_back(X.Stem + ": it takes one of those addresses already");
+                                else if (!StateOfNode(XJ, &Was, &SErr, false) || !StateOfNode(Cand, &NowS, &SErr, true)) MembersNotTaken.push_back(X.Stem + ": " + SErr);
+                                else if (!(Was == NowS)) MembersNotTaken.push_back(X.Stem + ": written with takes of " + LinkStem + "'s members it would not be the same files");
+                                else
+                                {
+                                    XJ = std::move(Cand);
+                                    AsMembers = true;
+                                    Whole = XJ;                       // (the storage it needs now: its own files, what no member gives)
+                                    ParentStem.clear();               // (its delta is over nothing: what it takes is in the taken node's delta)
+                                    MembersTaken.push_back(X.Stem);
+                                    MembersTakenBytes += Mt.Bytes;
+                                }
+                            }
+                        }
+                        if (!AsMembers && CanDiff)
+                        {
+                            XJ["TAKE"] = json{ { PCid, true } };
+                            if (D.empty()) XJ.erase("FILES");
+                            else XJ["FILES"] = std::move(D);
+                            Diffed.insert(X.Stem);
+                        }
                     }
                     json Ordered = json::object();                    // (the fields in gen 10's order)
                     for (const std::string &F2 : Node10::FieldOrder()) if (XJ.contains(F2)) Ordered[F2] = XJ[F2];
                     if (Ordered.size() != XJ.size()) throw std::runtime_error(X.Stem + ": a field gen 10 does not have");
+                    std::string NestWhy;                              // (its files a tree, as a node is written)
+                    if (!Node10::NestNode(Ordered, NestWhy)) throw std::runtime_error(X.Stem + ": the node rewritten is not valid gen 10: " + NestWhy);
                     if (const std::string Why = Node10::Check(Ordered); !Why.empty()) throw std::runtime_error(X.Stem + ": the node rewritten is not valid gen 10: " + Why);
                     XBytes = Node10::Canonical(Ordered);
                 }
@@ -1193,12 +1355,16 @@ VG_COMMANDS
                     std::string Us = X.Stem;
                     while (!Us.empty() && Us.front() == '.') Us.erase(0, 1);   // (the unit's name, as Commit gives it)
                     const fs::path Nf = Into / (X.Stem + ".json"), Uf = Into / ((Us.empty() ? std::string("unit") : Us) + ".vgtz");
+                    // (the node in the new folder is this node with its members: the same once they are passed over)
                     std::ifstream In(Nf, std::ios::binary);
-                    if (In && std::string(std::istreambuf_iterator<char>(In), {}) == XBytes)
+                    const std::string OnDisk = In ? std::string(std::istreambuf_iterator<char>(In), {}) : std::string();
+                    json DiskShallow;
+                    std::string DiskErr;
+                    if (!OnDisk.empty() && Node10::Read(OnDisk, &DiskShallow, nullptr, DiskErr) && Node10::Canonical(DiskShallow) == XBytes)
                     {
                         ++Resumed;
                         size_t Na = 0;
-                        const std::string NewCid = Cid::OfContent([&](char *B, size_t N2) { const size_t K2 = std::min(N2, XBytes.size() - Na); std::memcpy(B, XBytes.data() + Na, K2); Na += K2; return K2; });
+                        const std::string NewCid = Cid::OfContent([&](char *B, size_t N2) { const size_t K2 = std::min(N2, OnDisk.size() - Na); std::memcpy(B, OnDisk.data() + Na, K2); Na += K2; return K2; });
                         (void)Uf;
                         Proofs.Post([&ProveNode, Whole, F = Nf.string(), Must = Diffed.count(X.Stem) != 0] { ProveNode(Whole, F, Must); });
                         if (NewCid != X.Cid) Renamed[X.Cid] = NewCid;
@@ -1214,7 +1380,8 @@ VG_COMMANDS
                     AheadOf Got = Ih->second.get();
                     InHand.erase(Ih);
                     if (const auto Ab = AheadBytes.find(K); Ab != AheadBytes.end()) { InHandBytes -= Ab->second; AheadBytes.erase(Ab); }
-                    if (Got.Src && Got.P) { Src = std::move(Got.Src); O.Ready = std::move(Got.P); }
+                    // (what was prepared ahead is of the node as it was: one now written as takes needs only its own files)
+                    if (Got.Src && Got.P && !AsMembers) { Src = std::move(Got.Src); O.Ready = std::move(Got.P); }
                 }
                 // (a step that lasts is said while it lasts, every two minutes: which step, for how long. From here on:
                 // opening a version's old storage indexes its folder, and that checks every file the folder makes; a
@@ -1313,9 +1480,9 @@ VG_COMMANDS
                 const double S = Now() - T1;
                 std::string Extra;
                 { char B2[160]; B2[0] = 0; if (EndS > 1 || LetGoS > 1 || CompactS > 1) std::snprintf(B2, sizeof B2, " [beyond its phases: ending %.1f, letting go %.1f, the store %.1f]", EndS, LetGoS, CompactS); Extra = B2; }
-                {
-                    size_t Na = 0;
-                    const std::string NewCid = Cid::OfContent([&](char *B, size_t N2) { const size_t K2 = std::min(N2, XBytes.size() - Na); std::memcpy(B, XBytes.data() + Na, K2); Na += K2; return K2; });
+                {   // (the CID it was written with: of the node with its members, which the commit made)
+                    const std::string NewCid = R.NodeCid;
+                    if (NewCid.empty()) throw std::runtime_error(X.Stem + ": committed, and its node has no CID");
                     if (NewCid != X.Cid) Renamed[X.Cid] = NewCid;
                     WrittenCid[X.Stem] = NewCid;
                 }
@@ -1377,12 +1544,22 @@ VG_COMMANDS
             double ScanS = 0;
             std::string ScanErr;
 
+            if (A.contains("renamed") && StoppedAt.empty())
+            {   // (appended whole, after the last node: a package stopped at a gap adds nothing; whoever runs the repack
+                // gives it a copy and keeps the lines only of a package that passed its gate)
+                std::string Add;
+                for (const auto &[Was, Now2] : Renamed) if (!RenamedBefore.count(Was)) Add += Was + "\t" + Now2 + "\n";
+                std::ofstream Rf(Command::Str(A, "renamed"), std::ios::app | std::ios::binary);
+                Rf << Add;
+                Rf.flush();
+                if (!Rf) throw std::runtime_error(Command::Str(A, "renamed") + ": could not be written");
+            }
             return json{ {"package", Old.string()}, {"into", Into.string()}, {"nodes", Order.size()}, {"scan_seconds", ScanS}, {"scan_error", ScanErr}, {"node_bytes_before", NodeBytesBefore}, {"node_bytes", NodeBytesAfter}, {"resumed", Resumed}, {"seconds", Now() - T0}, {"build_seconds", Built},
                          {"bytes", Bytes}, {"old_storage_bytes", OldBytes}, {"unit_bytes", Units}, {"decoded", Decoded}, {"decodes_reused", ReusedAll}, {"opened", Opened}, {"rejoined", RejoinedAll},
                          {"members", Members}, {"patched", Patched}, {"refused", Refused}, {"side_missing", SideMissing}, {"undecoded", Undecoded},
                          {"refused_examples", RefusedEx}, {"undecoded_examples", UndecodedEx},
                          {"inexact_decodes", Inexact}, {"inexact_record_bytes", InexactBytes}, {"inexact_examples", InexactEx},
-                         {"stopped_at_gap", StoppedAt.empty() ? json() : json(StoppedAt)}, {"diff_written", std::vector<std::string>(Diffed.begin(), Diffed.end())}, {"proof", Proof}, {"by_node", Rows} };
+                         {"stopped_at_gap", StoppedAt.empty() ? json() : json(StoppedAt)}, {"members_taken", MembersTaken}, {"members_taken_bytes", MembersTakenBytes}, {"members_not_taken", MembersNotTaken}, {"diff_written", std::vector<std::string>(Diffed.begin(), Diffed.end())}, {"proof", Proof}, {"by_node", Rows} };
         }, {} });
 
     Command::Register({
@@ -1662,7 +1839,7 @@ VG_COMMANDS
                 std::ifstream In(Nf, std::ios::binary);
                 const std::string Bytes((std::istreambuf_iterator<char>(In)), {});
                 NodeRaw += Bytes.size();
-                const json J = json::parse(Bytes, nullptr, false);
+                const json J = Node10::ParseFlat(Bytes);
                 if (J.is_discarded() || !Node10::Is(J)) continue;
                 std::string Err;
                 auto Src = Build::StoredSource::Open(J, From, CacheDir, Pkg.string() + "/.vgbuild-audit-" + std::to_string(::getpid()), Nf.stem().string(), &Err);

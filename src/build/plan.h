@@ -314,7 +314,10 @@ bool StoreNew(Plan &P, Source &Src, const BaseOf &Base, const CommitOptions &O, 
 // ---- nodefile.cpp --------------------------------------------------------------------------------------------------
 struct NodeOf
 {
-    std::string Bytes, Cid;        // the node's file, and its CID
+    std::string Bytes, Cid;        // the node's file, and its CID. Until the record's walk is done: the node without
+                                   // the members of its containers, and no CID (FinishNode writes both)
+    std::string File;              // (after FinishNode, when set) the node's bytes are this file, not Bytes: a node of
+                                   // a million members is never held
     struct Listed { std::string Path, Cid; uint64_t Size = 0; };
     std::vector<Listed> Files;     // what it lists (FILES not null, each WHEN branch's too), by address
     std::vector<std::string> Gone; // the paths it removes (FILES null)
@@ -333,7 +336,36 @@ bool MakeNode(const Plan &P, const Prepared &Prep, Source &Src, const BaseOf &Ba
 // anchor (its number among the parent's laid), or a part of the version's stream (its number there).
 struct LaidAt { bool Own = false; uint64_t K = 0; };
 // MaxPieces: the most pieces an entry may be made of (what a reader takes; another number only to try the refusal).
-bool WriteRecord(const Plan &P, const BaseOf &Base, const NodeOf &Node, const Stream &S, const std::string &Work, std::string *Text,
+// Which removals of a record a node lists as a member gone (null): a member whose container stays. One under a file or
+// a member that is gone itself goes without saying (and is not listed). Removals are given in the record's order (by
+// path); what was removed stays in mind until the walk is past everything under it.
+struct GoneWalk
+{
+    std::vector<std::string> Above;
+    bool Lists(std::string_view Addr)
+    {
+        while (!Above.empty())
+        {
+            const std::string &G = Above.back();
+            if (Addr.size() > G.size() && Addr.compare(0, G.size(), G) == 0 && Addr[G.size()] == '#') return false;   // (under it)
+            if (Addr.compare(0, G.size(), G) == 0 && Addr.size() > G.size() && Addr[G.size()] < '#') break;          // (a name that sorts before what is under it)
+            Above.pop_back();                                                                                         // (past it)
+        }
+        Above.emplace_back(Addr);
+        return Node10IsMember(Addr);
+    }
+    static bool Node10IsMember(std::string_view Addr);
+};
+// A file put at Path whole or not at all, from a file of the builder's own.
+bool CopyFileAtomic(const std::string &From, const std::string &Path, std::string *Error);
+
+// The node's members are what the walk finds (a member the base does not have as it is, or has and the node does not):
+// they are written to a list in Work in address order, FinishNode writes the node with them and gives its CID, and only
+// then is the record's head written (USER 31 December 2026: members are listed in the node, not in the record).
+// The node with the members of its containers, from the node without them (Node->Bytes) and the list the record's walk
+// wrote (a line each: address, size, CID; or address, "-": gone). Node->File, Node->Cid.
+bool FinishNode(NodeOf *Node, const std::string &Members, const std::string &Work, std::string *Error);
+bool WriteRecord(const Plan &P, const BaseOf &Base, NodeOf &Node, const Stream &S, const std::string &Work, std::string *Text,
                  AnchorWriter &Index, std::map<std::string, std::pair<uint8_t, std::string>> *Kinds, std::vector<LaidAt> *Laid,
                  CommitResult &R, std::string *Error, uint64_t MaxPieces = 0);
 

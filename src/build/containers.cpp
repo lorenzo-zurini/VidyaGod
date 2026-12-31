@@ -34,7 +34,9 @@ std::string Lower(std::string X) { std::transform(X.begin(), X.end(), X.begin(),
 std::string MemberAddr(const std::string &A, const std::string &Enc, const std::string &P)
 {
     std::string M;
-    for (char C : P) { if (C == '#') M += "%23"; else if (C == '\t' || C == '\n' || C == '\r') M += ' '; else M += C; }
+    // (a member's name as a node lists it, spec 25.3: '#' and '%' escaped, so that every '#' of an address is the
+    // format's and "%23" is never a name's own; no variable lives inside a container)
+    for (char C : P) { if (C == '#') M += "%23"; else if (C == '%') M += "%25"; else if (C == '\t' || C == '\n' || C == '\r') M += ' '; else M += C; }
     return A + "#" + Enc + ":" + M;
 }
 

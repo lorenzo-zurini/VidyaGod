@@ -73,6 +73,8 @@ void Each(const json &Node, const std::function<void(const std::string &)> &Fn)
     {
         if (!L.is_object()) continue;
         if (L.contains("NODE") && L["NODE"].is_string()) Fn(L["NODE"].get<std::string>());
+        //(gen 10: members taken out of a container of another node are read from that node's file and delta)
+        if (L.contains("MEMBERS") && L["MEMBERS"].is_object() && L["MEMBERS"].contains("NODE") && L["MEMBERS"]["NODE"].is_string()) Fn(L["MEMBERS"]["NODE"].get<std::string>());
         if (L.contains("INTO") && L["INTO"].is_array())
             for (const json &M : L["INTO"]) if (M.is_string()) Fn(M.get<std::string>());
         if (L.contains("WHEN") && L["WHEN"].is_string()) for (const auto &C : CidsInWhen(L["WHEN"].get<std::string>())) Fn(C);
@@ -87,6 +89,7 @@ std::vector<std::string> Contained(const json &Node, std::vector<std::string> *R
     {
         if (!L.is_object()) continue;
         if (L.contains("NODE") && L["NODE"].is_string()) Out.push_back(L["NODE"].get<std::string>());
+        if (L.contains("MEMBERS") && L["MEMBERS"].is_object() && L["MEMBERS"].contains("NODE") && L["MEMBERS"]["NODE"].is_string()) Out.push_back(L["MEMBERS"]["NODE"].get<std::string>());
         if (!Requires) continue;
         if (L.contains("INTO") && L["INTO"].is_array())
             for (const json &M : L["INTO"]) if (M.is_string()) Requires->push_back(M.get<std::string>());

@@ -1,4 +1,4 @@
-// Removals made in their turn. A gen 10 node's "path": null takes what its parents gave (MetaPackageFormat 25.3); Node10::Lower
+// Removals made in their turn. A gen 10 node's null at a path of its FILES tree takes what its parents gave (MetaPackageFormat 25.3); Node10::Lower
 // writes it as an EDIT of one Delete before the node's own files, and the launch makes it there: the mount hides the path in
 // every layer beneath the removal (as a LEAVE hides what it leaves out), so the removing node's own files and later nodes'
 // files at that path stay. Each case runs the launch's own sequence in process: the nodes read from their files, folded,
@@ -65,9 +65,13 @@ struct Pkg
         std::ofstream(D / "store" / C, std::ios::binary) << Bytes;
         return json::array({ Bytes.size(), C });
     }
-    // The node written in canonical form, read back by the library's reader; its CID
-    std::string Node(const std::string &Label, const json &N)
+    // The node written in canonical form, read back by the library's reader; its CID. The cases give FILES as a list of
+    // addresses ("Data": null beside "Data/new.txt": a folder removed and filled again); the node written holds the tree
+    // of them (25.3: the folder with its ".": null and the file), which is the only form the reader takes.
+    std::string Node(const std::string &Label, json N)
     {
+        std::string Why;
+        CHECK(Node10::NestNode(N, Why));
         const fs::path F = D / (Label + ".json");
         std::ofstream(F, std::ios::binary) << N.dump();
         json L;
@@ -269,8 +273,11 @@ struct Built
         return Res;
     }
     // a node as written (its own files laid beside it), following Parent when it takes one node
-    Build::CommitResult Written(const json &N, const FileSet &Own, const std::string &Parent = std::string())
+    // (FILES given as a list of addresses, written as their tree: see Pkg::Node)
+    Build::CommitResult Written(json N, const FileSet &Own, const std::string &Parent = std::string())
     {
+        std::string Why;
+        CHECK(Node10::NestNode(N, Why));
         CHECK(Node10::Check(N).empty());
         Build::FolderSource S(Lay(Own));
         Build::CommitOptions O; O.NodeBytes = N.dump(); O.Parent = Parent;
