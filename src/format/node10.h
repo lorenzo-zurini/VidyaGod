@@ -121,6 +121,17 @@ using TakenFn = std::function<void(const std::string &Path, uint64_t Size, const
 bool MembersTaken(std::istream &Node, const std::vector<std::pair<std::string, std::string>> &Takes, const std::vector<std::string> &Leave,
                   const TakenFn &Fn, std::string &Err);
 
+//Inside a container a member and a folder of members may have one name (an MPQ holds "a" and "a\\b"). The folder's
+//key is then written "<name>/", and only then, so that no two keys of one object are the same. This keeps, as the keys
+//of one folder go by in the order of their addresses, the members a folder of their name may still follow.
+struct SameName
+{
+    std::vector<std::string> Members;
+    void Forget(const std::string &Key);
+    void Member(const std::string &Name) { Forget(Name); Members.push_back(Name); }
+    bool Folder(const std::string &Name) { Forget(Name + "/"); return !Members.empty() && Members.back() == Name; }
+};
+
 //A container's contents written as a tree ("{…}"), from its members given in the bytewise order of their addresses.
 //Path: a member's address after its contents' ("meshes/rock.nif" of "…/Meshes.bsa#BSA"; "DATA1.CAB#ISCAB:a.txt": a
 //member of a container that is itself a member).
@@ -134,6 +145,7 @@ private:
     std::ostream &O;
     std::string Prev;
     std::vector<std::string> Open;       // the keys of the objects that are open inside the contents
+    std::vector<SameName> Beside;        // (per open object, the root's first: the members a folder of their name may follow)
     bool Started = false, First = true;  // (nothing written in the innermost open object yet)
 };
 //Where a node's members come from when it is written: asked file by file, never held.

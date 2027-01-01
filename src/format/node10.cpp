@@ -104,11 +104,15 @@ std::string CheckMembers(const ordered_json &T, const std::string &At)
     {
         if (const std::string Why = MemberKeyFault(K); !Why.empty()) return "'" + At + "': '" + K + "': " + Why;
         const bool Inner = K.find('#') != std::string::npos;
-        const std::string Sorts = V.is_object() ? K + (Inner ? ':' : '/') : K;
+        const bool Slash = !Inner && K.size() > 1 && K.back() == '/';
+        const std::string Name = Slash ? K.substr(0, K.size() - 1) : K;
+        if (Slash && !V.is_object()) return "'" + At + "': '" + K + "': a key that ends in '/' is a folder of members";
+        // (a folder's key ends in '/' exactly when a member of its name is beside it: no two keys are the same)
+        if (Slash && !(T.contains(Name) && !T[Name].is_object())) return "'" + At + "': '" + K + "': a folder of members is written \"<name>/\" only beside a member of its name";
+        const std::string Sorts = V.is_object() ? Name + (Inner ? ':' : '/') : K;
         if (!Last.empty() && !(Last < Sorts)) return "'" + At + "': '" + K + "': a container's members are written in the order of their addresses, each once";
-        if (V.is_object() && !Inner && Last == K) return "'" + At + "': '" + K + "': a member and a folder of members of one name";
         Last = Sorts;
-        if (V.is_object()) { if (const std::string Why = CheckMembers(V, At + (At.back() != ':' ? "/" : "") + K + (Inner ? ":" : "")); !Why.empty()) return Why; continue; }
+        if (V.is_object()) { if (const std::string Why = CheckMembers(V, At + (At.back() != ':' ? "/" : "") + Name + (Inner ? ":" : "")); !Why.empty()) return Why; continue; }
         if (Inner) return "'" + At + "': '" + K + "': a container's contents are a tree";
         if (V.is_null()) continue;
         if (!V.is_array() || V.size() != 2 || !V[0].is_number_unsigned() || !V[1].is_string() || V[1].get<std::string>().empty())

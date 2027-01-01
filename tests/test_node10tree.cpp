@@ -192,8 +192,25 @@ TEST(node10_a_node_is_read_without_holding_its_members)
     CHECK(!Mem(R"J({"a":{"x":[1,"c2"]},"a.b":[1,"c1"]})J"));
     CHECK(!Mem(R"J({"d":{"y":[1,"c1"],"x":[1,"c2"]}})J"));
     CHECK(!Mem(R"J({"b#ZIP":{"m":[1,"c4"]},"b":[1,"c3"]})J"));
-    CHECK(!Mem(R"J({"a":[1,"c1"],"a":{"x":[1,"c2"]}})J"));                         // one name, a member and a folder
+    //a member and a folder of members of one name (an MPQ holds both): the folder's key ends in '/', and only then
+    CHECK(!Mem(R"J({"a":[1,"c1"],"a":{"x":[1,"c2"]}})J"));
     CHECK(!Mem(R"J({"a":null,"a":{"x":[1,"c2"]}})J"));
+    CHECK(Mem(R"J({"a":[1,"c1"],"a#ZIP":{"m":[1,"c0"]},"a.b":[1,"c3"],"a/":{"x":[1,"c2"]},"b":[1,"c4"]})J"));
+    CHECK(!Mem(R"J({"a/":{"x":[1,"c2"]}})J"));                                      // no member of that name beside it
+    CHECK(!Mem(R"J({"a":[1,"c1"],"a/":[1,"c2"]})J"));                               // a key that ends in '/' is a folder
+    std::vector<std::string> Both;
+    CHECK(Node10::Read(std::string(R"J({"FILES":{"a.zip":[1,"bafyA"],"a.zip#ZIP":{"a":[1,"c1"],"a/":{"x":[1,"c2"]}}}})J"), nullptr,
+                       [&](const std::string &A, bool, uint64_t, const std::string &) { Both.push_back(A); return true; }, Err));
+    CHECK(Both.size() == 2 && Both[0] == "a.zip#ZIP:a" && Both[1] == "a.zip#ZIP:a/x");
+    CHECK(Node10::Check(json::parse(R"J({"FILES":{"a.zip":[1,"bafyA"],"a.zip#ZIP":{"a":[1,"c1"],"a/":{"x":[1,"c2"]}}}})J")).empty());
+    CHECK(!Node10::Check(json::parse(R"J({"FILES":{"a.zip":[1,"bafyA"],"a.zip#ZIP":{"a/":{"x":[1,"c2"]}}}})J")).empty());
+    {
+        std::ostringstream Ob;
+        Node10::MemberTree Tb(Ob);
+        CHECK(Tb.Add("a", false, 1, "c1", Err) && Tb.Add("a#ZIP:m", false, 1, "c0", Err) && Tb.Add("a.b", false, 1, "c3", Err) && Tb.Add("a/x", false, 1, "c2", Err) && Tb.Add("b/y", false, 1, "c5", Err));
+        Tb.Finish();
+        CHECK_EQ(Ob.str(), std::string(R"J({"a":[1,"c1"],"a#ZIP":{"m":[1,"c0"]},"a.b":[1,"c3"],"a/":{"x":[1,"c2"]},"b":{"y":[1,"c5"]}})J"));
+    }
     CHECK(Node10::Check(json::parse(R"J({"FILES":{"a.zip":[1,"bafyA"],"a.zip#ZIP":{"a.b":[1,"c1"],"a":{"x":[1,"c2"]}}}})J")).empty());
     CHECK(!Node10::Check(json::parse(R"J({"FILES":{"a.zip":[1,"bafyA"],"a.zip#ZIP":{"b":[1,"c3"],"a":[1,"c1"]}}})J")).empty());
     //a folder that holds nothing but a container's contents (of a file the node does not list) is no folder of the node

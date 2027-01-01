@@ -179,15 +179,25 @@ TEST(a_package_written_before_members_were_in_nodes_is_written_as_the_builder_wr
     CHECK(M3.find("data/disc.zip#ZIP:pc/sub/b%25.bin\n") != std::string::npos && M3.find("b%.bin") == std::string::npos);
     CHECK(Build::ReadDeltaRecord((Out3 / "v0.vgtz").string(), (W / "r3.txt").string(), &Err));
     CHECK(Slurp(W / "r3.txt").find("\ndata/disc.zip#ZIP:pc/sub/b%25.bin\t=\t") != std::string::npos && Slurp(W / "r3.txt").find("b%.bin") == std::string::npos);
-    //refused: where the new spelling would put two lines the other way round (an escaped '#' beside a '%')
+    //where the new spelling puts two lines the other way round (an escaped '#' beside a '%' after the same letters: "q#"
+    //sorted after "q%1" then, and "q%23" sorts before "q%251" now), they are written in their new order
     const fs::path Old4 = Fresh("old4"), Out4 = Fresh("out4");
     std::map<std::string, std::string> N4, R4;
     CHECK(TakeBack(D, Old4, W, "v0", N4, [](std::string &T) {
         for (size_t At = 0; (At = T.find("pc/a.txt", At)) != std::string::npos; At += 7) T.replace(At, 8, "pc/q%23");
         for (size_t At = 0; (At = T.find("pc/gone.txt", At)) != std::string::npos; At += 6) T.replace(At, 11, "pc/q%1"); }));
     CHECK(TakeBack(D, Old4, W, "v1", N4));
-    CHECK(!Build::Renode(Old4.string(), Out4.string(), &R4, &Res, &Err));
-    CHECK(Err.find("another order") != std::string::npos);
+    CHECK(Build::Renode(Old4.string(), Out4.string(), &R4, &Res, &Err));
+    CHECK_EQ(Err, std::string());
+    std::string M4;
+    CHECK(Node10::Read(Slurp(Out4 / "v0.json"), nullptr, [&](const std::string &A, bool, uint64_t, const std::string &) { if (A.find("pc/q") != std::string::npos) M4 += A + "\n"; return true; }, Err));
+    CHECK_EQ(M4, std::string("data/disc.zip#ZIP:pc/q%23\ndata/disc.zip#ZIP:pc/q%251\n"));
+    CHECK(Build::ReadDeltaRecord((Out4 / "v0.vgtz").string(), (W / "r4.txt").string(), &Err));
+    {
+        const std::string R4t = Slurp(W / "r4.txt");
+        const size_t A1 = R4t.find("\ndata/disc.zip#ZIP:pc/q%23\t=\t"), A2 = R4t.find("\ndata/disc.zip#ZIP:pc/q%251\t=\t");
+        CHECK(A1 != std::string::npos && A2 != std::string::npos && A1 < A2);
+    }
     for (const fs::path &P : { Old4, Out4 }) fs::remove_all(P);
     //refused too: a delta beside no node; a delta whose new bytes are not the ones its own header counted
     const fs::path Old5 = Fresh("old5"), Out5 = Fresh("out5"), Out6 = Fresh("out6");

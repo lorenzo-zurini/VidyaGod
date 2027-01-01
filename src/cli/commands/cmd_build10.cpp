@@ -927,6 +927,7 @@ VG_COMMANDS
           "Build::TakeMembers", "Build::AnchorWriter::SetNode", "Build::GoneWalk::Node10IsMember", "Node10::ContentsSource::Of", "Node10::ContentsSource::Write",
           "Node10::FlatFiles", "Node10::FlattenNode", "Node10::IsContents", "Node10::ListOf", "Node10::MemberKeyFault", "Node10::MembersTaken", "Node10::Nest",
           "Node10::Read", "Node10::ReadFlat", "Node10::Under", "Build::EachNodeName", "Build::NodeReferences", "Build::StateIsTheProofs",
+          "Node10::SameName::Forget", "Node10::SameName::Member", "Node10::SameName::Folder",
           "Build::Source::BytesOfCid", "Build::Source::KnownDecode", "Build::StoredSource::BytesOfCid", "Build::StoredSource::KnownDecode", "Build::StoredSource::WriteInto",
           "CidCache::Lookup::Open", "CidCache::Lookup::Of", "CidCache::RecipeInputs", "cidstore::Store::coded",
           "delta3::Reader::letGo", "delta3::Reader::keepTables", "vgthreads::Limit", "vgthreads::SetLimit", "vgthreads::Slot", "vgthreads::Borrow", "vgthreads::Busy", "vgthreads::Helped", "vgthreads::Lent", "vgthreads::Return", "vgthreads::WideReads", "vgtree::SetFrameKeep", "vgtree::SetStandAloneFrameKeep" }, Command::Needs::Config, false,

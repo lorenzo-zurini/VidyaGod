@@ -105,6 +105,18 @@ bool EncRun(std::string_view U)
 }
 }
 
+void SameName::Forget(const std::string &Key)
+{
+    //(a member stays in mind while the keys that follow are its name and a byte that sorts no later than '/': its own
+    //contents, a longer name, the folder of its name; it is forgotten once a key sorts past "<name>/")
+    while (!Members.empty())
+    {
+        const std::string &C = Members.back();
+        if (Key.size() > C.size() && Key.compare(0, C.size(), C) == 0 && static_cast<unsigned char>(Key[C.size()]) <= '/') break;
+        Members.pop_back();
+    }
+}
+
 bool IsContents(const std::string &Key)
 {
     const size_t H = Key.find('#');
@@ -116,7 +128,8 @@ bool IsContents(const std::string &Key)
 std::string MemberKeyFault(const std::string &K)
 {
     const size_t H = K.find('#');
-    const std::string N = K.substr(0, H);
+    std::string N = K.substr(0, H);
+    if (H == std::string::npos && N.size() > 1 && N.back() == '/') N.pop_back();   // (a folder of the name of a member beside it)
     if (N.empty() || N == "." || N == "..") return "an empty, '.' or '..' name";
     for (unsigned char C : N) if (C < 0x20 || C == 0x7f || C == '\\' || C == '/') return "a name with a '/', a backslash or a control byte";
     if (H != std::string::npos && !EncRun(std::string_view(K).substr(H + 1))) return "a '#' in a member's name is written %23 (a container's contents are <name>#<ENC>)";
@@ -242,6 +255,7 @@ struct Sax
     //last key of each open folder (a folder's with its '/', an inner container's with its ':'), never by a set of all
     //its names: a folder of a million members is read in the memory of one name.
     std::vector<std::string> MLast;
+    std::vector<SameName> MSame;                             // (per open folder: the members a folder of their name may follow)
     std::string MKey;
     int Arr = -1;                                            // (a member's list is open) how many values it has
     uint64_t Size = 0;
@@ -280,16 +294,15 @@ struct Sax
     bool InOrder(const std::string &Sorts)
     {
         if (!MLast.back().empty() && !(MLast.back() < Sorts)) return Fail("'" + Address() + "': a container's members are written in the order of their addresses, each once");
-        // (a member and a folder of members of one name sort apart, "a" and "a/": the same name twice all the same)
-        if (!Sorts.empty() && Sorts.back() == '/' && MLast.back().size() + 1 == Sorts.size() && Sorts.compare(0, MLast.back().size(), MLast.back()) == 0)
-            return Fail("'" + Address() + "': a member and a folder of members of one name");
         MLast.back() = Sorts;
         return true;
     }
     bool Member(bool Gone)
     {
         if (MKey.find('#') != std::string::npos) return Fail("'" + Address() + "': a container's contents are a tree");
+        if (MKey.size() > 1 && MKey.back() == '/') return Fail("'" + Address() + "': a key that ends in '/' is a folder of members");
         if (!InOrder(MKey)) return false;
+        MSame.back().Member(MKey);
         if (Fn && !Fn(Address(), Gone, Gone ? 0 : Size, Gone ? std::string() : Cid)) { Stopped = true; return false; }
         return true;
     }
@@ -335,8 +348,15 @@ struct Sax
         if (M > 0)
         {
             if (Arr >= 0) return Fail("'" + Address() + "': a member is [size, CID], a folder or null");
-            if (!InOrder(MKey + (MKey.find('#') != std::string::npos ? ':' : '/'))) return false;
-            MKeys.push_back(MKey); MLast.emplace_back(); ++M;
+            if (MKey.find('#') != std::string::npos) { if (!InOrder(MKey + ':')) return false; MSame.back().Forget(MKey); }
+            else
+            {   // (a folder: its key ends in '/' exactly when a member of its name is beside it)
+                const bool Slash = MKey.size() > 1 && MKey.back() == '/';
+                if (Slash) MKey.pop_back();
+                if (MSame.back().Folder(MKey) != Slash) return Fail("'" + Address() + "': a folder of members is written \"<name>/\" beside a member of its name, and only then");
+                if (!InOrder(MKey + '/')) return false;
+            }
+            MKeys.push_back(MKey); MLast.emplace_back(); MSame.emplace_back(); ++M;
             return true;
         }
         if (!St.empty() && St.back().Obj && St.back().Tree && IsContents(Key))
@@ -345,7 +365,7 @@ struct Sax
             for (size_t I = TreeAt + 1; I < St.size(); ++I) { A += St[I].Key; A += '/'; }
             if (const std::string W = MemberKeyFault(Key); !W.empty()) return Fail("'" + A + Key + "': " + W);   // (its file's name: no part of the node read holds it)
             MBase = FileAddress(Sub, A + Key);
-            M = 1; MKeys.clear(); MLast.clear(); MLast.emplace_back(); MKey.clear();
+            M = 1; MKeys.clear(); MLast.clear(); MLast.emplace_back(); MSame.clear(); MSame.emplace_back(); MKey.clear();
             St.back().Dropped = true;                           // (the folder holds contents the node read does not)
             return true;
         }
@@ -356,7 +376,7 @@ struct Sax
         Closes(true);
         if (M > 0)
         {
-            MLast.pop_back();
+            MLast.pop_back(); MSame.pop_back();
             if (--M > 0) { MKey = MKeys.back(); MKeys.pop_back(); }
             return true;
         }
@@ -543,18 +563,24 @@ bool MemberTree::Add(const std::string &Path, bool Gone, uint64_t Size, const st
     if (!Started) { O << '{'; Started = true; First = true; }
     size_t Same = 0;
     while (Same < Open.size() && Same + 1 < Keys.size() && Open[Same] == Keys[Same]) ++Same;
-    for (; Open.size() > Same; Open.pop_back()) O << '}';    // (what is closed held a member: First is false already)
+    for (; Open.size() > Same; Open.pop_back()) { O << '}'; Beside.pop_back(); }   // (what is closed held a member: First is false already)
+    if (Beside.empty()) Beside.emplace_back();
     try
     {
         for (size_t I = Same; I + 1 < Keys.size(); ++I)
         {
             if (!First) O << ',';
-            O << Quoted(Keys[I]) << ":{";
-            Open.push_back(Keys[I]); First = true;
+            // (a folder of the name of a member beside it: its key ends in '/', so that no two keys are the same)
+            const bool Inner = Keys[I].find('#') != std::string::npos;
+            const bool Slash = !Inner && Beside.back().Folder(Keys[I]);
+            if (Inner) Beside.back().Forget(Keys[I]);
+            O << Quoted(Slash ? Keys[I] + "/" : Keys[I]) << ":{";
+            Open.push_back(Keys[I]); Beside.emplace_back(); First = true;
         }
         if (!First) O << ',';
         O << Quoted(Keys.back()) << ':';
         if (Gone) O << "null"; else O << '[' << Size << ',' << Quoted(Cid) << ']';
+        Beside.back().Member(Keys.back());
         First = false;
     }
     catch (const std::exception &) { Err = "'" + Path + "': a name that is not UTF-8"; return false; }

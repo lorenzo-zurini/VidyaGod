@@ -184,38 +184,61 @@ bool Renode(const std::string &Old, const std::string &Into, std::map<std::strin
             std::string L;
             bool InHead = true;
             GoneWalk Removed;
-            std::string PrevOld, PrevNew;                            // (the path of the line before, as it was and as it is spelled now)
-            while (std::getline(In, L))
-            {
-                if (InHead) { if (L.empty()) InHead = false; else Head.push_back(L); continue; }
-                // (a member's name with a '%' is spelled another way now. The record's lines are in the order of their
-                // paths, and so are the builder's by the new spelling: where the respelling would put two lines the other
-                // way round, a "%23" beside a '%', this does not reorder a record: a repack of the staged package writes it)
-                const std::string WasKey(KeyOf(L));
-                Respell(L);
+            // A member's name with a '%' is spelled another way now ("%25"). The record's lines are in the order of their
+            // paths, and so are the builder's by the new spelling. The two orders differ only where a '%' of a name
+            // stands beside an escaped '#' ("%23") after the same letters (Fallout 2 holds wa%1xxx1.acm and wa#1xxx1.acm):
+            // the lines that share everything up to such a '%' are held together and put in their new order.
+            std::string PrevNew;                                     // (the path of the line written last)
+            const auto One = [&](const std::string &L) -> bool {
                 const std::string NowKey(KeyOf(L));
-                if (!PrevNew.empty() && (PrevOld < WasKey) != (PrevNew < NowKey))
-                    return Fail(X.Unit + ": with members' names spelled as they are now (" + NowKey.substr(0, 200) + ") its record's lines come in another order: a repack writes it");
-                PrevOld = WasKey; PrevNew = NowKey;
+                if (!PrevNew.empty() && NowKey < PrevNew) return Fail(X.Unit + ": its record's lines are not in the order of their paths at " + NowKey.substr(0, 200));
+                PrevNew = NowKey;
                 const size_t T1 = L.find('\t');
-                if (T1 == std::string::npos) { B << L << '\n'; continue; }                          // (a folder)
+                if (T1 == std::string::npos) { B << L << '\n'; return true; }                          // (a folder)
                 const std::string_view Path(L.data(), T1);
                 const size_t T2 = L.find('\t', T1 + 1);
                 const std::string_view F1(L.data() + T1 + 1, (T2 == std::string::npos ? L.size() : T2) - T1 - 1);
-                if (F1 == "-" && T2 == std::string::npos) { if (Removed.Lists(Path)) { M << Path << "\t-\n"; ++MembersHere; } B << L << '\n'; continue; }
+                if (F1 == "-" && T2 == std::string::npos) { if (Removed.Lists(Path)) { M << Path << "\t-\n"; ++MembersHere; } B << L << '\n'; return true; }
                 if (F1 == "=" || F1 == "->")
                 {
                     if (F1 == "=" && Node10::IsMemberAddress(Path)) return Fail(X.Unit + ": written in the new form already (" + std::string(Path) + ")");
                     B << L << '\n';
-                    continue;
+                    return true;
                 }
                 const size_t T3 = T2 == std::string::npos ? T2 : L.find('\t', T2 + 1);
                 if (T3 == std::string::npos || L.compare(T3 + 1, 1, "=") != 0 || (T3 + 2 < L.size() && L[T3 + 2] != '\t')) return Fail(X.Unit + ": a line of its record does not read: " + L.substr(0, 200));
-                if (!Node10::IsMemberAddress(Path)) { B << L << '\n'; continue; }                   // (a container's content, what lies between its members, its closing data)
+                if (!Node10::IsMemberAddress(Path)) { B << L << '\n'; return true; }                   // (a container's content, what lies between its members, its closing data)
                 M << std::string_view(L.data(), T3) << '\n';                                       // address, size, CID
                 ++MembersHere;
                 B << Path << std::string_view(L.data() + T3, L.size() - T3) << '\n';
+                return true;
+            };
+            //(what a line shares with the lines it may change places with: its path up to the first '%' inside a container)
+            const auto Shares = [](const std::string &L) -> std::string {
+                const size_t T = std::min(L.find('\t'), L.size()), H = L.find('#');
+                if (H == std::string::npos || H >= T) return std::string();
+                const size_t P = L.find('%', H);
+                return P == std::string::npos || P >= T ? std::string() : L.substr(0, P + 1);
+            };
+            std::vector<std::string> Held;
+            std::string HeldBy;
+            const auto Flush = [&]() -> bool {
+                std::stable_sort(Held.begin(), Held.end(), [](const std::string &A, const std::string &B2) { return KeyOf(A) < KeyOf(B2); });
+                for (const std::string &H : Held) if (!One(H)) return false;
+                Held.clear(); HeldBy.clear();
+                return true;
+            };
+            while (std::getline(In, L))
+            {
+                if (InHead) { if (L.empty()) InHead = false; else Head.push_back(L); continue; }
+                const std::string By = Shares(L);                    // (of the line as it was: every line of a group has it)
+                Respell(L);
+                if (By.empty() || By != HeldBy) { if (!Flush()) return false; }
+                if (By.empty()) { if (!One(L)) return false; continue; }
+                HeldBy = By;
+                Held.push_back(std::move(L));
             }
+            if (!Flush()) return false;
             if (InHead) return Fail(X.Unit + ": its record has no end of its head");
             B.flush(); M.flush();
             if (!B || !M) return Fail(Work + ": the disk is full or failing");
