@@ -916,6 +916,7 @@ VG_COMMANDS
           Opt("nodes", "only the first N nodes in build order (a sample: the same nodes a whole run builds first)", Type::Int),
           AsPath(Opt("parents", "a file of lines <node> TAB <parent node> (labels): each node's parent, where its nodes do not TAKE it (a package's real version history)")),
           AsPath(Opt("renamed", "a file of lines <CID> TAB <CID>: the nodes of packages built before this one, each by the CID it was staged with and the CID it was written with; a node of this package that names one is pointed at it, and this package's own nodes are added to the file when it is built")),
+          AsPath(Opt("nodes", "a file of lines <CID> TAB <node file>: the nodes of other packages, where a node of this one takes from them. Read only to hold a node rewritten as takes of members to its listing: the node files it reaches are looked at, nothing of them is written")),
           Flag("diff-nodes", "write each node that lists its files whole as a diff from its parent (TAKE it, list only what changed), every other node pointed at the new nodes' CIDs; proven before written"),
           Flag("no-proof", "skip the check of the new folder"),
           Flag("no-reuse", "decode every container again, even one the old storage holds decoded by the same plugin version"),
@@ -1137,6 +1138,13 @@ VG_COMMANDS
                     if (const size_t T = L.find('\t'); T != std::string::npos && T > 0 && T + 1 < L.size()) { Renamed[L.substr(0, T)] = L.substr(T + 1); RenamedBefore.insert(L.substr(0, T)); }
             }
             std::set<std::string> Diffed;                            // the nodes written as a diff from their parent: their proof must hold their whole state
+            std::map<std::string, std::string> OtherNodes;           // (--nodes: a node of another package, by its CID: its file)
+            if (A.contains("nodes"))
+            {
+                std::ifstream Nf(Command::Str(A, "nodes"));
+                for (std::string L; std::getline(Nf, L);)
+                    if (const size_t T = L.find('\t'); T != std::string::npos && T > 0 && T + 1 < L.size()) OtherNodes[L.substr(0, T)] = L.substr(T + 1);
+            }
             std::vector<std::string> MembersTaken, MembersNotTaken;  // the nodes written as takes of their linked node's members; those that could not be, and why
             uint64_t MembersTakenBytes = 0;
             uint64_t NodeBytesBefore = 0, NodeBytesAfter = 0;
@@ -1301,6 +1309,25 @@ VG_COMMANDS
                                     fs::create_directories(Td, E3);
                                     for (const auto &Nf : fs::directory_iterator(Into, E3))
                                         if (Nf.path().extension() == ".json") { std::error_code E4; fs::create_hard_link(Nf.path(), Td / Nf.path().filename(), E4); if (E4) fs::copy_file(Nf.path(), Td / Nf.path().filename(), E4); }
+                                    // (and the nodes of other packages it reaches, by --nodes: each named node, and what that one names)
+                                    if (!OtherNodes.empty())
+                                    {
+                                        std::vector<std::string> Todo = Build::NodeReferences(Flat);
+                                        std::set<std::string> Got;
+                                        while (!Todo.empty() && Got.size() < 4096)
+                                        {
+                                            const std::string C = std::move(Todo.back());
+                                            Todo.pop_back();
+                                            const auto On = OtherNodes.find(C);
+                                            if (On == OtherNodes.end() || !Got.insert(C).second) continue;
+                                            std::ifstream Of(On->second, std::ios::binary);
+                                            const std::string Ob((std::istreambuf_iterator<char>(Of)), {});
+                                            if (Ob.empty()) continue;
+                                            { std::ofstream Oc(Td / ("other-" + std::to_string(Got.size()) + ".json"), std::ios::binary | std::ios::trunc); Oc << Ob; }
+                                            const json Oj = Node10::ParseFlat(Ob);
+                                            if (Oj.is_object()) for (std::string &R : Build::NodeReferences(Oj)) Todo.push_back(std::move(R));
+                                        }
+                                    }
                                     json Tree = json::object();
                                     for (const std::string &F3 : Node10::FieldOrder()) if (Flat.contains(F3)) Tree[F3] = Flat[F3];
                                     bool Ok2 = Node10::NestNode(Tree, *Why);
@@ -1327,7 +1354,10 @@ VG_COMMANDS
                                     XJ = std::move(Cand);
                                     AsMembers = true;
                                     Whole = XJ;                       // (the storage it needs now: its own files, what no member gives)
-                                    ParentStem.clear();               // (its delta is over nothing: what it takes is in the taken node's delta)
+                                    // (its delta stays over the node it takes from: what it still holds of its own is stored as
+                                    // what differs from that node's bytes. Stored over nothing, God of War's build for the PC
+                                    // grew by 3.7 GB on 1 January: files close to the disc's, and not the same, stored whole)
+                                    ParentStem = LinkStem;
                                     MembersTaken.push_back(X.Stem);
                                     MembersTakenBytes += Mt.Bytes;
                                 }
@@ -1417,7 +1447,7 @@ VG_COMMANDS
                 O.Parent = ParentStem.empty() ? std::string() : (Into / (ParentStem + ".json")).string();
                 O.KeepAnchors.clear();                                // (the anchors of nodes whose children come later)
                 for (size_t J = K; J < Order.size(); ++J)
-                    if (const std::string &Ps = ParentStemOf[Order[J]]; !Ps.empty())
+                    if (const std::string &Ps = !ParentStemOf[Order[J]].empty() ? ParentStemOf[Order[J]] : SourceStemOf[Order[J]]; !Ps.empty())
                         if (const auto W = WrittenCid.find(Ps); W != WrittenCid.end()) O.KeepAnchors.insert(W->second);
                 // (its own anchor is laid flat only when a node still to come is built over it: for the last version of
                 // a chain it was a whole copy of the version written for nobody, 12% of the migration's time)
@@ -1456,7 +1486,7 @@ VG_COMMANDS
                     return false;
                 };
                 O.WriteAnchor = false;
-                for (size_t J = K + 1; J < Order.size() && !O.WriteAnchor; ++J) O.WriteAnchor = ParentStemOf[Order[J]] == X.Stem;
+                for (size_t J = K + 1; J < Order.size() && !O.WriteAnchor; ++J) O.WriteAnchor = ParentStemOf[Order[J]] == X.Stem || SourceStemOf[Order[J]] == X.Stem;
                 Build::CommitResult R;
                 const double PrepS = Now() - T1;                      // (the node read, its diff worked out, its source opened)
                 const bool Ahead = O.Ready != nullptr;

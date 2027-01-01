@@ -591,7 +591,9 @@ bool Prover::Node(const std::string &NodeFile, Result *Out, std::string &Err)
     const auto Rec = Rd->record(Delta, Err);
     if (!Rec) return false;
     if (Rec->node != Me->Cid) { Err = Delta + ": its record is of node " + Rec->node + ", not " + Me->Cid; return false; }
-    if (Rec->base == 'n' && std::none_of(Me->Takes.begin(), Me->Takes.end(), [&](const auto &T) { return T.first == Rec->baseCid; })) { Err = Delta + ": its base " + Rec->baseCid + " is not a node its node takes"; return false; }
+    // (a node it takes whole, or takes an address of: a game that takes its files out of its disc's image is stored over
+    // that disc, so that what it holds of its own is stored as what differs from the disc's)
+    if (Rec->base == 'n' && std::none_of(Me->Takes.begin(), Me->Takes.end(), [&](const auto &T) { return T.first.compare(0, T.first.find('/'), Rec->baseCid) == 0; })) { Err = Delta + ": its base " + Rec->baseCid + " is not a node its node takes"; return false; }
     if (Rec->base == 0 && !Me->Takes.empty() && Me->Takes.size() == 1 && Me->Takes[0].second) { Err = Delta + ": its node takes " + Me->Takes[0].first + ", its record is over nothing"; return false; }
     // over a file: the pieces it holds are that file's (they fold to the CID its record names; the reader then holds
     // every byte it reads of the file against them)

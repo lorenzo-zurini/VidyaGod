@@ -820,7 +820,12 @@ bool RepackParents(const std::vector<RepackNode> &Nodes, const std::map<std::str
     {
         if (!Rewritten(I)) continue;
         if (const std::string Why = Refused(ByStem[(*Parent)[I]]); !Why.empty())
+        {
+            // (no diff from it, then; the files the node lists that are members of that node's containers may still
+            // be taken from it: an Xbox image held by a node that also takes its emulator from another package)
+            if (Source) { (*Source)[I] = (*Parent)[I]; (*Parent)[I].clear(); continue; }
             return Fail("'" + Nodes[I].Stem + "' would be written as a diff from its parent '" + (*Parent)[I] + "', whose state does not resolve: " + Why + ". Nothing was built");
+        }
     }
     return true;
 }
