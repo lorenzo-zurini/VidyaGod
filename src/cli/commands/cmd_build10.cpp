@@ -916,7 +916,7 @@ VG_COMMANDS
           Opt("nodes", "only the first N nodes in build order (a sample: the same nodes a whole run builds first)", Type::Int),
           AsPath(Opt("parents", "a file of lines <node> TAB <parent node> (labels): each node's parent, where its nodes do not TAKE it (a package's real version history)")),
           AsPath(Opt("renamed", "a file of lines <CID> TAB <CID>: the nodes of packages built before this one, each by the CID it was staged with and the CID it was written with; a node of this package that names one is pointed at it, and this package's own nodes are added to the file when it is built")),
-          AsPath(Opt("nodes", "a file of lines <CID> TAB <node file>: the nodes of other packages, where a node of this one takes from them. Read only to hold a node rewritten as takes of members to its listing: the node files it reaches are looked at, nothing of them is written")),
+          AsPath(Opt("other-nodes", "a file of lines <CID> TAB <node file>: the nodes of other packages, where a node of this one takes from them. Read only to hold a node rewritten as takes of members to its listing: the node files it reaches are looked at, nothing of them is written")),
           Flag("diff-nodes", "write each node that lists its files whole as a diff from its parent (TAKE it, list only what changed), every other node pointed at the new nodes' CIDs; proven before written"),
           Flag("no-proof", "skip the check of the new folder"),
           Flag("no-reuse", "decode every container again, even one the old storage holds decoded by the same plugin version"),
@@ -1138,10 +1138,10 @@ VG_COMMANDS
                     if (const size_t T = L.find('\t'); T != std::string::npos && T > 0 && T + 1 < L.size()) { Renamed[L.substr(0, T)] = L.substr(T + 1); RenamedBefore.insert(L.substr(0, T)); }
             }
             std::set<std::string> Diffed;                            // the nodes written as a diff from their parent: their proof must hold their whole state
-            std::map<std::string, std::string> OtherNodes;           // (--nodes: a node of another package, by its CID: its file)
-            if (A.contains("nodes"))
+            std::map<std::string, std::string> OtherNodes;           // (--other-nodes: a node of another package, by its CID: its file)
+            if (A.contains("other-nodes"))
             {
-                std::ifstream Nf(Command::Str(A, "nodes"));
+                std::ifstream Nf(Command::Str(A, "other-nodes"));
                 for (std::string L; std::getline(Nf, L);)
                     if (const size_t T = L.find('\t'); T != std::string::npos && T > 0 && T + 1 < L.size()) OtherNodes[L.substr(0, T)] = L.substr(T + 1);
             }
@@ -1309,7 +1309,7 @@ VG_COMMANDS
                                     fs::create_directories(Td, E3);
                                     for (const auto &Nf : fs::directory_iterator(Into, E3))
                                         if (Nf.path().extension() == ".json") { std::error_code E4; fs::create_hard_link(Nf.path(), Td / Nf.path().filename(), E4); if (E4) fs::copy_file(Nf.path(), Td / Nf.path().filename(), E4); }
-                                    // (and the nodes of other packages it reaches, by --nodes: each named node, and what that one names)
+                                    // (and the nodes of other packages it reaches, by --other-nodes: each named node, and what that one names)
                                     if (!OtherNodes.empty())
                                     {
                                         std::vector<std::string> Todo = Build::NodeReferences(Flat);
