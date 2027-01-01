@@ -205,6 +205,25 @@ TEST(a_take_through_a_container_places_its_members_and_a_launch_serves_them)
         CHECK(Build::StateIsTheProofs(*K.Store, S4, (K.D / "Removes.json").string(), nullptr, &PW));
         CHECK_EQ(PW, std::string());
     }
+    //one member taken to two places (a file an install lays down twice): a list of places, each a file
+    {
+        json T2 = json::object();
+        T2[K.Cid + "/FILES/disc.zip#ZIP:other/c.txt"] = json::array({ "FILES/%GameDir%/one.txt", "FILES/%GameDir%/deep/two.txt" });
+        const json Nd = { {"LABEL", "Twice"}, {"TAKE", T2} };
+        CHECK_EQ(Node10::Check(Nd), std::string());
+        Put(K.D / "Twice.json", Nd.dump());
+        Build::StateRoot S5{};
+        CHECK(Build::NodeState(*K.Store, (K.D / "Twice.json").string(), &S5, &Err));
+        std::map<std::string, std::string> H5;
+        Build::StateReader(*K.Store, S5).ForEach([&](const Build::StateEntry &E) { if (E.K == Build::StateEntry::File) H5[E.Path] = E.Cid; return true; });
+        CHECK_EQ(H5.size(), size_t(2));
+        CHECK(H5["%GameDir%/one.txt"] == CidOf(K.C) && H5["%GameDir%/deep/two.txt"] == CidOf(K.C));
+        std::string PW;
+        CHECK(Build::StateIsTheProofs(*K.Store, S5, (K.D / "Twice.json").string(), nullptr, &PW));
+        json T3 = json::object();
+        T3[K.Cid + "/FILES/disc.zip#ZIP:other/c.txt"] = json::array({ "FILES/%GameDir%/one.txt", json{ {"WHEN", "%v%==1"} } });
+        CHECK(!Node10::Check(json{ {"LABEL", "x"}, {"TAKE", T3} }).empty());       // (a place of the list that is none)
+    }
     //refused: a member taken to no place; a take of an address under which the node lists nothing
     json Bad = json::object(); Bad[K.Cid + "/FILES/disc.zip#ZIP:pc"] = true;
     CHECK(!Node10::Check(json{ {"LABEL", "x"}, {"TAKE", Bad} }).empty());

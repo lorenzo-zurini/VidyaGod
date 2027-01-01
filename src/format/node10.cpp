@@ -645,7 +645,12 @@ std::string Check(const ordered_json &J)
                 if (Whole.count(K.substr(0, S))) return "TAKE '" + K + "': a node taken whole and an address of it too is not built yet";
                 const std::string At = V.is_string() ? V.get<std::string>() : V.is_object() && V.contains("AT") ? V["AT"].get<std::string>() : std::string();
                 if (At == "FILES" && K.find('#') == std::string::npos) return "TAKE '" + K + "': an address is placed at a path under FILES, not FILES itself";
-                if (K.find('#') != std::string::npos && K.compare(S + 1, 6, "FILES/") == 0 && At.empty()) return "TAKE '" + K + "': what is taken out of a container is placed at a path (it has none of its own)";
+                if (K.find('#') != std::string::npos && K.compare(S + 1, 6, "FILES/") == 0)
+                {   // (each place it is taken to: one, or a list of them)
+                    const auto NoPlace = [](const ordered_json &E) { return !(E.is_string() || (E.is_object() && E.contains("AT") && E["AT"].is_string())); };
+                    bool Missing = V.is_array() ? std::any_of(V.begin(), V.end(), NoPlace) : NoPlace(V);
+                    if (Missing) return "TAKE '" + K + "': what is taken out of a container is placed at a path (it has none of its own)";
+                }
             }
     }
     if (J.contains("NOTES"))
