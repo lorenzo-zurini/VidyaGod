@@ -1130,12 +1130,12 @@ VG_COMMANDS
             std::map<std::string, std::string> WrittenCid;              // a node's stem -> its CID as written (its anchor's name)
             std::map<std::string, std::string> Renamed;              // a node's CID -> its CID as written (a diff, or pointed anew)
             // (other packages' nodes, built before this one: a runner or a library this package takes from)
-            std::set<std::string> RenamedBefore;
+            std::map<std::string, std::string> RenamedBefore;
             if (A.contains("renamed"))
             {
                 std::ifstream Rf(Command::Str(A, "renamed"));
                 for (std::string L; std::getline(Rf, L);)
-                    if (const size_t T = L.find('\t'); T != std::string::npos && T > 0 && T + 1 < L.size()) { Renamed[L.substr(0, T)] = L.substr(T + 1); RenamedBefore.insert(L.substr(0, T)); }
+                    if (const size_t T = L.find('\t'); T != std::string::npos && T > 0 && T + 1 < L.size()) { Renamed[L.substr(0, T)] = L.substr(T + 1); RenamedBefore[L.substr(0, T)] = L.substr(T + 1); }
             }
             std::set<std::string> Diffed;                            // the nodes written as a diff from their parent: their proof must hold their whole state
             std::map<std::string, std::string> OtherNodes;           // (--other-nodes: a node of another package, by its CID: its file)
@@ -1579,7 +1579,11 @@ VG_COMMANDS
             {   // (appended whole, after the last node: a package stopped at a gap adds nothing; whoever runs the repack
                 // gives it a copy and keeps the lines only of a package that passed its gate)
                 std::string Add;
-                for (const auto &[Was, Now2] : Renamed) if (!RenamedBefore.count(Was)) Add += Was + "\t" + Now2 + "\n";
+                // (every node whose CID is not the one the file had for it: a node never written before, and one written
+                // again. A package built a second time has its nodes in the file already, under the CIDs of its first build:
+                // left there, whoever takes from it would be pointed at nodes that are gone. 1 January: Thrones and Patriots)
+                for (const auto &[Was, Now2] : Renamed)
+                    if (const auto Rb = RenamedBefore.find(Was); Rb == RenamedBefore.end() || Rb->second != Now2) Add += Was + "\t" + Now2 + "\n";
                 std::ofstream Rf(Command::Str(A, "renamed"), std::ios::app | std::ios::binary);
                 Rf << Add;
                 Rf.flush();
