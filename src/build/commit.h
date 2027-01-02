@@ -2,6 +2,7 @@
 #define BUILD_COMMIT_H
 
 #include "source.h"
+#include <map>
 #include <cstdint>
 #include <set>
 #include <memory>
@@ -37,6 +38,9 @@ struct CommitResult
     uint64_t ProvenDecodes = 0;    // containers decoded here and made again by their plugin's encoder, their bytes held to their CID (every decode kept that was not reused)
     size_t Rejoined = 0;          // containers read in place made of their members instead: one of them was decoded
     uint64_t KnownByRecipe = 0;    // files not read at all: the store knew their source recipe's CID
+    uint64_t BaseMade = 0;         // its base's bytes made again from the package, where the flat cache did not have them
+    uint64_t IndexBytes = 0;       // its anchor's index, as large as the version's listing
+    std::map<std::string, uint64_t> Vain;   // bytes decoders wrote that were not wanted, by decoder (Arena::InVain)
     uint64_t ScratchPeak = 0;      // the most of the builder's disk its arena held at once
     uint64_t ScratchHeld = 0;      // what it held once only what is stored was left in it
     uint64_t ScratchBytes = 0;     // what the build wrote to the builder's disk beside the delta: its arena

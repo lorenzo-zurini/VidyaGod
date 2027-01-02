@@ -914,6 +914,7 @@ VG_COMMANDS
           Flag("resume", "go on where a run into the same --into stopped: a node already written there as it is is done"),
           Opt("ahead", "how many versions after the one being committed are opened and hashed ahead, on other threads (0: none; default: half the cores, at most 8). What is written does not depend on it", Type::Int),
           Opt("nodes", "only the first N nodes in build order (a sample: the same nodes a whole run builds first)", Type::Int),
+          Opt("write-limit", "stop when the run has sent more than N times what it had to write to the disk, past the first 30 GB (default 3; 0: never)", Type::Int),
           AsPath(Opt("parents", "a file of lines <node> TAB <parent node> (labels): each node's parent, where its nodes do not TAKE it (a package's real version history)")),
           AsPath(Opt("renamed", "a file of lines <CID> TAB <CID>: the nodes of packages built before this one, each by the CID it was staged with and the CID it was written with; a node of this package that names one is pointed at it, and this package's own nodes are added to the file when it is built")),
           AsPath(Opt("other-nodes", "a file of lines <CID> TAB <node file>: the nodes of other packages, where a node of this one takes from them. Read only to hold a node rewritten as takes of members to its listing: the node files it reaches are looked at, nothing of them is written")),
@@ -922,7 +923,12 @@ VG_COMMANDS
           Flag("no-reuse", "decode every container again, even one the old storage holds decoded by the same plugin version"),
           Flag("stop-at-gap", "stop after the first node in which a container was refused or made again with kept bytes (a plugin gap): the result names the node, nothing after it is built, and the folder is not a whole package"), },
         { "build10 repack ~/.VidyaGod/LIBRARY/VidyaGod/[777]\\ Quake --into ~/repack/[777]\\ Quake" },
-        { "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
+        { "Build::Arena::InVain", "Build::Arena::Vain", "Build::Arena::Writer::Written", "Build::StoredFiles::Bytes", "Build::StoredFiles::Coded",
+          "Build::StoredFiles::Decoded", "Build::StoredFiles::KeepDecoded", "Build::StoredFiles::Loaded", "Build::StoredFiles::Makes", "Build::Table::Folder",
+          "cidstore::Store::decodedBytes", "cidstore::Store::decodedFiles", "cidstore::Store::flattenedBytes", "cidstore::Store::keepDecoded", "cidstore::Store::refused",
+          "cidstore::Table::cid", "cidstore::Table::drop", "cidstore::Table::has", "cidstore::Table::held", "cidstore::Table::put",
+          "cidstore::Table::range", "cidstore::Table::size",
+          "Build::StoredSource::Open", "Build::StoredSource::List", "Build::StoredSource::Bytes", "Build::StoredSource::Recipe",
           "Build::StoredSource::Cids", "Build::StoredSource::Name", "Build::D3::Prover::Node", "Build::D3::Prover::State", "Build::DiffFromParent", "Build::RepackParents", "Build::IsPlain", "delta3::Compress", "delta3::Seekable",
           "Node10::ServedPath",
           "Build::TakeMembers", "Build::AnchorWriter::SetNode", "Build::GoneWalk::Node10IsMember", "Node10::ContentsSource::Of", "Node10::ContentsSource::Write",
@@ -1157,6 +1163,7 @@ VG_COMMANDS
                 std::stringstream Fs(Command::Str(A, "from"));
                 for (std::string F; std::getline(Fs, F, ':');) if (!F.empty()) FromAll.push_back(F);
             }
+            const auto OldFiles = std::make_shared<Build::StoredFiles>(FromAll, O.CacheDir);   // (every version's source reads through it)
             if (Store->RunCount() > 48) { std::string CErr; if (!Store->Compact(&CErr)) throw std::runtime_error("the store does not compact: " + CErr); }
             const std::string ScratchRoot = Into.string() + "/.vgbuild-repack-" + std::to_string(::getpid());
             HeapOnTheSsd(Into.string());
@@ -1223,7 +1230,7 @@ VG_COMMANDS
                     if (!ReadNode(Z.File, &B2, &J2)) { R2.Err = Z.File + ": no longer reads as a gen 10 node"; return R2; }
                     {
                         std::lock_guard<std::mutex> G(OpenMu);
-                        R2.Src = Build::StoredSource::Open(J2, FromAll, O.CacheDir, ScratchRoot + "-" + std::to_string(J), Z.Stem, &R2.Err);
+                        R2.Src = Build::StoredSource::Open(J2, OldFiles, ScratchRoot + "-" + std::to_string(J), Z.Stem, &R2.Err);
                     }
                     if (!R2.Src) return R2;
                     Build::CommitOptions Po;
@@ -1231,6 +1238,11 @@ VG_COMMANDS
                     R2.P = Build::Prepare(*R2.Src, Store.get(), &R2.Err, Po);
                     return R2; }));
             };
+            // WRITTEN ONCE (2 January 2027; USER: "we're gonna fry the SSD soon"): what each version had to write (its scratch,
+            // its delta, its index and node, and what reading the old package decoded) is added up, and a run that has sent the
+            // disk several times that stops and says so. Kerbal Space Program's wrote 4.1 TB for 0.5 and nobody was told.
+            const uint64_t WriteLimit = static_cast<uint64_t>(std::max(0, A.value("write-limit", 3)));
+            uint64_t HadTo = 0;
             for (size_t K = 0; K < Order.size(); ++K)
             {
                 const N &X = Ns[Order[K]];
@@ -1437,7 +1449,7 @@ VG_COMMANDS
                     std::lock_guard<std::mutex> G(OpenMu);
                     Build::PhaseOwner Opening;
                     Build::SetPhase("opening its old storage: the folder indexed, every file it makes checked");
-                    Src = Build::StoredSource::Open(Whole, FromAll, O.CacheDir, ScratchRoot + "-" + std::to_string(K), X.Stem, &Err);
+                    Src = Build::StoredSource::Open(Whole, OldFiles, ScratchRoot + "-" + std::to_string(K), X.Stem, &Err);
                 }
                 if (!Src) throw std::runtime_error(Err);
                 O.Memo = Memo.get();
@@ -1477,7 +1489,7 @@ VG_COMMANDS
                     // (its bytes, made by the old storage of the node that lists it: this node's source knows only its own files)
                     std::string Yb, YErr; json Yj;
                     if (!ReadNode(std::get<3>(It->second), &Yb, &Yj)) return false;
-                    auto Ys = Build::StoredSource::Open(Yj, FromAll, O.CacheDir, ScratchRoot + "-side-" + std::to_string(ElseSeq++), "side", &YErr);
+                    auto Ys = Build::StoredSource::Open(Yj, OldFiles, ScratchRoot + "-side-" + std::to_string(ElseSeq++), "side", &YErr);
                     if (!Ys) return false;
                     std::vector<Build::SourceEntry> Ye;
                     if (!Ys->List(&Ye, &YErr)) return false;
@@ -1511,6 +1523,24 @@ VG_COMMANDS
                 const double S = Now() - T1;
                 std::string Extra;
                 { char B2[160]; B2[0] = 0; if (EndS > 1 || LetGoS > 1 || CompactS > 1) std::snprintf(B2, sizeof B2, " [beyond its phases: ending %.1f, letting go %.1f, the store %.1f]", EndS, LetGoS, CompactS); Extra = B2; }
+                {   // (what reading the old package wrote to the disk so far: patched files decoded, and what they are patched over)
+                    char B2[120];
+                    std::snprintf(B2, sizeof B2, ", from old storage %llu MB decoded and %llu MB put together", static_cast<unsigned long long>(cidstore::Store::decodedBytes() >> 20),
+                                  static_cast<unsigned long long>(cidstore::Store::flattenedBytes() >> 20));
+                    Extra += B2;
+                }
+                {   // (what decoders wrote for nothing, when it is much: the worst first)
+                    uint64_t All = 0;
+                    std::vector<std::pair<uint64_t, std::string>> By;
+                    for (const auto &[W, B3] : R.Vain) { All += B3; By.push_back({ B3, W }); }
+                    std::sort(By.rbegin(), By.rend());
+                    if (All > (64u << 20))
+                    {
+                        Extra += " [decoded in vain " + std::to_string(All >> 20) + " MB:";
+                        for (size_t I = 0; I < By.size() && I < 4; ++I) Extra += " " + By[I].second + " " + std::to_string(By[I].first >> 20);
+                        Extra += "]";
+                    }
+                }
                 {   // (the CID it was written with: of the node with its members, which the commit made)
                     const std::string NewCid = R.NodeCid;
                     if (NewCid.empty()) throw std::runtime_error(X.Stem + ": committed, and its node has no CID");
@@ -1560,6 +1590,17 @@ VG_COMMANDS
                 });
                 LogOut("build10 repack", std::to_string(K + 1) + "/" + std::to_string(Order.size()) + " " + X.Stem + ": " + std::to_string(static_cast<int>(S)) +
                        " s, " + std::to_string(R.Bytes >> 20) + " MB, unit " + std::to_string(R.UnitBytes >> 20) + " MB, " + std::to_string(R.Decoded) + " decoded");
+                {
+                    HadTo += R.ScratchBytes + R.UnitBytes + R.BaseMade + 2 * R.IndexBytes;
+                    std::error_code E5;
+                    if (const auto Nb = fs::file_size(R.Node, E5); !E5) HadTo += 3 * Nb;       // (its members' list, the record's text, the node)
+                    const uint64_t Must = HadTo + cidstore::Store::decodedBytes() + cidstore::Store::flattenedBytes();
+                    uint64_t Sent = 0;
+                    { std::ifstream Io("/proc/self/io"); for (std::string Kx; Io >> Kx;) { unsigned long long V = 0; Io >> V; if (Kx == "write_bytes:") Sent = V; } }
+                    if (WriteLimit && Sent > Must * WriteLimit + (30ull << 30))
+                        throw std::runtime_error(X.Stem + ": stopped, for it wears the disk: " + std::to_string(Sent / 1000000000) + " GB written so far where " +
+                                                 std::to_string(Must / 1000000000) + " GB had to be (--write-limit " + std::to_string(WriteLimit) + ")");
+                }
                 // (a package with a plugin gap is not kept by whoever asked for this: the nodes after the first gap are hours
                 // of work thrown away. The node's own gaps are all in the result; the folder is left as far as it got)
                 if (StopAtGap && (Refused || Inexact) && K + 1 < Order.size()) { StoppedAt = X.Stem; break; }
@@ -1869,6 +1910,7 @@ VG_COMMANDS
             };
             ZSTD_CCtx *Probe = ZSTD_createCCtx();
             std::vector<char> PBuf(ZSTD_compressBound(1 << 20));
+            const auto OldFiles = std::make_shared<Build::StoredFiles>(From, CacheDir);
             for (const fs::path &Nf : Nodes)
             {
                 std::ifstream In(Nf, std::ios::binary);
@@ -1877,7 +1919,7 @@ VG_COMMANDS
                 const json J = Node10::ParseFlat(Bytes);
                 if (J.is_discarded() || !Node10::Is(J)) continue;
                 std::string Err;
-                auto Src = Build::StoredSource::Open(J, From, CacheDir, Pkg.string() + "/.vgbuild-audit-" + std::to_string(::getpid()), Nf.stem().string(), &Err);
+                auto Src = Build::StoredSource::Open(J, OldFiles, Pkg.string() + "/.vgbuild-audit-" + std::to_string(::getpid()), Nf.stem().string(), &Err);
                 if (!Src) throw std::runtime_error(Nf.filename().string() + ": " + Err);
                 std::vector<Build::SourceEntry> L;
                 Src->List(&L, &Err);

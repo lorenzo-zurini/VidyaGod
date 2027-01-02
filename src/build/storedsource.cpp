@@ -25,6 +25,12 @@ using json = nlohmann::ordered_json;
 std::unique_ptr<StoredSource> StoredSource::Open(const json &Node, const std::vector<std::string> &Folders, const std::string &CacheDir,
                                                  std::string Scratch, std::string Name, std::string *Error)
 {
+    return Open(Node, std::make_shared<StoredFiles>(Folders, CacheDir), std::move(Scratch), std::move(Name), Error);
+}
+
+std::unique_ptr<StoredSource> StoredSource::Open(const json &Node, std::shared_ptr<StoredFiles> Files,
+                                                 std::string Scratch, std::string Name, std::string *Error)
+{
     std::unique_ptr<StoredSource> X(new StoredSource);
     X->N = std::move(Name);
     X->Scratch = std::move(Scratch);
@@ -65,15 +71,12 @@ std::unique_ptr<StoredSource> StoredSource::Open(const json &Node, const std::ve
     // how the folders' storage makes each of them: asked of the CID cache's records when a file is read (Ensure). Here
     // only that each is made by something: a node naming a file nothing makes is refused before anything is built.
     if (X->CidOf.empty()) return X;
-    X->Folders = Folders;
-    X->CacheDir = CacheDir;
-    X->Own = CidCache::Lookup::Open({ fs::path(Folders.empty() ? std::string() : Folders.front()) }, CacheDir);
-    X->S = std::make_unique<cidstore::Store>(std::map<std::string, cidstore::Recipe>{});
+    X->Files = std::move(Files);
     std::set<std::string> Seen;
     std::string Where;
     size_t Missing = 0;
     for (const auto &[A, C] : X->CidOf)
-        if (Seen.insert(C).second && X->Candidates(C).empty()) { if (!Missing++) Where = A + " (" + C + ")"; }
+        if (Seen.insert(C).second && !X->Files->Makes(C)) { if (!Missing++) Where = A + " (" + C + ")"; }
     if (Missing)
     {
         if (Error) *Error = X->N + ": nothing in its package makes " + Where + (Missing > 1 ? " and " + std::to_string(Missing - 1) + " more" : "");
@@ -82,10 +85,54 @@ std::unique_ptr<StoredSource> StoredSource::Open(const json &Node, const std::ve
     return X;
 }
 
+// What is kept of the files decoded on the way: enough that the next version of each depot finds the files it is patched
+// over, and no more (the builder's disk holds the version's own scratch beside it).
+constexpr uint64_t kDecodedKept = 16ull << 30;
+
+StoredFiles::StoredFiles(std::vector<std::string> F, std::string C)
+    : Folders(std::move(F)), CacheDir(std::move(C)), S(std::make_unique<cidstore::Store>(std::map<std::string, cidstore::Recipe>{}))
+{ S->keepDecoded(kDecodedKept); }
+StoredFiles::~StoredFiles() = default;
+uint64_t StoredFiles::Loaded() { std::lock_guard<std::mutex> G(Mu); return Loads; }
+uint64_t StoredFiles::Decoded() { return S->decodedFiles(); }
+void StoredFiles::KeepDecoded(uint64_t Most) { S->keepDecoded(Most); }
+
+bool StoredFiles::Makes(const std::string &Cid)
+{
+    std::lock_guard<std::mutex> G(Mu);
+    if (Said.count(Cid) || S->has(Cid)) return true;
+    if (Candidates(Cid).empty()) return false;
+    Said.insert(Cid);
+    return true;
+}
+
+std::shared_ptr<ByteSource> StoredFiles::Bytes(const std::string &Cid, std::string *Error)
+{
+    {
+        std::lock_guard<std::mutex> G(Mu);
+        if (!Ensure(Cid)) { if (Error) *Error = "nothing in its package makes it (" + Cid + ")"; return nullptr; }
+    }
+    std::string Err;
+    auto Src = S->get(Cid, Err);
+    if (!Src && Error) *Error = Err;
+    return Src;
+}
+
+bool StoredFiles::Coded(const std::string &Cid, const std::string &Enc, uint32_t Version, const std::vector<std::string> &Sides,
+                        std::shared_ptr<ByteSource> *Content, std::shared_ptr<ByteSource> *Record)
+{
+    { std::lock_guard<std::mutex> G(Mu); if (!Ensure(Cid)) return false; }
+    std::string Plugin, Err;
+    uint32_t V = 0;
+    std::vector<std::string> Sd;
+    return S->coded(Cid, Plugin, V, Sd, *Content, *Record, Err) && Plugin == Enc && V == Version && Sd == Sides;
+}
+
 // The recipes that could make a CID: its own folder's, else every folder's (an older copy of the package, its original
 // files), which are opened only then: a folder that is not needed is never indexed.
-std::vector<nlohmann::json> StoredSource::Candidates(const std::string &Cid)
+std::vector<nlohmann::json> StoredFiles::Candidates(const std::string &Cid)
 {
+    if (!Own) Own = CidCache::Lookup::Open({ fs::path(Folders.empty() ? std::string() : Folders.front()) }, CacheDir);
     std::vector<nlohmann::json> V = Own->Of(Cid);
     if (!V.empty() || Folders.size() < 2) return V;
     if (!All) { std::vector<fs::path> Fo(Folders.begin(), Folders.end()); All = CidCache::Lookup::Open(Fo, CacheDir); }
@@ -96,22 +143,21 @@ std::vector<nlohmann::json> StoredSource::Candidates(const std::string &Cid)
 // are all made (CidCache::StockRecipes, the walk the cache's own opens take: rings passed over, each CID gone through
 // once). Unchecked (the builder hashes every file it reads against the CID its node names, here or where it stores it,
 // and proves the delta it writes: a recipe that makes other bytes fails the commit, it is never stored).
-bool StoredSource::Ensure(const std::string &Root)
+// (Mu held)
+bool StoredFiles::Ensure(const std::string &Root)
 {
-    std::lock_guard<std::mutex> G(Mu);
     return CidCache::StockRecipes<cidstore::Recipe>(Root,
         [&](const std::string &C) { return Candidates(C); },
-        [](const nlohmann::json &R, cidstore::Recipe &Y) { KeptHere Kept; std::string Why; return cidstore::ParseRecipe(R, Y, Why); },   // (a recipe: kept as long as the source)
-        [&](const std::string &C) { const auto K = Known.find(C); return K == Known.end() ? 0 : K->second ? 1 : -1; },
-        [&](const std::string &C, cidstore::Recipe &&Y, size_t) { KeptHere Kept; S->put(std::string(C.data(), C.size()), std::move(Y)); Known[std::string(C.data(), C.size())] = true; },
-        [&](const std::string &C) { Known[C] = false; });
+        [](const nlohmann::json &R, cidstore::Recipe &Y) { std::string Why; return cidstore::ParseRecipe(R, Y, Why); },
+        [&](const std::string &C) { return S->has(C) ? 1 : Lost.count(C) ? -1 : 0; },
+        [&](const std::string &C, cidstore::Recipe &&Y, size_t) { ++Loads; S->put(C, std::move(Y)); },
+        [&](const std::string &C) { Lost.insert(C); });
 }
 
 StoredSource::StoredSource() = default;
 
 StoredSource::~StoredSource()
 {
-    S.reset();
     std::error_code Ec;
     fs::remove_all(Scratch, Ec);
 }
@@ -182,21 +228,15 @@ std::unique_ptr<Flat> FlatOf(ByteSource &Src, Arena *Ar, const std::string &Scra
 
 std::shared_ptr<Flat> StoredSource::BytesOfCid(const std::string &Cid)
 {
-    if (!S || !Ensure(Cid)) return nullptr;
-    std::string Err;
-    const auto Src = S->get(Cid, Err);
+    const auto Src = Files ? Files->Bytes(Cid, nullptr) : nullptr;
     return Src ? std::shared_ptr<Flat>(FlatOf(*Src, Ar, Scratch, nullptr)) : nullptr;
 }
 
 bool StoredSource::KnownDecode(const std::string &Cid, const std::string &Enc, uint32_t Version, const std::vector<std::string> &Sides,
                                std::shared_ptr<Flat> *Content, std::shared_ptr<Flat> *Record)
 {
-    if (!S || !Ensure(Cid)) return false;
-    std::string Plugin, Err;
-    uint32_t V = 0;
-    std::vector<std::string> Sd;
     std::shared_ptr<ByteSource> C, Rc;
-    if (!S->coded(Cid, Plugin, V, Sd, C, Rc, Err) || Plugin != Enc || V != Version || Sd != Sides) return false;
+    if (!Files || !Files->Coded(Cid, Enc, Version, Sides, &C, &Rc)) return false;
     std::shared_ptr<Flat> Fc = FlatOf(*C, Ar, Scratch, nullptr), Fr = FlatOf(*Rc, Ar, Scratch, nullptr);
     if (!Fc || !Fr) return false;
     *Content = std::move(Fc); *Record = std::move(Fr);
@@ -208,10 +248,9 @@ std::unique_ptr<Flat> StoredSource::Bytes(const SourceEntry &E, std::string *Err
     const auto It = CidOf.find(E.Path);
     if (It == CidOf.end()) { if (Error) *Error = E.Path + ": not a file of " + N; return nullptr; }
     if (E.Size == 0) return std::make_unique<Flat>(nullptr, 0, -1, false);
-    if (!S) { if (Error) *Error = N + ": no storage"; return nullptr; }
-    if (!Ensure(It->second)) { if (Error) *Error = E.Path + ": nothing in its package makes it (" + It->second + ")"; return nullptr; }
+    if (!Files) { if (Error) *Error = N + ": no storage"; return nullptr; }
     std::string Err;
-    auto Src = S->get(It->second, Err);
+    auto Src = Files->Bytes(It->second, &Err);
     if (!Src) { if (Error) *Error = E.Path + ": " + Err; return nullptr; }
     if (Src->size() != E.Size) { if (Error) *Error = E.Path + ": its storage makes " + std::to_string(Src->size()) + " bytes, the node says " + std::to_string(E.Size); return nullptr; }
     std::string Why;

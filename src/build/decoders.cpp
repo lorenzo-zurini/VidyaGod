@@ -488,13 +488,16 @@ bool DecodeProven(const Candidate &C, const unsigned char *B, uint64_t Size, con
     for (const auto &X : Sides) SideRd.push_back({ X.get(), X->size(), &ReadFrom });
     if (SideRd.size() != C.P->nsides) return Fail(C.Enc + ": reads " + std::to_string(C.P->nsides) + " side input(s), " + std::to_string(SideRd.size()) + " given");
     if ((C.P->nsides ? C.P->decode_sides(&Rd, SideRd.data(), &Wc, &Wr, E, sizeof E) : C.P->decode(&Rd, &Wc, &Wr, E, sizeof E)) != VG_OK)
+    {
+        Scratch.InVain(C.Enc + "/" + std::to_string(C.Version), Ws[0]->Written() + Ws[1]->Written());
         return Fail(C.Enc + " refused it: " + E);
+    }
     auto Content = Ws[0]->Finish(), Record = Ws[1]->Finish();
     Ws[0].reset(); Ws[1].reset();                            // (their lanes are free for the next container)
     if (!Content || !Record) { if (Error) *Error = "the decoded content does not fit the builder's disk"; return false; }
     // (a decode that is then refused gives its bytes back to the disk at once: a container several plugins take for
     // theirs left each one's whole decode in the arena until the commit ended)
-    auto Refuse = [&] { Scratch.Release(Content->P, Content->N); Scratch.Release(Record->P, Record->N); return false; };
+    auto Refuse = [&] { Scratch.InVain(C.Enc + "/" + std::to_string(C.Version), Content->N + Record->N); Scratch.Release(Content->P, Content->N); Scratch.Release(Record->P, Record->N); return false; };
     // the proof: the plugin's encoder makes the container again from content + record; its bytes must be Cid's
     // (Cid empty: decoded only, for reading what is inside; nothing made from it is stored as the container)
     if (Cid.empty()) { Out->Enc = C.Enc; Out->Version = C.Version; Out->Content = std::move(Content); Out->Record = std::move(Record); Out->Members = C.Members; return true; }

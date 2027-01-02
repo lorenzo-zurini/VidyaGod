@@ -13,7 +13,10 @@
 #include "layerspec.h"   // VidyaGodFS
 #include "overlay.h"
 #include "vfsops.h"
+#include <random>
+#include <thread>
 #include "treelayer.h"
+#include "cidstore.h"
 #include "plugins/vgplugin.h"
 #include "commit.h"
 #include "store.h"
@@ -1625,10 +1628,10 @@ TEST(cidcache_no_line_is_found_wrong_by_a_read_that_failed)
 
 //One zstd frame of Target over Base as prefix, as a tree's zpatch line holds it (no checksum: other bytes for the base
 //decode to other bytes of the same size, as the frames of gen 9 did).
-static std::string PatchOver(const std::string &Base, const std::string &Target)
+static std::string PatchOver(const std::string &Base, const std::string &Target, int Level = 19)
 {
     ZSTD_CCtx *C = ZSTD_createCCtx();
-    ZSTD_CCtx_setParameter(C, ZSTD_c_compressionLevel, 19);
+    ZSTD_CCtx_setParameter(C, ZSTD_c_compressionLevel, Level);
     ZSTD_CCtx_refPrefix(C, Base.data(), Base.size());
     std::string P(ZSTD_compressBound(Target.size()), '\0');
     P.resize(ZSTD_compress2(C, P.data(), P.size(), Target.data(), Target.size()));
@@ -1970,4 +1973,214 @@ TEST(cidcache_a_table_cut_short_is_not_the_indexs_table)
     if (T2.size() == 1) fs::resize_file(T2[0], 0);
     CHECK(FolderMakes(D2, C2, CidOf("real bytes"), false));
     fs::remove_all(D2); fs::remove_all(C2);
+}
+
+//A package's storage opened once for all its versions (2 January 2027: each version loaded every recipe under its files
+//again, and decoded every file it is patched over again, from the first version on: Kerbal Space Program's build wrote
+//4.1 TB). Six versions of a text file and of a binary one, each a patch over the one before: whatever was loaded or
+//decoded for one version is not loaded or decoded for the next. Teeth: give each version a StoredFiles of its own; keep
+//no decoded file.
+TEST(a_packages_recipes_are_loaded_and_its_patched_files_decoded_once_for_all_its_versions)
+{
+    const fs::path D = Fresh("onestore"), Cache = Fresh("onestorecache"), Scratch = Fresh("onestorescratch");
+    const int Versions = 6;
+    std::vector<std::string> T, B;                                           // (each version's text file and binary file)
+    std::string Lines;
+    for (int I = 0; I < 400; ++I) Lines += "line " + std::to_string(I) + " of a text that stays as it is\n";
+    for (int V = 0; V < Versions; ++V)
+    {
+        T.push_back(Lines + "version " + std::to_string(V) + "\n");
+        std::string X(40000, '\0');
+        for (size_t I = 0; I < X.size(); ++I) X[I] = static_cast<char>((I * 2654435761u) >> 23);
+        for (int K = 0; K <= V; ++K) X[static_cast<size_t>(1000 + K * 7)] = static_cast<char>(200 + K);
+        B.push_back(X);
+    }
+    Put(D / "t0.txt", T[0]); Put(D / "b0.bin", B[0]);
+    for (int V = 1; V < Versions; ++V)
+    {
+        std::string P;
+        CHECK(vgtree::MakePatch(T[V - 1], T[V], "t.txt", "t.txt", P));
+        StoreZip(D / ("v" + std::to_string(V) + ".vgtz"), { {"TREE.txt", "VGTREE 2\n"
+            "zpatch\tb.bin\t" + std::to_string(B[V].size()) + "\t" + CidOf(B[V]) + "\t" + CidOf(B[V - 1]) + "\tpatch/b.zst\n"
+            "patch\tt.txt\t" + std::to_string(T[V].size()) + "\t" + CidOf(T[V]) + "\t" + CidOf(T[V - 1]) + "\tpatch/t.patch\n"},
+            {"patch/b.zst", PatchOver(B[V - 1], B[V])}, {"patch/t.patch", P} });
+    }
+    const auto ReadVersion = [&](const std::shared_ptr<Build::StoredFiles> &F, int V) {
+        nlohmann::ordered_json N;
+        N["LABEL"] = "V";
+        N["FILES"]["b.bin"] = nlohmann::ordered_json::array({ B[V].size(), CidOf(B[V]) });
+        N["FILES"]["t.txt"] = nlohmann::ordered_json::array({ T[V].size(), CidOf(T[V]) });
+        std::string Err;
+        auto Src = Build::StoredSource::Open(N, F, (Scratch / "s").string(), "V", &Err);
+        CHECK_EQ(Err, std::string());
+        std::vector<Build::SourceEntry> L;
+        CHECK(Src && Src->List(&L, nullptr) && L.size() == 2);
+        if (!Src) return;
+        for (const Build::SourceEntry &E : L)
+        {
+            const auto Fl = Src->Bytes(E, &Err);
+            CHECK(Fl && std::string(reinterpret_cast<const char *>(Fl->P), Fl->N) == (E.Path == "b.bin" ? B[V] : T[V]));
+        }
+    };
+    {
+        const auto F = std::make_shared<Build::StoredFiles>(std::vector<std::string>{ D.string() }, Cache.string());
+        uint64_t Before = 0;
+        for (int V = 0; V < Versions; ++V)
+        {
+            ReadVersion(F, V);
+            CHECK_EQ(F->Loaded(), uint64_t(2 * (V + 1)));                    // (two files' recipes more, and nothing again)
+            CHECK_EQ(F->Decoded(), uint64_t(2 * V));
+            Before = F->Loaded();
+        }
+        ReadVersion(F, 0); ReadVersion(F, Versions - 1);
+        CHECK_EQ(F->Loaded(), Before);
+        CHECK_EQ(F->Decoded(), uint64_t(2 * (Versions - 1)));
+    }
+    {   // room for one decoded file: what was let go is decoded again, and is the same bytes
+        const auto F = std::make_shared<Build::StoredFiles>(std::vector<std::string>{ D.string() }, Cache.string());
+        F->KeepDecoded(1);
+        ReadVersion(F, Versions - 1);
+        const uint64_t One = F->Decoded();
+        ReadVersion(F, 1); ReadVersion(F, Versions - 1);
+        CHECK(F->Decoded() > One);
+        CHECK_EQ(F->Loaded(), uint64_t(2 * Versions));
+    }
+    fs::remove_all(D); fs::remove_all(Cache); fs::remove_all(Scratch);
+}
+
+//The recipes a store holds, in their small form, against plain ones: put, put again over another, taken back, given
+//again, a name of 255 bytes and one of 256 (no byte holds its length), pieces that name members and long names. Teeth:
+//name a range's container by the member laid last; leave a taken-back range found.
+TEST(a_stores_small_recipes_are_the_ones_it_was_given)
+{
+    std::mt19937 Rnd(20270102);
+    cidstore::Table T;
+    std::map<std::string, cidstore::Recipe> Plain;
+    std::vector<std::string> Names;
+    for (int I = 0; I < 3000; ++I) Names.push_back("bafkrei" + std::to_string(I * 7919) + std::string(I % 50, 'q'));
+    Names.push_back(std::string(255, 'x')); Names.push_back(std::string(256, 'y'));
+    const auto Any = [&]() -> const std::string & { return Names[Rnd() % Names.size()]; };
+    std::string Src = Names[0];
+    for (int I = 0; I < 40000; ++I)
+    {
+        const std::string &C = Any();
+        if (Rnd() % 8 == 0) { T.drop(C); Plain.erase(C); continue; }
+        if (Rnd() % 20 == 0) Src = Any();
+        cidstore::Recipe X;
+        if (Rnd() % 10)
+        {
+            X.kind = cidstore::Recipe::Range; X.src = Src; X.a = Rnd() % 1000; X.b = X.a + Rnd() % 1000; X.size = X.b - X.a;
+        }
+        else
+        {
+            X.kind = cidstore::Recipe::Pieces; X.add = "add/" + C;
+            for (int K = Rnd() % 6; K >= 0; --K)
+            {
+                cidstore::Piece P;
+                P.kind = static_cast<cidstore::Piece::Kind>(Rnd() % 3); P.n = 1 + Rnd() % 9;
+                if (P.kind == cidstore::Piece::Src) { P.cid = Any(); P.a = Rnd() % 99; P.b = P.a + P.n; }
+                X.size += P.n; X.pieces.push_back(P);
+            }
+        }
+        Plain[C] = X;
+        T.put(C, std::move(X));
+    }
+    CHECK_EQ(T.size(), Plain.size());
+    size_t Wrong = 0;
+    for (const std::string &C : Names)
+    {
+        const auto It = Plain.find(C);
+        if (T.has(C) != (It != Plain.end())) { ++Wrong; continue; }
+        if (It == Plain.end()) continue;
+        const cidstore::Recipe &X = It->second;
+        if (const auto *R = T.range(C)) { Wrong += X.kind != cidstore::Recipe::Range || T.cid(R->cid) != C || T.cid(R->src) != X.src || R->a != X.a || R->b != X.b; continue; }
+        const auto *H = T.held(C);
+        if (!H || H->r.kind != X.kind || H->r.size != X.size || H->r.src != X.src) { ++Wrong; continue; }
+        if (!H->r.pieces.empty()) { Wrong += H->r.pieces.size() != X.pieces.size(); continue; }     // (a name too long to lay: as it was)
+        if (H->parts.size() != X.pieces.size()) { ++Wrong; continue; }
+        for (size_t K = 0; K < X.pieces.size(); ++K)
+            Wrong += H->parts[K].kind != X.pieces[K].kind || H->parts[K].n != X.pieces[K].n || H->parts[K].a != X.pieces[K].a
+                     || (X.pieces[K].kind == cidstore::Piece::Src && T.cid(H->parts[K].cid) != X.pieces[K].cid);
+    }
+    CHECK_EQ(Wrong, size_t(0));
+}
+
+//A patch that does not apply, and one that makes another size than its line says, are WRONG, as they were when a patched
+//file was made at its opening (2 January 2027: made at its first read, they were "unread", and tried again for ever). And
+//a file whose bytes could not be written to scratch is not wrong: read again once it can be, it is its bytes. Teeth: call
+//every failure wrong; say none is.
+TEST(a_patch_that_cannot_make_its_file_is_wrong_and_a_full_disk_is_not)
+{
+    const fs::path D = Fresh("badpatch"), Scratch = Fresh("badpatchscratch");
+    const std::string Old = "one\ntwo\nthree\n", New = "one\n2\nthree\n", Other = "alpha\nbeta\n";
+    std::string P;
+    CHECK(vgtree::MakePatch(Old, New, "a", "a", P));
+    Put(D / "old.txt", Old); Put(D / "other.txt", Other);
+    StoreZip(D / "t.vgtz", { {"patch/p", P} });
+    const auto StoreOf = [&](const std::string &Base, uint64_t Size) {
+        std::map<std::string, cidstore::Recipe> R;
+        cidstore::Recipe B; B.kind = cidstore::Recipe::Plain; B.file = (D / Base).string(); B.size = fs::file_size(D / Base);
+        cidstore::Recipe X; X.kind = cidstore::Recipe::Patch; X.file = (D / "t.vgtz").string(); X.member = "patch/p"; X.src = "base"; X.size = Size;
+        R["base"] = B; R["new"] = X;
+        return cidstore::Store(std::move(R));
+    };
+    const auto Reads = [](const std::shared_ptr<ByteSource> &S) { std::string T(S ? S->size() : 0, 0); return S && S->preadAll(T.data(), T.size(), 0) ? T : std::string("(no)"); };
+    std::string Err, Why;
+    { auto S = StoreOf("old.txt", New.size()); CHECK_EQ(Reads(S.get("new", Err)), New); CHECK(!S.refused("new", Why)); }
+    { auto S = StoreOf("other.txt", New.size()); CHECK_EQ(Reads(S.get("new", Err)), std::string("(no)")); CHECK(S.refused("new", Why) && !Why.empty()); }
+    { auto S = StoreOf("old.txt", New.size() + 1); CHECK_EQ(Reads(S.get("new", Err)), std::string("(no)")); CHECK(S.refused("new", Why) && Why.find("its recipe says") != std::string::npos); }
+    {   // (no scratch folder to write to, then one)
+        const char *Was = std::getenv("VIDYAGODFS_SCRATCH");
+        const std::string Kept = Was ? Was : "";
+        auto S = StoreOf("old.txt", New.size());
+        ::setenv("VIDYAGODFS_SCRATCH", (D / "old.txt" / "none").c_str(), 1);
+        const auto F = S.get("new", Err);
+        CHECK_EQ(Reads(F), std::string("(no)"));
+        CHECK(!S.refused("new", Why));
+        if (Was) ::setenv("VIDYAGODFS_SCRATCH", Kept.c_str(), 1); else ::unsetenv("VIDYAGODFS_SCRATCH");
+        CHECK_EQ(Reads(F), New);
+    }
+    fs::remove_all(D); fs::remove_all(Scratch);
+}
+
+//Several versions read at once through one storage, over a base made of pieces too large to put together in memory: each
+//file is its bytes, each patch decoded once, the base written to scratch once. Teeth: put the base together for each
+//decode; drop the lock a decode is made under.
+TEST(versions_read_at_once_share_one_storage_and_one_flat_base)
+{
+    const fs::path D = Fresh("atonce"), Cache = Fresh("atoncecache"), Scratch = Fresh("atoncescratch");
+    std::string Half(17u << 20, '\0');
+    uint64_t X = 88172645463325252ull;
+    for (size_t I = 0; I + 8 <= Half.size(); I += 8) { X ^= X << 13; X ^= X >> 7; X ^= X << 17; std::memcpy(&Half[I], &X, 8); }
+    const std::string A = Half + "A", B = "B" + Half, Base = A + B;           // (34 MiB and two bytes: made of two files)
+    Put(D / "a.bin", A); Put(D / "b.bin", B);
+    std::string Tree = "VGTREE 2\npieces\tbase.bin\t" + std::to_string(Base.size()) + "\t" + CidOf(Base) + "\t-\t" + CidOf(A) + " 0.." + std::to_string(A.size()) + ", "
+                       + CidOf(B) + " 0.." + std::to_string(B.size()) + "\n";
+    std::vector<std::pair<std::string, std::string>> Zip{ { "TREE.txt", "" } };
+    std::vector<std::string> V;
+    for (int I = 0; I < 6; ++I)
+    {
+        V.push_back(Base.substr(static_cast<size_t>(I) * 1000, 300000) + "version " + std::to_string(I));
+        Zip.push_back({ "patch/" + std::to_string(I), PatchOver(Base, V.back(), 1) });
+        Tree += "zpatch\tv" + std::to_string(I) + "\t" + std::to_string(V.back().size()) + "\t" + CidOf(V.back()) + "\t" + CidOf(Base) + "\tpatch/" + std::to_string(I) + "\n";
+    }
+    Zip[0].second = Tree;
+    StoreZip(D / "t.vgtz", Zip);
+    const auto F = std::make_shared<Build::StoredFiles>(std::vector<std::string>{ D.string() }, Cache.string());
+    const uint64_t Before = cidstore::Store::flattenedBytes();
+    std::atomic<int> Good{ 0 };
+    std::vector<std::thread> Ts;
+    for (int T = 0; T < 12; ++T)
+        Ts.emplace_back([&, T] {
+            const std::string &W = V[static_cast<size_t>(T % 6)];
+            std::string E;
+            const auto S = F->Bytes(CidOf(W), &E);
+            std::string Got(W.size(), 0);
+            if (S && S->size() == W.size() && S->preadAll(Got.data(), Got.size(), 0) && Got == W) ++Good;
+        });
+    for (auto &T : Ts) T.join();
+    CHECK_EQ(Good.load(), 12);
+    CHECK_EQ(F->Decoded(), uint64_t(6));
+    CHECK_EQ(cidstore::Store::flattenedBytes() - Before, uint64_t(Base.size()));
+    fs::remove_all(D); fs::remove_all(Cache); fs::remove_all(Scratch);
 }

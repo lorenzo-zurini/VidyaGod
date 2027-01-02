@@ -98,7 +98,7 @@ bool OpenBase(const std::string &Parent, const std::string &Package, const std::
         if (Out->Ix && Out->Ix->Node() != PC) { Out->Ix.reset(); IErr = "it is another node's"; }
     }
     if (!Out->Ix)
-        return Fail("the parent's anchor index is not in the content store (" + Parent + "): the parent is built by this builder first" + (IErr.empty() ? std::string() : " (" + IErr + ")"));
+        return Fail("the parent's anchor index is not in the content store (" + Parent + "): the parent is built first, by this same builder (an older one's index is not read: build the package again)" + (IErr.empty() ? std::string() : " (" + IErr + ")"));
 
     // ---- its folders and links, as its commit kept them
     std::string Kt;
@@ -223,6 +223,7 @@ bool OpenFlat(const std::string &Package, const std::string &Work, const CommitO
         if (AErr.empty() && !LayPath.empty() && !WriteLayout(LayPath, L, &LErr)) AErr = LErr;
         if (AErr.empty() && ::rename(Tmp.c_str(), (Dir + "/" + Name).c_str()) != 0) AErr = Dir + "/" + Name + ": cannot be written";
         if (!AErr.empty()) { ::unlink(Tmp.c_str()); if (!LayPath.empty()) ::unlink(LayPath.c_str()); return Fail("the parent's anchor cannot be made from the package: " + AErr); }
+        R.BaseMade += Total;
         Out->MadeHere.push_back(Dir + "/" + Name);
         if (!LayPath.empty()) Out->MadeHere.push_back(LayPath);
         Out->Lay = std::move(L);

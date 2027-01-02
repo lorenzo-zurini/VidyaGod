@@ -427,7 +427,7 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         std::string RecordText;
         {
             SetPhase("writing the record");
-            AnchorWriter Index(IndexPath, Node.Cid);
+            AnchorWriter Index(IndexPath, Node.Cid, (Base.Ix ? Base.Ix->Count() : 0) + P.Order.size());
             std::string TErr;
             if (!WriteRecord(P, Base, Node, Strm, Work, &RecordText, Index, &Kinds, &Laid, R, &TErr)) return Fail(Label + ": " + TErr);
         }
@@ -451,6 +451,9 @@ bool Commit(Source &Src, const std::string &Package, const std::string &Label, T
         R.Unit = UnitPath; R.UnitBytes = fs::file_size(UnitPath, Ec);
         R.NodeCid = Node.Cid;
         R.ScratchBytes = Scratch.Used();
+        R.Vain = Scratch.Vain();
+        R.IndexBytes = fs::file_size(IndexPath, Ec);
+        if (Ec) { R.IndexBytes = 0; Ec.clear(); }
         R.ScratchPeak = std::max(R.ScratchPeak, Scratch.OnDisk());
         // (what its anchor is kept under: its CID and the mark of the delta just written. Its index goes to the flat
         // cache under that name only now)

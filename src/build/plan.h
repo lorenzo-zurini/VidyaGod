@@ -156,6 +156,7 @@ public:
         ~Writer();
         bool Write(const void *P, size_t N);
         std::shared_ptr<Flat> Finish();                      // null when the arena refused them
+        uint64_t Written() const { return N; }
     private:
         friend class Arena;
         Writer() = default;
@@ -171,6 +172,10 @@ public:
     // nothing else is put there, and what is read of it after is not what was written).
     void Release(const unsigned char *P, uint64_t N);
     void KeepOnly(const std::vector<std::pair<const unsigned char *, uint64_t>> &Live);   // every other byte given back
+    // Bytes a decoder wrote and that were then not wanted (it refused the file part way, or its rebuild was other bytes):
+    // counted by the decoder, for the version's report. They wore the disk as much as any.
+    void InVain(const std::string &What, uint64_t N);
+    std::map<std::string, uint64_t> Vain() const;
     uint64_t OnDisk() const;                                 // what it holds of the disk now
     // Where a pointer into the arena lies: its lane and its place there. False: not this arena's.
     bool Where(const unsigned char *P, unsigned *Lane, uint64_t *Off) const;
@@ -185,6 +190,8 @@ private:
     std::string Dir;
     uint64_t Floor = 0;
     std::atomic<bool> Full{ false };
+    mutable std::mutex Vm;
+    std::map<std::string, uint64_t> Vn;                      // (Vm)
     std::mutex Mk, Fm;                                       // (Fm: which lanes have a writer)
     std::condition_variable Fc;
     std::atomic<Lane *> Ls[MaxLanes] = {};

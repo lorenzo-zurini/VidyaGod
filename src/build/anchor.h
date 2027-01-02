@@ -76,12 +76,13 @@ private:
     friend class AnchorWriter;
 };
 
-// An index written: its entries given in address order (strictly ascending), then Finish. Scratch files beside Path
-// hold it until then; a writer let go without Finish leaves nothing.
+// An index written: its entries given in address order (strictly ascending), then Finish. Written
+// where it stays, beside Path until it is whole; a writer let go without Finish leaves nothing.
 class AnchorWriter
 {
 public:
-    AnchorWriter(std::string Path, std::string Node);
+    // Most: the most entries there can be (room is left for them: one more is refused).
+    AnchorWriter(std::string Path, std::string Node, size_t Most);
     ~AnchorWriter();
     AnchorWriter(const AnchorWriter &) = delete;
     bool Add(std::string_view Addr, std::string_view Cid, uint64_t Size, bool Laid);
@@ -92,8 +93,8 @@ public:
 private:
     std::string Path, Node, Last;
     void *Fe = nullptr, *Fb = nullptr;                     // (FILE *: the entries; their addresses and CIDs)
-    size_t N = 0, NLaid = 0;
-    uint64_t BlobAt = 0, Flat = 0;
+    size_t N = 0, NLaid = 0, Most = 0;
+    uint64_t BlobStart = 0, BlobAt = 0, Flat = 0;
     bool Bad = false;
 };
 

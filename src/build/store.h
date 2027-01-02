@@ -48,6 +48,7 @@ class Table
 public:
     // The table kept in Dir (made if missing). nullptr (with *Error) when it cannot be.
     static std::unique_ptr<Table> Open(const std::string &Dir, std::string *Error = nullptr);
+    const std::string &Folder() const { return Dir; }        // (an anchor's index is kept beside the runs: StoreAnchor)
     ~Table();
     Table(const Table &) = delete;
     Table &operator=(const Table &) = delete;

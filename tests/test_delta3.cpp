@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 // delta3 — the gen 10 delta, version 3 (SPEC_DELTA3): its text, and a chain read through its map and through its records.
 
 #include "vgtest.h"
@@ -267,7 +268,7 @@ struct V3
         S.At.push_back(At);
         Ix = (Dir / (Name + ".idx")).string();
         Node.Bytes = NodeBytes; Node.Cid.clear(); Node.File.clear(); NodeFile.clear();   // (as MakeNode leaves it: no CID yet)
-        Build::AnchorWriter W(Ix, Node.Cid);
+        Build::AnchorWriter W(Ix, Node.Cid, 1u << 16);
         std::string TextPath;
         std::map<std::string, std::pair<uint8_t, std::string>> Kinds;
         Laid.clear();
@@ -1154,7 +1155,7 @@ TEST(an_anchor_index_reads_back_and_one_that_does_not_add_up_is_refused)
     const std::string Ix = (D / "a.idx").string();
     std::string Err;
     {
-        Build::AnchorWriter W(Ix, "bafkreinode");
+        Build::AnchorWriter W(Ix, "bafkreinode", 1u << 16);
         // (' ' sorts before '#': what is under "A" is not everything that starts with it)
         CHECK(W.Add("A", "cid1", 10, true));
         CHECK(W.Add("A b", "cid2", 3, true));
@@ -1185,13 +1186,46 @@ TEST(an_anchor_index_reads_back_and_one_that_does_not_add_up_is_refused)
     CHECK_EQ(X->Lower("C"), size_t(6));
     // a writer given an address out of order, or the same one twice, refuses, and writes nothing
     {
-        Build::AnchorWriter W((D / "b.idx").string(), "n");
+        Build::AnchorWriter W((D / "b.idx").string(), "n", 16);
         CHECK(W.Add("b", "c", 1, true));
         CHECK(!W.Add("a", "c", 1, true));
         CHECK(!W.Finish(&Err));
-        Build::AnchorWriter W2((D / "c.idx").string(), "n");
+        Build::AnchorWriter W2((D / "c.idx").string(), "n", 16);
         CHECK(W2.Add("a", "c", 1, true));
         CHECK(!W2.Add("a", "c", 1, true));
+        // (room was left for so many entries: one more would run into the addresses)
+        Build::AnchorWriter W3((D / "d.idx").string(), "n", 1);
+        CHECK(W3.Add("a", "c", 1, true));
+        CHECK(!W3.Add("b", "c", 1, true));
+        CHECK(!W3.Finish(&Err));
+    }
+    CHECK(!fs::exists(D / "d.idx") && !fs::exists(D / "d.idx.tmp"));
+    {   // (exactly as many as there was room for, past a page of them; and none at all)
+        Build::AnchorWriter W4((D / "e.idx").string(), "n", 500);
+        for (int I = 0; I < 500; ++I) CHECK(W4.Add("f" + std::to_string(1000 + I), "c" + std::to_string(I), 2, I % 2 == 0));
+        W4.SetNode("bafkreianothernodeslongername");
+        CHECK(W4.Finish(&Err));
+        const auto Y = Build::Anchor::Open((D / "e.idx").string(), &Err);
+        CHECK(Y && Y->Count() == 500 && Y->Node() == "bafkreianothernodeslongername" && Y->At(499).Addr == "f1499" && Y->At(499).Cid == "c499" && Y->FlatSize() == 500);
+        CHECK(Y && Y->FindCid("c321") == 321);
+        {   // the store's copy of one with room for many more: read back the same, and the room is a hole there too
+            Build::AnchorWriter W6((D / "g.idx").string(), "n", 200000);
+            for (int I = 0; I < 500; ++I) CHECK(W6.Add("f" + std::to_string(1000 + I), "c" + std::to_string(I), 2, true));
+            CHECK(W6.Finish(&Err));
+            const auto St = Build::Table::Open((D / "store").string(), &Err);
+            CHECK(St && Build::StoreAnchor(*St, "some-node", (D / "g.idx").string(), &Err) && Build::FetchAnchor(*St, "some-node", (D / "h.idx").string(), &Err));
+            CHECK(!Build::FetchAnchor(*St, "another-node", (D / "i.idx").string(), &Err));
+            const auto Bytes = [](const fs::path &P) { std::ifstream F(P, std::ios::binary); return std::string((std::istreambuf_iterator<char>(F)), {}); };
+            CHECK_EQ(fs::file_size(D / "g.idx"), fs::file_size(D / "h.idx"));
+            CHECK(Bytes(D / "g.idx") == Bytes(D / "h.idx"));
+            CHECK(fs::file_size(D / "h.idx") > (6u << 20));
+            struct stat S0{};
+            CHECK(::stat((D / "h.idx").c_str(), &S0) == 0 && S0.st_blocks * 512 < (1 << 20));
+        }
+        Build::AnchorWriter W5((D / "f.idx").string(), "n", 0);
+        CHECK(W5.Finish(&Err));
+        const auto Z = Build::Anchor::Open((D / "f.idx").string(), &Err);
+        CHECK(Z && Z->Count() == 0);
     }
     CHECK(!fs::exists(D / "b.idx"));
     // the file changed: each of these is refused at Open
@@ -1211,12 +1245,15 @@ TEST(an_anchor_index_reads_back_and_one_that_does_not_add_up_is_refused)
     { std::string B = Good; B[8] = static_cast<char>(B[8] + 1); CHECK(!Opens(B)); }      // one more entry than the file holds
     { std::string B = Good; B[9] = '\x7f'; CHECK(!Opens(B)); }             // a count past the file
     { std::string B = Good; B[32] = static_cast<char>(B[32] + 1); CHECK(!Opens(B)); }    // a flat size its entries do not add up to
-    // (the entries start after the head, 48 bytes, and the node's CID, padded to 8: 64. Each is 40 bytes: where its
+    { std::string B = Good; B[40] = 1; CHECK(!Opens(B)); }                 // the addresses not at a page
+    { std::string B = Good; B[41] = 0; B[42] = 0; CHECK(!Opens(B)); }      // the addresses in the head's page
+    { std::string B = Good; B[45] = 1; CHECK(!Opens(B)); }                 // the addresses past the file
+    // (the entries start at the second page. Each is 32 bytes: where its
     // address starts, its size, its place in the flat anchor, then the lengths of its address and CID, and its flags)
-    { std::string B = Good; B[64 + 40] = '\x7f'; B[64 + 41] = '\x7f'; CHECK(!Opens(B)); }   // the second entry's address past the strings
-    { std::string B = Good; std::swap(B[64], B[64 + 40]); CHECK(!Opens(B)); }             // the first two entries' addresses swapped: out of order
-    { std::string B = Good; B[64 + 16] = 1; CHECK(!Opens(B)); }            // the first entry laid somewhere else
-    { std::string B = Good; B[64 + 24] = '\x7f'; B[64 + 27] = '\x7f'; CHECK(!Opens(B)); }   // an address longer than the strings
+    { std::string B = Good; B[4096 + 32] = '\x7f'; B[4096 + 33] = '\x7f'; CHECK(!Opens(B)); }   // the second entry's address past the strings
+    { std::string B = Good; std::swap(B[4096], B[4096 + 32]); CHECK(!Opens(B)); }             // the first two entries' addresses swapped: out of order
+    { std::string B = Good; B[4096 + 16] = 1; CHECK(!Opens(B)); }            // the first entry laid somewhere else
+    { std::string B = Good; B[4096 + 24] = '\x7f'; B[4096 + 27] = '\x7f'; CHECK(!Opens(B)); }   // an address longer than the strings
     fs::remove_all(D);
 }
 

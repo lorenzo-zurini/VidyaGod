@@ -504,7 +504,9 @@ Made Makes(cidstore::Store &St, const std::string &C, const json &R, std::string
     // of files each checked as itself, no CID of its own)
     const std::string Got = B ? CidOfSource(*B) : std::string();
     if (Got == C) return Made::Yes;
+    const bool Refused = B && Got.empty() && St.refused(C, Why);       // (a patch that does not apply: known once it is read)
     St.drop(C);
+    if (Refused) return Made::Wrong;
     if (!B)
     {   //not made: when every input it reads is made, the recipe itself is wrong (a record that does not read); else a
         //read failed, which is tried again later

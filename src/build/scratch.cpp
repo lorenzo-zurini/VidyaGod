@@ -230,6 +230,9 @@ void Arena::KeepOnly(const std::vector<std::pair<const unsigned char *, uint64_t
     }
 }
 
+void Arena::InVain(const std::string &What, uint64_t N) { if (N) { std::lock_guard<std::mutex> G(Vm); Vn[What] += N; } }
+std::map<std::string, uint64_t> Arena::Vain() const { std::lock_guard<std::mutex> G(Vm); return Vn; }
+
 // What the arena holds of the builder's disk now (its files' blocks: what was given back is not counted).
 uint64_t Arena::OnDisk() const
 {
